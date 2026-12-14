@@ -388,7 +388,8 @@ def main() -> None:
         nctg_swapped = words[19]
         tenc0_idx7 = read_words(qmp, FW_DATA.TENC_FACTOR_TBL0_VA + 7 * 4, 1)[0]
         tenc1_idx7 = read_words(qmp, FW_DATA.TENC_FACTOR_TBL1_VA + 7 * 4, 1)[0]
-        fx4k_wh = read_u16s(qmp, 0x0A02996190, 2)
+        fx4k_hw = read_u16s(qmp, 0x0A02996190 + 4, 2)
+        fx4k_wh = [fx4k_hw[1], fx4k_hw[0]]
         print(json.dumps({
             "ram_va": hex(nr_va),
             "magic": hex(magic),
