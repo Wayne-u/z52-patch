@@ -33,6 +33,7 @@
 #define Z52_ARM_SRC_NONE      0u
 #define Z52_ARM_SRC_SD_FILE   1u
 #define Z52_ARM_SRC_CMD       2u
+#define Z52_ARM_SRC_MENU      3u
 
 /* Feature bitmask (for modular enable/disable) */
 #define Z52_FEAT_ALL            0xFFFFFFFFu
@@ -64,6 +65,7 @@ static inline volatile z52_gate_state_t *z52_gate_state(void) {
 }
 
 void z52_gate_poll(void);
+void z52_gate_arm_from_menu(void);
 int  z52_is_armed(void);
 int  z52_feature_enabled(uint32_t feat_bit);
 int  z52_update_should_refuse(void);

@@ -25,6 +25,7 @@ SNOR="$ROOT_DIR/qemu/snor_user_z52.bin"
 
 HEADLESS=0
 WAKE_HUD=0
+RESET_SETTINGS=0
 TIMEOUT_SEC=0
 TRACE_CALLS=""
 OUT_PNG="$RUN_DIR/frame.png"
@@ -38,6 +39,7 @@ Options:
   --fw <path>         Path to decrypted eg2270*.bi (default: unpacked_z52/eg2270_0120i0.bi)
   --headless          Run without display window; dump 1024x682 screenshot to PNG
   --wake-hud          In headless mode, wait for Live View then pulse F8 via QMP to show HUD
+  --reset-settings    Reset persisted camera settings (snor_run.bin) back to factory image
   --timeout <sec>     Stop QEMU automatically after <sec> seconds (default: 22 in --headless, 0 in GUI)
   --trace <addrs>     Enable libz63log.so with optional colon-separated A53 call hooks (e.g. 0x408d4000:0x40c8f574)
   --out-png <path>    Output PNG path in --headless mode (default: $Z52_RUN_DIR/frame.png)
@@ -47,14 +49,15 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --fw)        FW="$2"; shift 2 ;;
-    --headless)  HEADLESS=1; shift ;;
-    --wake-hud)  WAKE_HUD=1; HEADLESS=1; shift ;;
-    --timeout)   TIMEOUT_SEC="$2"; shift 2 ;;
-    --trace)     TRACE_CALLS="$2"; shift 2 ;;
-    --out-png)   OUT_PNG="$2"; shift 2 ;;
-    -h|--help)   usage; exit 0 ;;
-    *)           EXTRA_QEMU_ARGS+=("$1"); shift ;;
+    --fw)            FW="$2"; shift 2 ;;
+    --headless)      HEADLESS=1; shift ;;
+    --wake-hud)      WAKE_HUD=1; HEADLESS=1; shift ;;
+    --reset-settings) RESET_SETTINGS=1; shift ;;
+    --timeout)       TIMEOUT_SEC="$2"; shift 2 ;;
+    --trace)         TRACE_CALLS="$2"; shift 2 ;;
+    --out-png)       OUT_PNG="$2"; shift 2 ;;
+    -h|--help)       usage; exit 0 ;;
+    *)               EXTRA_QEMU_ARGS+=("$1"); shift ;;
   esac
 done
 
@@ -69,7 +72,9 @@ if [[ ! -f "$SNOR" ]]; then
 fi
 
 mkdir -p "$RUN_DIR"
-cp "$SNOR" "$RUN_DIR/snor_run.bin"
+if [[ "$RESET_SETTINGS" -eq 1 || ! -f "$RUN_DIR/snor_run.bin" ]]; then
+  cp "$SNOR" "$RUN_DIR/snor_run.bin"
+fi
 cp "$RUN_DIR/nand_z52.img" "$RUN_DIR/nand_run.img"
 rm -f "$RUN_DIR/frame.ppm" "$RUN_DIR/qmp.sock" "$RUN_DIR/z52_run.log" "$RUN_DIR/z52_trace.log"
 

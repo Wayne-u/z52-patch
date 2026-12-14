@@ -17,10 +17,11 @@ from pathlib import Path
 
 STATE_RAM_VA = 0x0A165F0000
 LOG_STATE_VA = STATE_RAM_VA + 0x100
+MENU_STATE_VA = STATE_RAM_VA + 0x1E0
 SOCK_DEFAULT = Path(os.environ.get("Z52_RUN_DIR", str(Path.home() / "z52-qemu-build" / "run_z52"))) / "qmp.sock"
 
 STATE_NAMES = {0: "INERT", 1: "ARMED", 2: "DISARMED"}
-SRC_NAMES = {0: "NONE", 1: "SD_FILE", 2: "CMD"}
+SRC_NAMES = {0: "NONE", 1: "SD_FILE", 2: "CMD", 3: "MENU"}
 LOG_NAMES = {0: "N-Log", 1: "S-Log3", 2: "Log3G10"}
 
 
@@ -138,8 +139,8 @@ def format_status(w: list[int]) -> dict:
     }
 
 
-def format_log_status(w: list[int]) -> dict:
-    magic, ver, req, applied, va_mode, bk, applies, restores = w
+def format_log_status(w: list[int], persist_word: int) -> dict:
+    magic, ver, req, applied, va_mode, bk, applies, restores, pload, psaves, ntag, nname = w
     return {
         "magic": hex(magic),
         "magic_ok": magic == 0x5A35324C,
@@ -150,6 +151,11 @@ def format_log_status(w: list[int]) -> dict:
         "backup_ready": bool(bk),
         "apply_count": applies,
         "restore_count": restores,
+        "persist_loaded": bool(pload),
+        "persist_saves": psaves,
+        "persist_word": hex(persist_word),
+        "nctg_tag_count": ntag,
+        "nctg_name_count": nname,
     }
 
 
@@ -167,7 +173,8 @@ def main() -> None:
         print(f"[+] Sent Z52_CMD_{action.upper()} ({cmd_val}) to {STATE_RAM_VA + 0x0C:#x} via GDB :{gdb_port}")
     elif action == "log-status":
         qmp = QmpClient(sock)
-        print(json.dumps(format_log_status(read_words(qmp, LOG_STATE_VA, 8)), indent=2))
+        pw = read_words(qmp, 0x0A03EA2374, 1)[0]
+        print(json.dumps(format_log_status(read_words(qmp, LOG_STATE_VA, 12), pw), indent=2))
     elif action == "log-mode":
         mode_str = (sys.argv[2] if len(sys.argv) > 2 else "").lower()
         mode_map = {"nlog": 0, "slog3": 1, "log3g10": 2}
@@ -179,15 +186,34 @@ def main() -> None:
     elif action == "log-tables":
         qmp = QmpClient(sock)
         snap = {
-            "m1_slot1": read_i16s(qmp, 0x0A029C68E2, 9),
-            "rgb15_peak": read_u16s(qmp, 0x0A029C6CBA + 228 * 2, 1)[0],
-            "nlg12_peak": read_u16s(qmp, 0x0A029C8654 + 228 * 2, 1)[0],
-            "m2_slot1": read_i16s(qmp, 0x0A029CB52E, 9),
+            "m1_nlog": read_i16s(qmp, 0x0A029C68E2, 9),
+            "rgb15_r_first4": read_u16s(qmp, 0x0A029C6E84, 4),
+            "rgb15_g_first4": read_u16s(qmp, 0x0A029C704E, 4),
+            "rgb15_b_first4": read_u16s(qmp, 0x0A029C7218, 4),
+            "rgb15_r_peak": read_u16s(qmp, 0x0A029C6E84 + 228 * 2, 1)[0],
+            "nlg12_first4": read_u16s(qmp, 0x0A029C82C0, 4),
+            "nlg12_peak": read_u16s(qmp, 0x0A029C82C0 + 228 * 2, 1)[0],
+            "m2_nlog": read_i16s(qmp, 0x0A029CB52E, 9),
             "cpxs_node0": read_i16s(qmp, 0x0A029CBF20, 6),
+            "va_mat_lcd": read_i16s(qmp, 0x0A02810BA0 + 2, 9),
+            "va_mat_evf": read_i16s(qmp, 0x0A02810BB8 + 2, 9),
+            "va_curb_lcd_mid": read_u16s(qmp, 0x0A02811938 + 20 * 2, 4),
+            "va_cb_word": hex(read_words(qmp, 0x0A02F8DFA0, 1)[0]),
         }
         print(json.dumps(snap, indent=2))
+    elif action == "menu-status":
+        qmp = QmpClient(sock)
+        ve, vr, ol, se, pl, last = read_words(qmp, MENU_STATE_VA, 6)
+        print(json.dumps({
+            "video_entry_cnt": ve,
+            "video_refresh_cnt": vr,
+            "open_log_cnt": ol,
+            "sub_entry_cnt": se,
+            "pick_log_cnt": pl,
+            "last_picked_row": LOG_NAMES.get(last, f"UNKNOWN({last})"),
+        }, indent=2))
     else:
-        print("Usage: z52_gate_ctl.py [status|arm|disarm|log-status|log-mode <nlog|slog3|log3g10>|log-tables]", file=sys.stderr)
+        print("Usage: z52_gate_ctl.py [status|arm|disarm|log-status|log-mode <nlog|slog3|log3g10>|log-tables|menu-status]", file=sys.stderr)
         sys.exit(2)
 
 

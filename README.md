@@ -129,3 +129,10 @@ print(s.recv(4096).decode())
 3. **重打包与独立校验**：调用 `pkg.replace_main()` 生成新固件包，并用 `verify_package_pair()` 验证除允许范围外其余字节 100% 一致且 SHA-1/CRC16 合法。
 4. **QEMU 实机仿真验证**：先用 `./qemu/run_z52.sh --fw <eg2270_patched.bi> --headless --trace <hook_va>` 确认 Hook 命中且能正常进入实时取景，再开 GUI 窗口实测交互。
 5. **绝对不要跳过 QEMU 直接刷机**：任何涉及可执行代码或菜单结构的修改，必须先通过 `verify_package_pair` 与 QEMU 启动验证。
+
+## 5. 参考链接
+https://github.com/RdWing/z63patch
+
+https://github.com/XinmiaoZhao/NikonFirmwarePatch
+
+https://github.com/J-X-C-Z/Z63-Ultra

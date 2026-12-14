@@ -56,6 +56,17 @@ void z52_gate_poll(void) {
     z52_modules_tick();
 }
 
+void z52_gate_arm_from_menu(void) {
+    volatile z52_gate_state_t *st = z52_gate_state();
+    z52_gate_init_if_needed(st);
+    if (st->state != Z52_STATE_ARMED) {
+        st->state      = Z52_STATE_ARMED;
+        st->arm_source = Z52_ARM_SRC_MENU;
+        st->ever_armed = 1u;
+        __asm__ volatile("dmb ishst" ::: "memory");
+    }
+}
+
 int z52_is_armed(void) {
     volatile z52_gate_state_t *st = z52_gate_state();
     if (st->magic != Z52_GATE_MAGIC) {
