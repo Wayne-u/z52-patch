@@ -16,10 +16,12 @@ import sys
 from pathlib import Path
 
 STATE_RAM_VA = 0x0A165F0000
+LOG_STATE_VA = STATE_RAM_VA + 0x100
 SOCK_DEFAULT = Path(os.environ.get("Z52_RUN_DIR", str(Path.home() / "z52-qemu-build" / "run_z52"))) / "qmp.sock"
 
 STATE_NAMES = {0: "INERT", 1: "ARMED", 2: "DISARMED"}
 SRC_NAMES = {0: "NONE", 1: "SD_FILE", 2: "CMD"}
+LOG_NAMES = {0: "N-Log", 1: "S-Log3", 2: "Log3G10"}
 
 
 class QmpClient:
@@ -50,17 +52,43 @@ class QmpClient:
         return self.cmd("human-monitor-command", {"command-line": line}).get("return", "")
 
 
-def read_gate_words(qmp: QmpClient) -> list[int]:
-    out = qmp.hmp(f"xp /9wx {STATE_RAM_VA:#x}")
+def read_words(qmp: QmpClient, addr: int, count: int) -> list[int]:
+    out = qmp.hmp(f"xp /{count}wx {addr:#x}")
     words: list[int] = []
     for line in out.splitlines():
         if ":" not in line:
             continue
         rhs = line.split(":", 1)[1]
         words.extend(int(tok, 16) for tok in re.findall(r"0x[0-9a-fA-F]+", rhs))
-    if len(words) < 9:
-        raise RuntimeError(f"Failed to parse gate state from HMP output:\n{out}")
-    return words[:9]
+    if len(words) < count:
+        raise RuntimeError(f"Failed to parse {count} words at {addr:#x}:\n{out}")
+    return words[:count]
+
+
+def read_i16s(qmp: QmpClient, addr: int, count: int) -> list[int]:
+    out = qmp.hmp(f"xp /{count}hd {addr:#x}")
+    vals: list[int] = []
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        rhs = line.split(":", 1)[1]
+        vals.extend(int(tok) for tok in re.findall(r"-?\d+", rhs))
+    return vals[:count]
+
+
+def read_u16s(qmp: QmpClient, addr: int, count: int) -> list[int]:
+    out = qmp.hmp(f"xp /{count}hu {addr:#x}")
+    vals: list[int] = []
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        rhs = line.split(":", 1)[1]
+        vals.extend(int(tok) for tok in re.findall(r"\d+", rhs))
+    return vals[:count]
+
+
+def read_gate_words(qmp: QmpClient) -> list[int]:
+    return read_words(qmp, STATE_RAM_VA, 9)
 
 
 def gdb_write_u32(host: str, port: int, addr: int, val: int) -> None:
@@ -110,9 +138,24 @@ def format_status(w: list[int]) -> dict:
     }
 
 
+def format_log_status(w: list[int]) -> dict:
+    magic, ver, req, applied, va_mode, bk, applies, restores = w
+    return {
+        "magic": hex(magic),
+        "magic_ok": magic == 0x5A35324C,
+        "version": ver,
+        "requested_mode": LOG_NAMES.get(req, f"UNKNOWN({req})"),
+        "applied_mode": LOG_NAMES.get(applied, f"UNKNOWN({applied})"),
+        "view_assist_mode": LOG_NAMES.get(va_mode, f"UNKNOWN({va_mode})"),
+        "backup_ready": bool(bk),
+        "apply_count": applies,
+        "restore_count": restores,
+    }
+
+
 def main() -> None:
     action = sys.argv[1] if len(sys.argv) > 1 else "status"
-    sock = Path(sys.argv[2]) if len(sys.argv) > 2 else SOCK_DEFAULT
+    sock = Path(os.environ.get("Z52_QMP_SOCK", str(SOCK_DEFAULT)))
     gdb_port = int(os.environ.get("Z52_GDB_PORT", "1234"))
 
     if action == "status":
@@ -122,8 +165,29 @@ def main() -> None:
         cmd_val = 1 if action == "arm" else 2
         gdb_write_u32("127.0.0.1", gdb_port, STATE_RAM_VA + 0x0C, cmd_val)
         print(f"[+] Sent Z52_CMD_{action.upper()} ({cmd_val}) to {STATE_RAM_VA + 0x0C:#x} via GDB :{gdb_port}")
+    elif action == "log-status":
+        qmp = QmpClient(sock)
+        print(json.dumps(format_log_status(read_words(qmp, LOG_STATE_VA, 8)), indent=2))
+    elif action == "log-mode":
+        mode_str = (sys.argv[2] if len(sys.argv) > 2 else "").lower()
+        mode_map = {"nlog": 0, "slog3": 1, "log3g10": 2}
+        if mode_str not in mode_map:
+            print("Usage: z52_gate_ctl.py log-mode <nlog|slog3|log3g10>", file=sys.stderr)
+            sys.exit(2)
+        gdb_write_u32("127.0.0.1", gdb_port, LOG_STATE_VA + 0x08, mode_map[mode_str])
+        print(f"[+] Set requested_mode={mode_str} ({mode_map[mode_str]}) at {LOG_STATE_VA + 0x08:#x}")
+    elif action == "log-tables":
+        qmp = QmpClient(sock)
+        snap = {
+            "m1_slot1": read_i16s(qmp, 0x0A029C68E2, 9),
+            "rgb15_peak": read_u16s(qmp, 0x0A029C6CBA + 228 * 2, 1)[0],
+            "nlg12_peak": read_u16s(qmp, 0x0A029C8654 + 228 * 2, 1)[0],
+            "m2_slot1": read_i16s(qmp, 0x0A029CB52E, 9),
+            "cpxs_node0": read_i16s(qmp, 0x0A029CBF20, 6),
+        }
+        print(json.dumps(snap, indent=2))
     else:
-        print("Usage: z52_gate_ctl.py [status|arm|disarm] [qmp.sock]", file=sys.stderr)
+        print("Usage: z52_gate_ctl.py [status|arm|disarm|log-status|log-mode <nlog|slog3|log3g10>|log-tables]", file=sys.stderr)
         sys.exit(2)
 
 

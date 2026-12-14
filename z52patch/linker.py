@@ -108,20 +108,24 @@ def link_elfs(
 
     require(cave_va + len(out) <= limit_va, f"Linked image ({len(out)}B) exceeds cave limit {limit_va:#x}")
 
-    # Build global defined symbol table
-    global_defs: dict[str, int] = {}
+    # Build global defined symbol table (STB_GLOBAL overrides STB_WEAK)
+    global_defs: dict[str, tuple[int, int]] = {}  # name -> (va, bind)
     exported: dict[str, int] = {}
     for obj_idx, (_sections, _strtab, syms) in enumerate(parsed):
         for sym in syms:
             if (obj_idx, sym["section"]) in placed and sym["name"] and not sym["name"].startswith("$"):
                 va = placed[(obj_idx, sym["section"])] + sym["val"]
-                exported[sym["name"]] = va
-                if sym["bind"] in (1, 2):  # STB_GLOBAL, STB_WEAK
-                    require(
-                        sym["name"] not in global_defs or sym["bind"] == 2,
-                        f"Duplicate global symbol: {sym['name']}",
-                    )
-                    global_defs.setdefault(sym["name"], va)
+                if sym["bind"] == 1:  # STB_GLOBAL (strong)
+                    if sym["name"] in global_defs and global_defs[sym["name"]][1] == 1:
+                        raise ValueError(f"Duplicate global symbol: {sym['name']}")
+                    global_defs[sym["name"]] = (va, 1)
+                    exported[sym["name"]] = va
+                elif sym["bind"] == 2:  # STB_WEAK
+                    if sym["name"] not in global_defs:
+                        global_defs[sym["name"]] = (va, 2)
+                        exported[sym["name"]] = va
+                else:
+                    exported.setdefault(sym["name"], va)
 
     relocations: list[dict] = []
     for obj_idx, (sections, _strtab, syms) in enumerate(parsed):
@@ -136,10 +140,12 @@ def link_elfs(
                 r_off, r_info, r_addend = struct.unpack_from("<QQq", raw, at)
                 r_type, r_sym = r_info & 0xFFFFFFFF, r_info >> 32
                 sym = syms[r_sym]
-                if (obj_idx, sym["section"]) in placed:
+                if sym["bind"] == 2 and sym["name"] in global_defs and global_defs[sym["name"]][1] == 1:
+                    sym_va = global_defs[sym["name"]][0]
+                elif (obj_idx, sym["section"]) in placed:
                     sym_va = placed[(obj_idx, sym["section"])] + sym["val"]
                 elif sym["section"] == 0 and sym["name"] in global_defs:
-                    sym_va = global_defs[sym["name"]]
+                    sym_va = global_defs[sym["name"]][0]
                 elif sym["section"] == 0 and sym["name"] in ext_syms:
                     sym_va = ext_syms[sym["name"]]
                 elif sym["section"] == 0 and sym["name"].startswith("original_"):

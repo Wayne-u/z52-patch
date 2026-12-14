@@ -27,6 +27,9 @@ static void z52_gate_init_if_needed(volatile z52_gate_state_t *st) {
     st->magic = Z52_GATE_MAGIC;
 }
 
+/* Weak module tick hook overridden when feature modules (e.g. z52_log.c) are linked in */
+__attribute__((weak)) void z52_modules_tick(void) {}
+
 void z52_gate_poll(void) {
     volatile z52_gate_state_t *st = z52_gate_state();
     z52_gate_init_if_needed(st);
@@ -49,6 +52,8 @@ void z52_gate_poll(void) {
             }
         }
     }
+
+    z52_modules_tick();
 }
 
 int z52_is_armed(void) {
