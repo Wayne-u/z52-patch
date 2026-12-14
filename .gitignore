@@ -1,0 +1,20 @@
+# Sensitive / binary firmware & key material (NEVER commit or share)
+origin_bin/
+keys_backup/
+unpacked_z52/
+dumps/
+qemu/snor_user_z52.bin
+
+# Build & runtime outputs
+build/
+references/
+__pycache__/
+*.pyc
+*.log
+*.ppm
+*.png
+*.img
+*.sock
+*.DO_NOT_FLASH
+*.bi
+*.bin

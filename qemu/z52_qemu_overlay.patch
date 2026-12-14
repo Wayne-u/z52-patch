@@ -1,0 +1,232 @@
+From cedd065e10510de876f0d98e1502e9424e42318e Mon Sep 17 00:00:00 2001
+From: Z52 Dev <z52@local>
+Date: Mon, 14 Dec 2026 18:02:17 +0800
+Subject: [PATCH] Nikon Z5 II C1.20 QEMU bring-up: DRAM map, SD2, GENADC, I2C1
+ 0x18, MCU replies, Z5 II log hooks
+
+---
+ hw/arm/nikon-z63-mcu.h      | 34 ++++++++++++++++++++++++++++------
+ hw/arm/nikon-z63-sensorif.h |  2 +-
+ hw/arm/nikon-z63-stm32.h    |  8 ++++----
+ hw/arm/nikon-z63.c          | 30 ++++++++++++++++++------------
+ z63-tools/plugins/z63log.c  |  7 +++----
+ 5 files changed, 54 insertions(+), 27 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-mcu.h b/hw/arm/nikon-z63-mcu.h
+index 9aa4414..3f62f69 100644
+--- a/hw/arm/nikon-z63-mcu.h
++++ b/hw/arm/nikon-z63-mcu.h
+@@ -56,7 +56,7 @@
+  * re-read against. None is recovered MCU data.
+  *
+  *   version        family 1 kind 1 (28 bytes: request version at [1], the
+- *                  EXPEED's own version "02.00.i1" at [4], body "Z6_3" at
++ *                  EXPEED's own version "02.00.i1" at [4], body "Z5_2" at
+  *                  [0x10], a byte at [0x18]) is answered at once with kind
+  *                  2 on route 1: [1] the request version, [4..0xd] the MCU
+  *                  firmware's version, [0x10..0x17] its body ID, and for
+@@ -66,8 +66,8 @@
+  *                  (runtime/ex-boot-evidence/ex-boot-findings.md:
+  *                  "03.00.00", "Z 8"); the two strings here are this
+  *                  body's, read from the package's MCU image
+- *                  ex2010_0200a0.bi (file 0x56b04: "Z6_3", 0x56b0c:
+- *                  "02.00.a0"), and the EXPEED's decoder sub_4100CE80 reads
++ *                  ex2010_0200a0.bi (file 0x56b04: "Z5_2", 0x56b0c:
++ *                  "01.00.00"), and the EXPEED's decoder sub_4100CE80 reads
+  *                  exactly those fields (10 bytes from [4], four u16s from
+  *                  [0x10], [0x18] for version 2) into message 10. The Z 8
+  *                  notes put this before BootInfo, so the power status
+@@ -160,7 +160,7 @@
+ #define Z63_MCU_INST_TX     0       /* EXPEED -> MCU */
+ #define Z63_MCU_INST_RX     1       /* MCU -> EXPEED */
+ #define Z63_MCU_WORD_NS     2000    /* per clocking step, a choice */
+-#define Z63_MCU_STEP_NS     50000   /* handshake edges, a choice */
++#define Z63_MCU_STEP_NS     2000000 /* handshake edges (2 ms for Z5 II RX re-arm) */
+ #define Z63_MCU_LOG_FRAMES  400
+ #define Z63_MCU_SETTLE_NS   (3 * NANOSECONDS_PER_SECOND) /* a choice */
+ 
+@@ -487,8 +487,8 @@ static void z63_mcu_request(Z63Mcu *m, const uint8_t *f)
+         return;                     /* not the last part of a request */
+     }
+     if (family == 1 && kind == 1) {
+-        static const uint8_t ex_version[10] = "02.00.a0";
+-        static const uint8_t ex_body[8] = "Z6_3";
++        static const uint8_t ex_version[10] = "01.00.00";
++        static const uint8_t ex_body[8] = "Z5_2";
+         uint8_t v[28] = { 2 };
+         unsigned ver = f[9] <= 2 ? f[9] : 0;
+ 
+@@ -523,6 +523,18 @@ static void z63_mcu_request(Z63Mcu *m, const uint8_t *f)
+     } else if (family == 1 && kind == 4) {
+         body[0] = 5;
+         z63_mcu_send(m, 1, route, body, 5);
++    } else if (family == 1 && kind == 32 && len >= 6) {
++        body[0] = 33;
++        body[4] = f[12];
++        body[5] = f[13];
++        z63_mcu_send(m, 1, route, body, 6);
++    } else if (family == 13 && kind == 5) {
++        body[0] = 0x85;
++        body[9] = 0x02;
++        z63_mcu_send(m, 13, route, body, 16);
++    } else if (family == 17 && kind == 3) {
++        body[0] = 4;
++        z63_mcu_send(m, 17, route, body, 8);
+     } else if (family == 10 && (kind & 1) && kind < 0x0f) {
+         body[0] = kind + 1;
+         z63_mcu_send(m, 10, route, body, 8);
+@@ -609,6 +621,16 @@ static void z63_mcu_step(void *opaque)
+         m->out_busy = true;
+         m->rx_ready = true;
+         z63_mcu_lines(m);
++        timer_mod(m->step_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000000ULL);
++    } else if (m->out_busy && m->out_pos == 0 && m->in_pos == 0) {
++        /* EXPEED missed the EXT_INT_3 rising edge while re-arming; re-pulse. */
++        m->rx_ready = false;
++        z63_mcu_lines(m);
++        m->rx_ready = true;
++        z63_mcu_lines(m);
++        timer_mod(m->step_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000000ULL);
+     }
+ }
+ 
+diff --git a/hw/arm/nikon-z63-sensorif.h b/hw/arm/nikon-z63-sensorif.h
+index 9969d65..fcdcc74 100644
+--- a/hw/arm/nikon-z63-sensorif.h
++++ b/hw/arm/nikon-z63-sensorif.h
+@@ -230,7 +230,7 @@ static const uint16_t z63_sensorif_dev190_bank1_offsets[] = {
+  * enable is +0x50), and +0x60, by sub_40C2B5D4 (0x40c2b5ec). Storage.
+  */
+ static const uint16_t z63_sensorif_dev18e_ack_offsets[] = {
+-    0x0054, 0x0060,
++    0x004c, 0x0054, 0x0058, 0x005c, 0x0060,
+ };
+ 
+ /*
+diff --git a/hw/arm/nikon-z63-stm32.h b/hw/arm/nikon-z63-stm32.h
+index 7c699ba..09edcd7 100644
+--- a/hw/arm/nikon-z63-stm32.h
++++ b/hw/arm/nikon-z63-stm32.h
+@@ -190,7 +190,7 @@ struct Z63Stm32 {
+         bool clock;
+         int64_t clock_base_s;           /* seconds since 2000 at epoch */
+         int64_t clock_epoch_ns;
+-    } i2c_dev[5];
++    } i2c_dev[6];
+ 
+     struct Z63Stm32I2c {
+         Z63Stm32 *mcu;
+@@ -1180,9 +1180,9 @@ static void z63_stm32_i2c_irq(Z63Stm32I2c *c)
+  */
+ typedef struct Z63Stm32I2cDev Z63Stm32I2cDev;
+ 
+-static const struct { uint8_t bus, addr; } z63_stm32_i2c_dev_at[5] = {
+-    { 0, 0x32 }, { 0, 0x61 }, { 0, 0x69 },      /* I2C1 */
+-    { 3, 0x22 }, { 3, 0x23 },                   /* FMPI2C1 */
++static const struct { uint8_t bus, addr; } z63_stm32_i2c_dev_at[6] = {
++    { 0, 0x18 }, { 0, 0x32 }, { 0, 0x61 }, { 0, 0x69 }, /* I2C1 (0x18: Z5 II temp) */
++    { 3, 0x22 }, { 3, 0x23 },                           /* FMPI2C1 */
+ };
+ 
+ /*
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 2179453..ce2185c 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -293,8 +293,8 @@ typedef struct Z63ImagePlacement {
+ 
+ static const Z63ImagePlacement z63_image_in_dram[] = {
+     { 0x40200000ULL, 0x00a00000ULL, 0xa15c00000ULL },
+-    { 0x40c00000ULL, 0x00c00000ULL, 0xa16600000ULL },
+-    { 0x40168000ULL, 0x0002d000ULL, 0xa17200000ULL },
++    { 0x40c00000ULL, 0x00a00000ULL, 0xa16600000ULL },
++    { 0x40168000ULL, 0x00026000ULL, 0xa17000000ULL },
+ };
+ #define Z63_IMAGE_ENTRY      Z63_IMAGE_LOAD_BASE
+ #define Z63_BOOT_HEADER      Z63_IMAGE_WINDOW_BASE
+@@ -451,7 +451,7 @@ static const hwaddr z63_dspmem_more[] = {
+ 
+ /* TOP block: identity word at offset 0, configuration words above it. */
+ #define Z63_TOP_BASE        0x0D150000ULL
+-#define Z63_TOP_SIZE        0x250
++#define Z63_TOP_SIZE        0x400
+ 
+ /* Clock/power configuration bank (CGN in the Linux DTB). */
+ #define Z63_CGN_BASE        0x0D152000ULL
+@@ -802,6 +802,8 @@ typedef struct NikonZ63State {
+     uint32_t upk[Z63_UPK_SIZE / 4];
+ 
+     Z63StorageState storage;   /* SD host band, 0x17820000 */
++    MemoryRegion z52_sd2_region; /* Z5 II second SD slot band 0x17b00000..0x17ba0000 */
++    MemoryRegion z52_sd2_phy;    /* Z5 II second SD PHY 0x1a800000..0x1a810000 */
+     Z63Display display;
+     Z63Scanout scanout;
+     MemoryRegion work_sram;
+@@ -2359,17 +2361,10 @@ static const MemoryRegionOps z63_gpio_ops = {
+ 
+ static bool z63_top_is_config(hwaddr addr)
+ {
+-    switch (addr) {
+-    case 0x004: /* mode selector written with 8 by the TOP init loop */
+-    case 0x008: /* 3-bit selector written by 0x40c2eb6c */
+-    case 0x180: case 0x184: case 0x188: /* pin/display clock setup */
+-    case 0x208: case 0x20c: case 0x210: case 0x214:
+-    case 0x21c: case 0x220: case 0x224:
+-    case 0x234: case 0x23c: case 0x240: case 0x248:
++    if (addr == 0x004 || addr == 0x008) {
+         return true;
+-    default:
+-        return false;
+     }
++    return addr >= 0x100 && addr < Z63_TOP_SIZE;
+ }
+ 
+ static uint64_t z63_top_read(void *opaque, hwaddr addr, unsigned size)
+@@ -2926,6 +2921,13 @@ static uint64_t z63_win_read(void *opaque, hwaddr addr, unsigned size)
+         z63_stop_read(w->name, w->base + addr, size);
+         return 0;
+     }
++    /* Z5 II GENADC channels 0..3 (0x0e002010..0x0e00201c): 0 maps to +127C
++     * in Z5 II's thermistor LUT (0x4166d920), causing instant overheat shutdown.
++     * Mid-scale 0x200 (512) maps to +24.9C room temperature. */
++    if (w->base + addr >= 0x0e002010ULL && w->base + addr <= 0x0e00201cULL &&
++        w->words[addr / 4] == 0) {
++        return 0x200;
++    }
+     return w->words[addr / 4];
+ }
+ 
+@@ -4732,6 +4734,10 @@ static void z63_init(MachineState *machine)
+     memory_region_init_io(&s->top, OBJECT(machine), &z63_top_ops, s,
+                           "z63-top", Z63_TOP_SIZE);
+     memory_region_add_subregion(sysmem, Z63_TOP_BASE, &s->top);
++    memory_region_init_ram(&s->z52_sd2_region, NULL, "z52-sd2", 0xa0000, &error_fatal);
++    memory_region_add_subregion(sysmem, 0x17b00000ULL, &s->z52_sd2_region);
++    memory_region_init_ram(&s->z52_sd2_phy, NULL, "z52-sd2-phy", 0x400000, &error_fatal);
++    memory_region_add_subregion(sysmem, 0x1a800000ULL, &s->z52_sd2_phy);
+ 
+     /* Clock/power configuration bank (see z63_cgn_write). */
+     memory_region_init_io(&s->cgn, OBJECT(machine), &z63_cgn_ops, s,
+diff --git a/z63-tools/plugins/z63log.c b/z63-tools/plugins/z63log.c
+index c9e8c80..cdf5cbe 100644
+--- a/z63-tools/plugins/z63log.c
++++ b/z63-tools/plugins/z63log.c
+@@ -52,10 +52,9 @@ typedef struct Hook {
+ } Hook;
+ 
+ static const Hook hooks[] = {
+-    { 0x40c06924, ARCH_A53, "log" },     /* sub_40C06924 */
+-    { 0x401842f8, ARCH_A53, "syslog" },  /* syslog_wri_log */
+-    { 0x080214c0, ARCH_M4,  "mcu" },     /* sub_80214C0 */
+-    { 0x40eb1414, ARCH_A53, "error" },   /* sub_40EB1414: camera error */
++    { 0x40c069b0, ARCH_A53, "log" },     /* Z5 II sub_40C069B0 */
++    { 0x40c06cfc, ARCH_A53, "log" },     /* Z5 II sub_40C06CFC */
++    { 0x40e9e8c0, ARCH_A53, "error" },   /* Z5 II sub_40E9E8C0: camera error */
+ };
+ 
+ #define MAX_VCPUS 16
+-- 
+2.53.0
+
