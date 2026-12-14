@@ -3,8 +3,12 @@
 #define Z52_FN(f) ((uint64_t)(uintptr_t)(f))
 
 /* Forward declarations needed by generated z52_menu_gen.h */
+uint64_t    z52_menu_photo_entry(void *window);
+uint64_t    z52_menu_photo_refresh(void *window);
 uint64_t    z52_menu_video_entry(void *window);
 uint64_t    z52_menu_video_refresh(void *window);
+uint64_t    z52_menu_setup_entry(void *window);
+uint64_t    z52_menu_setup_refresh(void *window);
 uint64_t    z52_menu_sub_entry(void *window);
 void        z52_menu_open_nraw(struct z52_nav *n);
 static void z52_menu_open_custom(uint32_t item_idx);
@@ -14,7 +18,7 @@ void        z52_menu_pick_custom(struct z52_nav *n);
 
 #include "z52_menu_gen.h"
 
-/* Match the native font face, size, and alignment of stock video menu labels */
+/* Match the native font face, size, and alignment of stock menu labels */
 __attribute__((noinline)) static void z52_menu_apply_font(uint32_t slot) {
     if (slot < Z52_MENU_SLOT_FONT_FIRST || slot > Z52_MENU_SLOT_FONT_LAST) {
         return;
@@ -67,6 +71,35 @@ void z52_menu_refresh_all_texts(void) {
     }
 }
 
+/* Runtime dynamic registration API for WL.PATCH modules */
+int z52_menu_register_dynamic(uint32_t target, const z52_menu_item_t *item) {
+    if (target >= Z52_MENU_TARGET_COUNT || !item || !item->title || !item->options) {
+        return -1;
+    }
+    if (item->option_count == 0u || item->option_count > 8u) {
+        return -2;
+    }
+    volatile z52_menu_dyn_reg_t *reg = z52_menu_dyn_reg();
+    if (reg->magic != Z52_MENU_DYN_MAGIC) {
+        reg->count = 0u;
+        for (uint32_t i = 0u; i < Z52_MENU_MAX_DYNAMIC; i++) {
+            reg->targets[i] = 0u;
+            reg->items[i]   = 0ULL;
+        }
+        __asm__ volatile("dmb ishst" ::: "memory");
+        reg->magic = Z52_MENU_DYN_MAGIC;
+    }
+    uint32_t idx = reg->count;
+    if (idx >= Z52_MENU_MAX_DYNAMIC) {
+        return -3;
+    }
+    reg->targets[idx] = target;
+    reg->items[idx]   = (uint64_t)(uintptr_t)item;
+    __asm__ volatile("dmb ishst" ::: "memory");
+    reg->count = idx + 1u;
+    return (int)idx;
+}
+
 __attribute__((noinline)) static void set_sub_descriptor(
     uint64_t elements, uint64_t items, uint64_t events, uint16_t count) {
     *(volatile uint64_t *)(uintptr_t)FW_SUB_ELEMENTS_VA = elements;
@@ -86,20 +119,13 @@ static int find_active_custom_item(void) {
     return -1;
 }
 
-/* Video Recording Menu entry handler (replaces fw_video_entry at 0x0A028ECF78) */
-uint64_t z52_menu_video_entry(void *window) {
-    z52_menu_state()->video_entry_cnt++;
-    z52_menu_refresh_all_texts();
-    return fw_video_entry(window);
-}
-
-/* Video Recording Menu refresh handler (replaces fw_video_refresh at 0x0A028ECF98) */
-uint64_t z52_menu_video_refresh(void *window) {
-    uint64_t ret = fw_video_refresh(window);
-    z52_menu_state()->video_refresh_cnt++;
+static void bind_target_rows(void *window, uint32_t target) {
     z52_menu_refresh_all_texts();
     for (uint32_t i = 0u; i < Z52_MENU_ITEM_COUNT; i++) {
         const z52_menu_item_desc_t *desc = &k_z52_menu_items[i];
+        if (desc->target != target) {
+            continue;
+        }
         void *val_w = fw_row_value(window, desc->parent_item_id, FW_MENU_VALUE_WIDGET);
         if (val_w) {
             fw_text_bind(val_w, desc->value_slot);
@@ -109,6 +135,47 @@ uint64_t z52_menu_video_refresh(void *window) {
             fw_row_enable(row_w, 0u);
         }
     }
+}
+
+/* Photo Shooting Menu (0x01A) entry & refresh handlers */
+uint64_t z52_menu_photo_entry(void *window) {
+    z52_menu_state()->video_entry_cnt++;
+    z52_menu_refresh_all_texts();
+    return fw_photo_entry(window);
+}
+
+uint64_t z52_menu_photo_refresh(void *window) {
+    uint64_t ret = fw_photo_refresh(window);
+    z52_menu_state()->video_refresh_cnt++;
+    bind_target_rows(window, Z52_MENU_TARGET_PHOTO);
+    return ret;
+}
+
+/* Video Recording Menu (0x105) entry & refresh handlers */
+uint64_t z52_menu_video_entry(void *window) {
+    z52_menu_state()->video_entry_cnt++;
+    z52_menu_refresh_all_texts();
+    return fw_video_entry(window);
+}
+
+uint64_t z52_menu_video_refresh(void *window) {
+    uint64_t ret = fw_video_refresh(window);
+    z52_menu_state()->video_refresh_cnt++;
+    bind_target_rows(window, Z52_MENU_TARGET_VIDEO);
+    return ret;
+}
+
+/* Setup Menu (0x297) entry & refresh handlers */
+uint64_t z52_menu_setup_entry(void *window) {
+    z52_menu_state()->video_entry_cnt++;
+    z52_menu_refresh_all_texts();
+    return fw_setup_entry(window);
+}
+
+uint64_t z52_menu_setup_refresh(void *window) {
+    uint64_t ret = fw_setup_refresh(window);
+    z52_menu_state()->video_refresh_cnt++;
+    bind_target_rows(window, Z52_MENU_TARGET_SETUP);
     return ret;
 }
 

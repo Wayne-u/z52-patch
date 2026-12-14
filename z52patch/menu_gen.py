@@ -1,4 +1,4 @@
-"""Declarative native Video Recording Menu & Sub-page 0x114 table generator."""
+"""Declarative native Multi-Menu (Photo / Video / Setup) & Sub-page 0x114 table generator."""
 from __future__ import annotations
 
 import json
@@ -11,7 +11,7 @@ from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS
 
 from .image import Image, require
 
-# Dynamic text slot & unused item ID pools for Video Recording Menu injection
+# Dynamic text slot & unused item ID pools shared across Photo / Video / Setup menus
 MENU_SLOT_SUB_TITLE = 270
 MENU_SLOT_SUB_OPT_BASE = 271   # 271..278: shared across all sub-pages (max 8 options)
 MENU_MAX_OPTIONS = 8
@@ -25,10 +25,77 @@ MENU_KIND_CODES = {
     "toggle": "Z52_MENU_KIND_TOGGLE",
 }
 
+MENU_VALID_TARGETS = ("photo", "video", "setup")
+MENU_TARGET_CODES = {
+    "photo": "Z52_MENU_TARGET_PHOTO",
+    "video": "Z52_MENU_TARGET_VIDEO",
+    "setup": "Z52_MENU_TARGET_SETUP",
+}
+
+MENU_TARGET_META: dict[str, dict] = {
+    "photo": {
+        "label": "Photo Shooting Menu (0x01A)",
+        "stock_count": FW_DATA.STOCK_PHOTO_COUNT,
+        "rows_ptr_va": FW_DATA.PHOTO_ROWS_PTR_VA,
+        "events_ptr_va": FW_DATA.PHOTO_EVENTS_PTR_VA,
+        "count_va": FW_DATA.PHOTO_COUNT_VA,
+        "stock_rows": FW_DATA.STOCK_PHOTO_ROWS,
+        "stock_events": FW_DATA.STOCK_PHOTO_EVENTS,
+        "entry_ptr_va": FW_DATA.PHOTO_ENTRY_PTR_VA,
+        "refresh_ptr_va": FW_DATA.PHOTO_REFRESH_PTR_VA,
+        "fw_entry_key": "fw_photo_entry",
+        "fw_refresh_key": "fw_photo_refresh",
+        "rows_sym": "z52_menu_photo_rows",
+        "events_sym": "z52_menu_photo_events",
+        "hook_entry_sym": "z52_menu_photo_entry",
+        "hook_refresh_sym": "z52_menu_photo_refresh",
+        "has_macro": "Z52_MENU_HAS_PHOTO",
+        "total_macro": "Z52_MENU_PHOTO_TOTAL_ROWS",
+    },
+    "video": {
+        "label": "Video Recording Menu (0x105)",
+        "stock_count": FW_DATA.STOCK_VIDEO_COUNT,
+        "rows_ptr_va": FW_DATA.VIDEO_ROWS_PTR_VA,
+        "events_ptr_va": FW_DATA.VIDEO_EVENTS_PTR_VA,
+        "count_va": FW_DATA.VIDEO_COUNT_VA,
+        "stock_rows": FW_DATA.STOCK_VIDEO_ROWS,
+        "stock_events": FW_DATA.STOCK_VIDEO_EVENTS,
+        "entry_ptr_va": FW_DATA.VIDEO_ENTRY_PTR_VA,
+        "refresh_ptr_va": FW_DATA.VIDEO_REFRESH_PTR_VA,
+        "fw_entry_key": "fw_video_entry",
+        "fw_refresh_key": "fw_video_refresh",
+        "rows_sym": "z52_menu_rows",
+        "events_sym": "z52_menu_events",
+        "hook_entry_sym": "z52_menu_video_entry",
+        "hook_refresh_sym": "z52_menu_video_refresh",
+        "has_macro": "Z52_MENU_HAS_VIDEO",
+        "total_macro": "Z52_MENU_TOTAL_ROWS",
+    },
+    "setup": {
+        "label": "Setup Menu (0x297)",
+        "stock_count": FW_DATA.STOCK_SETUP_COUNT,
+        "rows_ptr_va": FW_DATA.SETUP_ROWS_PTR_VA,
+        "events_ptr_va": FW_DATA.SETUP_EVENTS_PTR_VA,
+        "count_va": FW_DATA.SETUP_COUNT_VA,
+        "stock_rows": FW_DATA.STOCK_SETUP_ROWS,
+        "stock_events": FW_DATA.STOCK_SETUP_EVENTS,
+        "entry_ptr_va": FW_DATA.SETUP_ENTRY_PTR_VA,
+        "refresh_ptr_va": FW_DATA.SETUP_REFRESH_PTR_VA,
+        "fw_entry_key": "fw_setup_entry",
+        "fw_refresh_key": "fw_setup_refresh",
+        "rows_sym": "z52_menu_setup_rows",
+        "events_sym": "z52_menu_setup_events",
+        "hook_entry_sym": "z52_menu_setup_entry",
+        "hook_refresh_sym": "z52_menu_setup_refresh",
+        "has_macro": "Z52_MENU_HAS_SETUP",
+        "total_macro": "Z52_MENU_SETUP_TOTAL_ROWS",
+    },
+}
+
 
 @dataclass(frozen=True)
 class MenuItemSpec:
-    """Declarative native Video Recording Menu row + sub-page specification."""
+    """Declarative native Photo / Video / Setup Menu row + sub-page specification."""
 
     id: str
     title: str
@@ -38,11 +105,13 @@ class MenuItemSpec:
     after_stock_row: int = 9
     kind: str = "choice"
     category: str = "video"
+    target: str = "video"
 
     def __post_init__(self) -> None:
         require(bool(self.id), "MenuItemSpec.id must not be empty")
         require(bool(self.title), f"MenuItemSpec '{self.id}' title must not be empty")
         require(self.kind in MENU_VALID_KINDS, f"MenuItemSpec '{self.id}' invalid kind: {self.kind!r}")
+        require(self.target in MENU_VALID_TARGETS, f"MenuItemSpec '{self.id}' invalid target: {self.target!r}")
         require(
             1 <= len(self.options) <= MENU_MAX_OPTIONS,
             f"MenuItemSpec '{self.id}' must have 1..{MENU_MAX_OPTIONS} options",
@@ -56,8 +125,11 @@ class MenuItemSpec:
         require(self.pick_fn.isidentifier(), f"MenuItemSpec '{self.id}' invalid pick_fn: {self.pick_fn!r}")
 
 
-def allocate_menu_items(specs: list[MenuItemSpec], stock_count: int = FW_DATA.STOCK_VIDEO_COUNT) -> list[dict]:
-    """Deterministically allocate item IDs and dynamic text slots for N menu items."""
+def allocate_menu_items(
+    specs: list[MenuItemSpec],
+    stock_count: int | None = None,
+) -> list[dict]:
+    """Deterministically allocate globally unique item IDs and text slots across all menu targets."""
     require(len(specs) > 0, "allocate_menu_items called with no menu specs")
 
     seen_ids: set[str] = set()
@@ -67,7 +139,17 @@ def allocate_menu_items(specs: list[MenuItemSpec], stock_count: int = FW_DATA.ST
     for idx, spec in enumerate(specs):
         require(spec.id not in seen_ids, f"Duplicate MenuItemSpec id: '{spec.id}'")
         seen_ids.add(spec.id)
-        require(0 <= spec.after_stock_row < stock_count, f"Invalid after_stock_row for {spec.id}")
+
+        target_stock_count = (
+            stock_count
+            if (stock_count is not None and spec.target == "video")
+            else MENU_TARGET_META[spec.target]["stock_count"]
+        )
+        require(
+            0 <= spec.after_stock_row < target_stock_count,
+            f"Invalid after_stock_row {spec.after_stock_row} for {spec.id} "
+            f"(target='{spec.target}' has {target_stock_count} stock rows)",
+        )
 
         label_slot = MENU_SLOT_ITEM_BASE + idx * 2
         value_slot = label_slot + 1
@@ -84,6 +166,7 @@ def allocate_menu_items(specs: list[MenuItemSpec], stock_count: int = FW_DATA.ST
                 "title": spec.title,
                 "kind": spec.kind,
                 "category": spec.category,
+                "target": spec.target,
                 "options": list(spec.options),
                 "after_stock_row": spec.after_stock_row,
                 "parent_item_id": parent_id,
@@ -103,7 +186,7 @@ def generate_menu_tables_header(
     specs: list[MenuItemSpec],
     out_path: Path,
 ) -> list[dict]:
-    """Extract stock Z5 II Video Menu tables and emit build-time gen/z52_menu_gen.h for N items."""
+    """Extract stock Z5 II Photo/Video/Setup Menu tables and emit build-time gen/z52_menu_gen.h."""
     require(len(specs) > 0, "generate_menu_tables_header called with no menu specs")
 
     def u64(va: int) -> int:
@@ -121,24 +204,25 @@ def generate_menu_tables_header(
                 return out
         raise ValueError(f"Unterminated event table at {at:#x}")
 
-    # Validate stock Video Recording Menu invariants before deriving any table
-    require(u64(FW_DATA.VIDEO_ROWS_PTR_VA) == FW_DATA.STOCK_VIDEO_ROWS, "Unexpected VIDEO_ROWS pointer")
-    require(u64(FW_DATA.VIDEO_EVENTS_PTR_VA) == FW_DATA.STOCK_VIDEO_EVENTS, "Unexpected VIDEO_EVENTS pointer")
-    require(u16(FW_DATA.VIDEO_COUNT_VA) == FW_DATA.STOCK_VIDEO_COUNT, "Unexpected VIDEO_COUNT")
+    # Always validate sub-page 0x114 & Video row 9 template (used as the verified custom row blueprint)
     require(u64(FW_DATA.SUB_ELEMENTS_VA) == FW_DATA.STOCK_SUB_ELEMENTS, "Unexpected SUB_ELEMENTS")
     require(u64(FW_DATA.SUB_ITEMS_VA) == FW_DATA.STOCK_SUB_ITEMS, "Unexpected SUB_ITEMS")
     require(u64(FW_DATA.SUB_EVENTS_VA) == FW_DATA.STOCK_SUB_EVENTS, "Unexpected SUB_EVENTS")
     require(u16(FW_DATA.SUB_COUNT_VA) == FW_DATA.STOCK_SUB_COUNT, "Unexpected SUB_COUNT")
-    require(u64(FW_DATA.VIDEO_ENTRY_PTR_VA) == FW_FUNCS["fw_video_entry"], "Unexpected VIDEO_ENTRY")
-    require(u64(FW_DATA.VIDEO_REFRESH_PTR_VA) == FW_FUNCS["fw_video_refresh"], "Unexpected VIDEO_REFRESH")
     require(u64(FW_DATA.SUB_ENTRY_PTR_VA) == FW_FUNCS["fw_sub_entry"], "Unexpected SUB_ENTRY")
 
-    stock_count = FW_DATA.STOCK_VIDEO_COUNT
-    rows = [struct.unpack("<11I", img.read(FW_DATA.STOCK_VIDEO_ROWS + i * 44, 44)) for i in range(stock_count)]
-    events = list(struct.unpack(f"<{stock_count}Q", img.read(FW_DATA.STOCK_VIDEO_EVENTS, stock_count * 8)))
-
-    require(rows[9][6] == 0x3011, f"Unexpected stock row 9 item id: {rows[9][6]:#x}")
-    nraw_trans = read_event_table(events[9])
+    video_stock_rows = [
+        struct.unpack("<11I", img.read(FW_DATA.STOCK_VIDEO_ROWS + i * 44, 44))
+        for i in range(FW_DATA.STOCK_VIDEO_COUNT)
+    ]
+    video_stock_events = list(
+        struct.unpack(
+            f"<{FW_DATA.STOCK_VIDEO_COUNT}Q",
+            img.read(FW_DATA.STOCK_VIDEO_EVENTS, FW_DATA.STOCK_VIDEO_COUNT * 8),
+        )
+    )
+    require(video_stock_rows[9][6] == 0x3011, f"Unexpected stock video row 9 item id: {video_stock_rows[9][6]:#x}")
+    nraw_trans = read_event_table(video_stock_events[9])
     parent_guard = FW_FUNCS["fw_parent_guard"]
     opens = [r for r in nraw_trans if r[3] == FW_DATA.OPEN_SUBPAGE]
     require(bool(opens) and all(r[2] in (0, parent_guard) for r in opens), "Unexpected row 9 transitions")
@@ -156,16 +240,36 @@ def generate_menu_tables_header(
     )
     sub_ok = next(iter(ok_handlers))
 
-    allocated = allocate_menu_items(specs, stock_count=stock_count)
+    allocated = allocate_menu_items(specs)
 
-    # Build combined row and event lists (46 + N entries)
-    inserts_after: dict[int, list[dict]] = {}
+    by_target: dict[str, list[dict]] = {t: [] for t in MENU_VALID_TARGETS}
     for item in allocated:
-        inserts_after.setdefault(item["after_stock_row"], []).append(item)
+        by_target[item["target"]].append(item)
 
-    row_template = rows[9]  # Row 9 (N-RAW) has the verified sub-page row layout
+    # Validate invariants for every target menu that has at least 1 custom item
+    target_stock_tables: dict[str, tuple[list[tuple[int, ...]], list[int]]] = {}
+    for target in MENU_VALID_TARGETS:
+        if not by_target[target]:
+            continue
+        meta = MENU_TARGET_META[target]
+        require(u64(meta["rows_ptr_va"]) == meta["stock_rows"], f"Unexpected {target} ROWS pointer")
+        require(u64(meta["events_ptr_va"]) == meta["stock_events"], f"Unexpected {target} EVENTS pointer")
+        require(u16(meta["count_va"]) == meta["stock_count"], f"Unexpected {target} COUNT")
+        require(
+            u64(meta["entry_ptr_va"]) == FW_FUNCS[meta["fw_entry_key"]],
+            f"Unexpected {target} ENTRY handler",
+        )
+        require(
+            u64(meta["refresh_ptr_va"]) == FW_FUNCS[meta["fw_refresh_key"]],
+            f"Unexpected {target} REFRESH handler",
+        )
+        sc = meta["stock_count"]
+        t_rows = [struct.unpack("<11I", img.read(meta["stock_rows"] + i * 44, 44)) for i in range(sc)]
+        t_events = list(struct.unpack(f"<{sc}Q", img.read(meta["stock_events"], sc * 8)))
+        target_stock_tables[target] = (t_rows, t_events)
+
+    row_template = video_stock_rows[9]  # Row 9 (N-RAW) has the verified sub-page row layout
     guard_2ae = FW_FUNCS["fw_event_guard_2ae"]
-    total_rows = stock_count + len(allocated)
 
     def fmt_row(vals: Iterable[int]) -> str:
         return "{" + ", ".join(f"{v:#x}u" for v in vals) + "}"
@@ -189,32 +293,34 @@ def generate_menu_tables_header(
         "#define Z52_MENU_GEN_H",
         "",
         f"#define Z52_MENU_ITEM_COUNT      {len(allocated)}u",
-        f"#define Z52_MENU_TOTAL_ROWS      {total_rows}u",
         f"#define Z52_SLOT_SUB_TITLE       {MENU_SLOT_SUB_TITLE}u",
         f"#define Z52_SLOT_SUB_OPT_BASE    {MENU_SLOT_SUB_OPT_BASE}u",
         f"#define Z52_MENU_SLOT_FONT_FIRST {MENU_SLOT_SUB_OPT_BASE}u",
         f"#define Z52_MENU_SLOT_FONT_LAST  {MENU_SLOT_ITEM_BASE + len(allocated) * 2 - 1}u",
-        "",
-        "/* Feature menu callbacks */",
     ]
+    for target in MENU_VALID_TARGETS:
+        meta = MENU_TARGET_META[target]
+        has_t = 1 if by_target[target] else 0
+        total_t = meta["stock_count"] + len(by_target[target])
+        lines.append(f"#define {meta['has_macro']:<24} {has_t}u")
+        lines.append(f"#define {meta['total_macro']:<24} {total_t}u")
+
+    lines.extend(["", "/* Feature menu callbacks */"])
     for item in allocated:
         lines.append(f"extern uint32_t {item['get_fn']}(void);")
         lines.append(f"extern void     {item['pick_fn']}(uint32_t idx);")
 
-    lines.extend([
-        "",
-        "/* Per-item open trampoline declarations */",
-    ])
+    lines.extend(["", "/* Per-item open trampoline declarations */"])
     for item in allocated:
         lines.append(f"static void z52_menu_open_item_{item['index']}(struct z52_nav *n);")
 
-    lines.extend([
-        "",
-        "/* Parent transition tables */",
-        f"static const uint64_t z52_menu_trans_nraw[{len(nraw_trans)}][4] = {{",
-        *fmt_parent_trans("z52_menu_open_nraw", "0ull", f"{parent_guard:#x}ull"),
-        "};",
-    ])
+    lines.extend(["", "/* Parent transition tables */"])
+    if by_target["video"]:
+        lines.extend([
+            f"static const uint64_t z52_menu_trans_nraw[{len(nraw_trans)}][4] = {{",
+            *fmt_parent_trans("z52_menu_open_nraw", "0ull", f"{parent_guard:#x}ull"),
+            "};",
+        ])
     for item in allocated:
         idx = item["index"]
         lines.extend([
@@ -227,44 +333,57 @@ def generate_menu_tables_header(
             "};",
         ])
 
-    lines.extend([
-        "",
-        f"/* Expanded {total_rows}-row Video Recording Menu table */",
-        f"const uint32_t z52_menu_rows[{total_rows}][11] = {{",
-    ])
-    for i, r in enumerate(rows):
-        lines.append(f"    {fmt_row(r)}, /* stock {i} */")
-        for item in inserts_after.get(i, ()):
-            custom_row = (
-                item["label_slot"],
-                row_template[1],
-                row_template[2],
-                row_template[3],
-                row_template[4] | 0x200,
-                item["value_slot"],
-                item["parent_item_id"],
-                row_template[7],
-                row_template[8],
-                row_template[9],
-                row_template[10],
-            )
-            lines.append(f"    {fmt_row(custom_row)}, /* custom: {item['id']} */")
-    lines.append("};")
-    lines.append(f'_Static_assert(sizeof(z52_menu_rows) == {total_rows}u * 44u, "row table size");')
+    # Emit expanded row & event tables per active menu target
+    for target in MENU_VALID_TARGETS:
+        t_items = by_target[target]
+        if not t_items:
+            continue
+        meta = MENU_TARGET_META[target]
+        t_rows, t_events = target_stock_tables[target]
+        total_rows = meta["stock_count"] + len(t_items)
 
-    lines.extend([
-        "",
-        f"/* Expanded {total_rows}-entry Video Recording Menu event-table pointer array */",
-        f"const uint64_t z52_menu_events[{total_rows}] = {{",
-    ])
-    for i, ev in enumerate(events):
-        if i == 9:
-            lines.append("    Z52_FN(z52_menu_trans_nraw), /* stock 9 */")
-        else:
-            lines.append(f"    {ev:#x}ull, /* stock {i} */")
-        for item in inserts_after.get(i, ()):
-            lines.append(f"    Z52_FN(z52_menu_trans_item_{item['index']}), /* custom: {item['id']} */")
-    lines.append("};")
+        inserts_after: dict[int, list[dict]] = {}
+        for item in t_items:
+            inserts_after.setdefault(item["after_stock_row"], []).append(item)
+
+        lines.extend([
+            "",
+            f"/* Expanded {total_rows}-row {meta['label']} table */",
+            f"const uint32_t {meta['rows_sym']}[{total_rows}][11] = {{",
+        ])
+        for i, r in enumerate(t_rows):
+            lines.append(f"    {fmt_row(r)}, /* stock {i} */")
+            for item in inserts_after.get(i, ()):
+                custom_row = (
+                    item["label_slot"],
+                    row_template[1],
+                    row_template[2],
+                    row_template[3],
+                    row_template[4] | 0x200,
+                    item["value_slot"],
+                    item["parent_item_id"],
+                    row_template[7],
+                    row_template[8],
+                    row_template[9],
+                    row_template[10],
+                )
+                lines.append(f"    {fmt_row(custom_row)}, /* custom: {item['id']} */")
+        lines.append("};")
+        lines.append(f'_Static_assert(sizeof({meta["rows_sym"]}) == {total_rows}u * 44u, "{target} row table size");')
+
+        lines.extend([
+            "",
+            f"/* Expanded {total_rows}-entry {meta['label']} event-table pointer array */",
+            f"const uint64_t {meta['events_sym']}[{total_rows}] = {{",
+        ])
+        for i, ev in enumerate(t_events):
+            if target == "video" and i == 9:
+                lines.append("    Z52_FN(z52_menu_trans_nraw), /* stock 9 */")
+            else:
+                lines.append(f"    {ev:#x}ull, /* stock {i} */")
+            for item in inserts_after.get(i, ()):
+                lines.append(f"    Z52_FN(z52_menu_trans_item_{item['index']}), /* custom: {item['id']} */")
+        lines.append("};")
 
     lines.extend([
         "",
@@ -292,7 +411,7 @@ def generate_menu_tables_header(
         idx = item["index"]
         n_opt = len(item["options"])
         lines.append("")
-        lines.append(f"/* Custom item {idx}: {item['id']} ({item['kind']}) */")
+        lines.append(f"/* Custom item {idx}: {item['id']} (target={item['target']}, kind={item['kind']}) */")
         lines.append(f"static const uint32_t z52_menu_items_item_{idx}[{n_opt}][11] = {{")
         for oi in range(n_opt):
             opt_row = (
@@ -321,18 +440,20 @@ def generate_menu_tables_header(
 
     lines.extend([
         "",
-        "/* Master descriptor table for all registered custom Video Menu items */",
+        "/* Master descriptor table for all registered custom menu items */",
         f"static const z52_menu_item_desc_t k_z52_menu_items[{len(allocated)}] = {{",
     ])
     for item in allocated:
         idx = item["index"]
         kind_macro = MENU_KIND_CODES[item["kind"]]
+        target_macro = MENU_TARGET_CODES[item["target"]]
         lines.extend([
             "    {",
             f"        .title          = {json.dumps(item['title'])},",
             f"        .options        = z52_menu_opt_labels_{idx},",
             f"        .option_count   = {len(item['options'])}u,",
             f"        .kind           = {kind_macro},",
+            f"        .target         = {target_macro},",
             f"        .parent_item_id = {item['parent_item_id']}u,",
             f"        .opt_item_base  = {item['opt_item_base']}u,",
             f"        .label_slot     = {item['label_slot']}u,",

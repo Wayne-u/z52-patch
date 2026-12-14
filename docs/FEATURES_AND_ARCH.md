@@ -6,16 +6,17 @@ Concise technical overview of the WonderLantern-inspired modular architecture an
 
 ## 1. Architecture Overview
 
-- **Single-Pass AArch64 C Build**: All enabled features compile with `clang --target=aarch64-none-elf` and link into `cave_primary` (`0x408D4000..0x40BEFFFF`, 3.1 MB; `full` preset uses ~112 KB = 3.5%). No Thumb assembly or SD dynamic loader bloat.
+- **Dual Build Modes (Static Preset OR Flash-Once Loader + `SD:/Z52/WL.PATCH`)**:
+  - **Static Preset (`--preset default|full`)**: Single-pass AArch64 C build linked into `cave_primary` (`0x408D4000..0x40BEFFFF`, 3.1 MB).
+  - **Flash-Once Loader (`--build-loader` + `--build-patch`)**: Uses Z5 II C1.20's stock **Dual-View W^X MMU alias** (`VA_EXEC=0x40900000..0x40B7FFFF` ROX ↔ `VA_RW=0x0A16300000..0x0A1657FFFF` RW-, zero MMU hacks, zero relocations). Resident loader (`0x408D4000..0x408FFFFF`, 176 KB, boundary `0x41158498 -> 0x40900000`) provides `z52_fs`, 10 fixed trampolines, `WL52` 64B header + IEEE CRC32 check, `dc cvau` + `ic ialluis` SMP cache sync, and `z52_loader_api_t`. Removing `Z52/WL.PATCH` or placing `Z52/WL.SKIP` boots 100% stock. `loader_manifest.json` warns if loader reflash is required vs SD-only copy.
 - **Domain-Grouped Feature Registry (`features/__init__.py`)**:
   - Domains: `core/`, `video/`, `display/`, `photo/`, `audio/`.
   - `resolve_features()` enforces canonical `FEATURE_ORDER` (output independent of CLI order/duplicates), transitive `requires`, and symmetric `conflicts`.
 - **Build-Time Shared Hook Bus (`z52patch/hooks.py`)**:
   - Features declare `HookSpec(target_va, orig_callee, fn, stage="before"|"after", priority=50)`.
   - Multiple subscribers on the same BL call site compile into one AArch64 trampoline saving `x0..x7`, running `before` chains, calling the stock callee, and running `after` chains.
-- **Native Video Menu Framework (`z52patch/menu_gen.py` + `runtime/z52_menu_kit.c`)**:
-  - Declarative `MenuItemSpec` (`kind="choice"|"toggle"`) appends custom rows to Nikon's Video Recording Menu (46 + N rows) and shares sub-page `0x114` with automatic font matching and cursor/scroll reset (`w+0x32`, `w+0x58`) on sub-page open.
-  - `full` preset registers 6 rows (`12181..12204`, text slots `280..291` <= 299).
+- **Native 3-Menu Framework (`z52patch/menu_gen.py` + `runtime/z52_menu_kit.c`)**:
+  - Declarative `MenuItemSpec(target="photo"|"video"|"setup", kind="choice"|"toggle")` places items in **Photo Shooting (`0x01A`)**, **Video Recording (`0x105`)**, and **Setup (`0x297`, preserving `Firmware version`)**, sharing sub-page `0x114`, plus `z52_menu_register_dynamic()` for `WL.PATCH`.
 - **Safety Invariants**: `z52patch/crypto.py`, `package.py`, and `verify.py` (`verify_package_pair`, `.DO_NOT_FLASH` default) are strictly isolated; `z52_gate` boots `INERT` by default and restores stock state cleanly on `disarm`.
 
 ---
@@ -38,8 +39,9 @@ Stored in the upper 24 bits of Nikon settings item `0x0F0B` (`0x0A03EA2374`, bit
 
 ## 3. Feature Technical Summary
 
-### 3.1 Multi-Log (`features/video/log/`)
-- Swaps writable `.data` ISP N-Log pipeline (`M1`, `RGB15`, `NLG12`, `M2`, `CPXS`), LCD/EVF View Assist matrices/curves + cache invalidation byte (`0x0A02F8DFA1`), and NCTG metadata tags (`0x0A02987DB0` / `0x0A02988770`) for **N-Log / S-Log3 / Log3G10**.
+### 3.1 Multi-Log (`features/video/log/`) & ZR-Style Video Log Multi-Slot LUT Monitor (`features/video/log_lut/`)
+- **Multi-Log**: Swaps writable `.data` ISP N-Log pipeline (`M1`, `RGB15`, `NLG12`, `M2`, `CPXS`), LCD/EVF View Assist matrices/curves + cache invalidation byte (`0x0A02F8DFA1`), and NCTG metadata tags (`0x0A02987DB0` / `0x0A02988770`) for **N-Log / S-Log3 / Log3G10**.
+- **Video Log Multi-Slot LUT Monitor (`log_lut`)**: Placed in Video Recording Menu (`OFF`, `Slot1 Rec709`, `Slot2 Film`, `Slot3 HiCon`, `Slot4 Custom`). Strictly **monitoring-only**: reads LiveView NV12 `Y+UV` from `DISP1`/`DISP0`, evaluates 17³ trilinear YCbCr→YCbCr viewing LUTs (3 built-in + Slot 4 loaded at runtime from `A:\Z52\LUTS\LOG_LUT.ZLUT` / `B:\...`), paints YUVA422 OSD with sentinel alpha `0xD2` + 4×4 center menu-open guard (never alters recorded video or HUD `0xFF`).
 
 ### 3.2 4K/6K OpenGate & Low-Bitrate N-RAW (`features/video/nraw_opengate/`)
 - **TENC Factor Tables**: Modifies index `7` (stock Normal `15` = 1.5 bpp) in writable `.data` tables `0x0A02AF52C0` & `0x0A02AF5310` (`[10,20,30,40,50,60,70,15,25]`), gated on `FW_VIDEO_FILE_TYPE_VA (0x0A03EA2360) == 6` (N-RAW, leaving still HE-RAW untouched).

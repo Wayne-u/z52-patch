@@ -16,19 +16,23 @@ Z52_CUSTOM_FIRMWARE/
 │   ├── image.py / linker.py       # 零洞检查、expected 校验、AArch64 ELF 链接重定位
 │   ├── builder.py                 # PatchBuilder + Feature 基类 + Cave/RAM 分配器
 │   ├── hooks.py                   # 构建期共享 BL 挂点总线（before/after + 优先级链）
-│   └── menu_gen.py                # 声明式原生 Video 菜单表与动态文本槽生成器
+│   ├── menu_gen.py                # 声明式三菜单（Photo/Video/Setup）表与动态文本槽生成器
+│   └── wl_patch.py                # Flash-Once Loader 与 SD:/Z52/WL.PATCH 打包/重刷检测
 ├── firmware/z52_c120/             # 目标固件单一数据源（package.json / symbols.py / fw_api.h）
 ├── runtime/                       # 可复用的运行时底座（无具体业务逻辑）
 │   ├── z52_ram.h                  # 统一 64 KB RW 状态 RAM 布局 + 编译期对齐断言
 │   ├── z52_gate.c / .h            # 默认 INERT 安全门控 + 心跳分发入口
 │   ├── z52_persist.c / .h         # 共享 SNOR 持久化服务（item 0x0F0B 位域 + CRC8）
-│   ├── z52_menu_kit.c / .h        # 原生 Video 菜单注入框架（Choice/Toggle + 光标复位）
+│   ├── z52_fs.c / .h              # 原生双卡槽 SD FS 封装 + QEMU QSD1 邮箱
+│   ├── z52_loader*.c / .h         # 刷一次加载器 + WL52 ABI + 10 固定跳板 + Dual-View W^X
+│   ├── z52_menu_kit.c / .h        # 原生三菜单（Photo/Video/Setup）注入框架 + 动态注册
 │   └── z52_osd.c / .h             # Display Unit 1 (LCD) YUVA422 OSD 绘图原语
 ├── features/                      # 按领域分组的自包含功能模块
 │   ├── __init__.py                # 确定性 FEATURE_ORDER、互斥冲突校验与预设表
 │   ├── core/gate/                 # 运行时门控与 SNOR 持久化底座
 │   ├── core/ui_zh/                # 默认回退语言切至简体中文（纯 .rodata）
-│   ├── video/log/                 # Multi-Log（S-Log3 / Log3G10 / View Assist / NCTG / 菜单）
+│   ├── video/log/                 # Multi-Log（S-Log3 / Log3G10 / View Assist / NCTG）
+│   ├── video/log_lut/             # ZR 风格视频 Log 多槽位 LUT 监看（内置 3 槽 + SD 槽 4）
 │   ├── video/nraw_opengate/       # 4K/6K OpenGate (3:2) & 6K 16:9 N-RAW + V60 低码率档位
 │   ├── display/false_color/       # 实时取景伪色监看（ARRI IRE / SmallHD IRE）
 │   ├── photo/photo_lut/           # 真 .cube 17³ 3D 照片 LUT（LiveView 预览 + JPEG 直出）
@@ -50,7 +54,13 @@ Z52_CUSTOM_FIRMWARE/
 | `base` | `gate` | 仅安全门控与 SNOR 持久化底座 |
 | `log` | `gate`, `log` | Multi-Log（原厂默认语言） |
 | `default` | `gate`, `log`, `ui_zh` | 稳定主力预设（Multi-Log + 默认简体中文） |
-| `full` | `gate`, `log`, `ui_zh`, `false_color`, `shutter_sound`, `photo_lut`, `nraw_opengate` | 完整功能预设（全部 7 个模块，6 项原生 Video 菜单项） |
+| `full` | `gate`, `log`, `log_lut`, `ui_zh`, `false_color`, `shutter_sound`, `photo_lut`, `nraw_opengate` | 完整功能预设（全部 8 个模块，按 Photo / Video / Setup 三大原生菜单合理分区） |
+
+### 2.1 三大原生菜单合理分区 & 刷一次加载器 (`SD:/Z52/WL.PATCH`)
+- **照片拍摄菜单 (`0x01A`)**：`Photo 3D LUT`
+- **视频录制菜单 (`0x105`)**：`Log type`、`Video Log LUT`（3 组内置监看 LUT + 槽位 4 读取 `SD:/Z52/LUTS/LOG_LUT.ZLUT`）、`N-RAW quality`、`N-RAW format`
+- **设定菜单 (`0x297`)**：`False Color`、`Shutter Sound`（保持 `固件版本` 原位不受影响）
+- **刷一次加载器 (`--build-loader` + `--build-patch`)**：只刷一次 `eg2270_loader.bi`（176 KB 常驻加载器）；后续增删/更新功能仅需替换 SD 卡 `Z52/WL.PATCH`（移除文件或放置 `Z52/WL.SKIP` 即恢复 100% 原厂行为）。仅当加载器 ABI/跳板变化时，构建工具会明确提示重刷。
 
 > **关于 Custom-DISP**：Nikon Z5 II (EXPEED 7) 原厂已内置完整的自定义显示屏循环（菜单 `d16`/`d17`/`g15`/`g16`：Display 1–5、波形图、直方图、虚拟水平仪、网格），因此本项目不重复实现。
 
@@ -70,6 +80,11 @@ python3 tools/selftest.py
 # 构建默认预设 / 完整预设（产物位于 build/default/ 或 build/full/）
 python3 patch.py --preset default
 python3 patch.py --preset full
+
+# 刷一次加载器 + 动态 SD 补丁（无需反复刷机；自动检测是否需要重刷加载器）
+python3 patch.py --build-loader
+python3 patch.py --build-patch
+python3 patch.py --build-patch --features log,log_lut,photo_lut
 
 # 自由组合功能模块（自动解析依赖并按 FEATURE_ORDER 确定性链接）
 python3 patch.py --features log,false_color,photo_lut --dry-run
@@ -102,8 +117,10 @@ python3 tools/z52_ctl.py status
 python3 tools/z52_ctl.py arm                                   # 激活门控
 python3 tools/z52_ctl.py fc-set arri && python3 tools/z52_ctl.py fc-status
 python3 tools/z52_ctl.py lut-set cine_teal && python3 tools/z52_ctl.py lut-status
+python3 tools/z52_ctl.py log-lut-set rec709 force=1 && python3 tools/z52_ctl.py log-lut-status
 python3 tools/z52_ctl.py shutter-set leica && python3 tools/z52_ctl.py shutter-status
 python3 tools/z52_ctl.py nraw-set low 4k3x2 force=1 && python3 tools/z52_ctl.py nraw-status
+python3 tools/z52_ctl.py loader-inject build/sd_card/Z52/WL.PATCH && python3 tools/z52_ctl.py loader-status
 python3 tools/z52_ctl.py log-status && python3 tools/z52_ctl.py persist-status
 ```
 

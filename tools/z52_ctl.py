@@ -12,7 +12,9 @@ Usage:
   python3 tools/z52_ctl.py fc-status | fc-set <off|arri|smallhd>
   python3 tools/z52_ctl.py shutter-status | shutter-set <stock|leica|dslr|film>
   python3 tools/z52_ctl.py lut-status | lut-set <off|cine_teal|kodak_warm|bw_high>
+  python3 tools/z52_ctl.py log-lut-status | log-lut-set <off|rec709|film|hicon|custom|force=0|1>
   python3 tools/z52_ctl.py nraw-status | nraw-set <normal|basic|low|fine|4k16x9|4k3x2|6k16x9|6k3x2|force=0|1> ...
+  python3 tools/z52_ctl.py loader-status | loader-inject <path-to-WL.PATCH>
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ import json
 import os
 import re
 import socket
+import struct
 import sys
 from pathlib import Path
 
@@ -33,6 +36,9 @@ from firmware.z52_c120.symbols import CORE_RAM_SIZE, FW_DATA, STATE_RAM_VA  # no
 GATE_STATE_VA = STATE_RAM_VA + 0x00
 PERSIST_STATE_VA = STATE_RAM_VA + 0x40
 MENU_STATE_VA = STATE_RAM_VA + 0x60
+LOADER_STATE_VA = 0x0A165FF000
+QEMU_STAGING_VA = 0x0A165E0000
+QEMU_EXT_PAYLOAD_VA = 0x0A18000000
 
 SOCK_DEFAULT = Path(os.environ.get("Z52_RUN_DIR", str(Path.home() / "z52-qemu-build" / "run_z52"))) / "qmp.sock"
 MANIFEST_DEFAULT = ROOT / "build" / "default" / "manifest.json"
@@ -41,11 +47,18 @@ MANIFEST_FULL = ROOT / "build" / "full" / "manifest.json"
 STATE_NAMES = {0: "INERT", 1: "ARMED", 2: "DISARMED"}
 SRC_NAMES = {0: "NONE", 1: "SD_FILE", 2: "CMD", 3: "MENU"}
 LOG_NAMES = {0: "N-Log", 1: "S-Log3", 2: "Log3G10"}
+LOG_LUT_NAMES = {0: "OFF", 1: "Slot1 Rec709", 2: "Slot2 Film", 3: "Slot3 HiCon", 4: "Slot4 Custom"}
 FC_NAMES = {0: "OFF", 1: "ARRI IRE", 2: "SmallHD"}
 SHUTTER_NAMES = {0: "Stock", 1: "Leica M", 2: "Mech DSLR", 3: "Film Click"}
 LUT_NAMES = {0: "OFF", 1: "Cine Teal", 2: "Kodak Warm", 3: "B&W High"}
 NRAW_QUAL_NAMES = {0: "Normal 1.5", 1: "Basic 1.0", 2: "Low 0.8", 3: "Fine 2.0"}
 NRAW_FMT_NAMES = {0: "4K 16:9", 1: "4K 3:2 OG", 2: "6K 16:9", 3: "6K 3:2 OG"}
+LOADER_SRC_NAMES = {0: "NONE", 1: "SD_A", 2: "SD_B", 3: "QEMU_MAILBOX", 4: "SKIPPED"}
+LOADER_ST_NAMES = {
+    0x00: "IDLE", 0x01: "OK", 0x02: "NO_FILE", 0x03: "READ_ERR",
+    0x04: "BAD_HDR", 0x05: "BAD_ABI", 0x06: "BAD_ID", 0x07: "BAD_CRC",
+    0x0E: "INIT_FAIL", 0x0F: "SKIPPED",
+}
 
 
 class QmpClient:
@@ -113,9 +126,9 @@ def read_u16s(qmp: QmpClient, addr: int, count: int) -> list[int]:
     return vals[:count]
 
 
-def gdb_write_u32(host: str, port: int, addr: int, val: int) -> None:
-    """Write a little-endian uint32 to guest virtual memory via QEMU GDB RSP (-s)."""
-    s = socket.create_connection((host, port), timeout=5.0)
+def gdb_write_bytes(host: str, port: int, addr: int, data: bytes, chunk_size: int = 1024) -> None:
+    """Write arbitrary bytes to guest virtual memory via QEMU GDB RSP (-s)."""
+    s = socket.create_connection((host, port), timeout=10.0)
     try:
         def send_pkt(payload: str) -> str:
             csum = sum(payload.encode()) & 0xFF
@@ -134,13 +147,19 @@ def gdb_write_u32(host: str, port: int, addr: int, val: int) -> None:
             return ""
 
         s.sendall(b"+")
-        hex_le = val.to_bytes(4, "little").hex()
-        reply = send_pkt(f"M{addr:x},4:{hex_le}")
-        if reply != "OK":
-            raise RuntimeError(f"GDB memory write failed at {addr:#x}: {reply!r}")
+        for off in range(0, len(data), chunk_size):
+            piece = data[off : off + chunk_size]
+            reply = send_pkt(f"M{addr + off:x},{len(piece):x}:{piece.hex()}")
+            if reply != "OK":
+                raise RuntimeError(f"GDB memory write failed at {addr + off:#x}: {reply!r}")
         send_pkt("D")
     finally:
         s.close()
+
+
+def gdb_write_u32(host: str, port: int, addr: int, val: int) -> None:
+    """Write a little-endian uint32 to guest virtual memory via QEMU GDB RSP (-s)."""
+    gdb_write_bytes(host, port, addr, val.to_bytes(4, "little"))
 
 
 def resolve_feature_ram_va(manifest_path: Path | None, feature_name: str) -> int:
@@ -440,6 +459,104 @@ def main() -> None:
             else:
                 print(f"Unknown nraw-set token: {tok!r}", file=sys.stderr)
                 sys.exit(2)
+    elif ns.action == "log-lut-status":
+        ll_va = resolve_feature_ram_va(ns.manifest, "log_lut")
+        qmp = QmpClient(sock)
+        words = read_words(qmp, ll_va, 14)
+        (
+            magic, ver, mode, lv_frames, sd_loaded, last_w, last_h,
+            menu_paused, force_prev, osd_painted, tick_div, sd_probe_done,
+            sd_lo, sd_hi,
+        ) = words
+        print(json.dumps({
+            "ram_va": hex(ll_va),
+            "magic": hex(magic),
+            "magic_ok": magic == 0x5A353256,
+            "version": ver,
+            "mode": LOG_LUT_NAMES.get(mode, f"UNKNOWN({mode})"),
+            "mode_id": mode,
+            "lv_frames": lv_frames,
+            "sd_slot_loaded": bool(sd_loaded),
+            "last_w": last_w,
+            "last_h": last_h,
+            "menu_paused": bool(menu_paused),
+            "force_preview": bool(force_prev),
+            "osd_painted": bool(osd_painted),
+            "tick_div": tick_div,
+            "sd_probe_done": bool(sd_probe_done),
+            "sd_lut_va": hex((sd_hi << 32) | sd_lo),
+        }, indent=2))
+    elif ns.action == "log-lut-set":
+        ll_va = resolve_feature_ram_va(ns.manifest, "log_lut")
+        mode_map = {
+            "off": 0, "rec709": 1, "slot1": 1, "film": 2, "slot2": 2,
+            "hicon": 3, "slot3": 3, "custom": 4, "slot4": 4,
+            "0": 0, "1": 1, "2": 2, "3": 3, "4": 4,
+        }
+        if not ns.args:
+            print("Usage: z52_ctl.py log-lut-set <off|rec709|film|hicon|custom> [force=0|1]", file=sys.stderr)
+            sys.exit(2)
+        for tok in ns.args:
+            t = tok.lower()
+            if t in mode_map:
+                gdb_write_u32("127.0.0.1", gdb_port, ll_va + 0x08, mode_map[t])
+                print(f"[+] Set log_lut.mode={t} ({mode_map[t]}) at {ll_va + 0x08:#x}")
+            elif t in ("force=0", "force=1"):
+                v = int(t.split("=")[1])
+                gdb_write_u32("127.0.0.1", gdb_port, ll_va + 0x20, v)
+                print(f"[+] Set log_lut.force_preview={v} at {ll_va + 0x20:#x}")
+            else:
+                print(f"Unknown log-lut-set token: {tok!r}", file=sys.stderr)
+                sys.exit(2)
+    elif ns.action == "loader-status":
+        qmp = QmpClient(sock)
+        words = read_words(qmp, LOADER_STATE_VA, 14)
+        (
+            magic, abi_ver, loaded, source, patch_crc32, patch_size,
+            feature_mask, tick_cnt, hook_cnt, menu_cnt, load_errs,
+            last_status, probe_ticks, done,
+        ) = words
+        print(json.dumps({
+            "ram_va": hex(LOADER_STATE_VA),
+            "magic": hex(magic),
+            "magic_ok": magic == 0x5A353244,
+            "abi_version": abi_ver,
+            "loaded": bool(loaded),
+            "source": LOADER_SRC_NAMES.get(source, f"UNKNOWN({source})"),
+            "patch_crc32": f"{patch_crc32:#010x}",
+            "patch_size": patch_size,
+            "feature_mask": hex(feature_mask),
+            "tick_count": tick_cnt,
+            "hook_count": hook_cnt,
+            "menu_count": menu_cnt,
+            "load_errors": load_errs,
+            "last_status": LOADER_ST_NAMES.get(last_status, f"UNKNOWN({last_status:#x})"),
+            "probe_ticks": probe_ticks,
+            "done": bool(done),
+        }, indent=2))
+    elif ns.action == "loader-inject":
+        if not arg0:
+            print("Usage: z52_ctl.py loader-inject <path-to-WL.PATCH>", file=sys.stderr)
+            sys.exit(2)
+        patch_path = Path(arg0)
+        raw = patch_path.read_bytes()
+        inline_max = 0xFFC0
+        if len(raw) <= inline_max:
+            payload_va = 0
+            dst_va = QEMU_STAGING_VA + 64
+        else:
+            payload_va = QEMU_EXT_PAYLOAD_VA
+            dst_va = payload_va
+        gdb_write_bytes("127.0.0.1", gdb_port, dst_va, raw)
+        rel_path = b"Z52\\WL.PATCH" + bytes(32 - len(b"Z52\\WL.PATCH"))
+        hdr = struct.pack("<IIIIQQ32s", 0x51534431, 1, len(raw), 0, payload_va, 0, rel_path)
+        gdb_write_bytes("127.0.0.1", gdb_port, QEMU_STAGING_VA, hdr)
+        # Re-arm probe in case loader already timed out waiting for SD
+        gdb_write_u32("127.0.0.1", gdb_port, LOADER_STATE_VA + 0x34, 0)
+        print(
+            f"[+] Injected {patch_path} ({len(raw)} B) into QEMU SD mailbox {QEMU_STAGING_VA:#x} "
+            f"(payload @ {dst_va:#x}) via GDB :{gdb_port}"
+        )
     else:
         ap.print_help()
         sys.exit(2)

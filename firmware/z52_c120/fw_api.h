@@ -18,8 +18,11 @@
 /* ---- SNOR-persisted RAM settings word (item 0x0F0B; bits 0..7 stock) ---- */
 #define FW_PERSIST_WORD_VA        0x0A03EA2374ULL
 
-/* ---- Video Recording Menu & Sub-page 0x114 descriptors ---- */
+/* ---- Native Top-Level Menus (Photo 0x01A, Video 0x105, Setup 0x297, Custom 0x3ED) & Sub-page 0x114 ---- */
+#define FW_PHOTO_PAGE_VA          0x0A028D0780ULL
 #define FW_VIDEO_PAGE_VA          0x0A028C35D0ULL
+#define FW_SETUP_PAGE_VA          0x0A028CDBC0ULL
+#define FW_CUSTOM_PAGE_VA         0x0A028C6230ULL
 #define FW_SUB_PAGE_VA            0x0A028C3A80ULL
 #define FW_SUB_ELEMENTS_VA        (FW_SUB_PAGE_VA + 0x08ULL)
 #define FW_SUB_ITEMS_VA           (FW_SUB_PAGE_VA + 0x10ULL)
@@ -50,6 +53,9 @@
 #define FW_DATA_VA_CURB_LCD_VA    0x0A02811938ULL /* 128 B */
 #define FW_DATA_VA_CURB_EVF_VA    0x0A028119B8ULL /* 128 B */
 #define FW_VA_CB_WORD_VA          0x0A02F8DFA0ULL /* Cache byte CB at byte 1 (0x0A02F8DFA1) */
+#define FW_DISP_VA_STATE_VA       0x0A02F8E154ULL
+#define FW_DISP_VA_MODE_VA        0x0A02F8E158ULL
+#define FW_DISP_VA_HDR_VA         0x0A02F8E15CULL
 
 /* ---- Display Units (EVF=DISP0, LCD=DISP1) MMIO & DRAM bounds ---- */
 #define FW_DISP0_BASE             0x15480000ULL
@@ -97,9 +103,15 @@ extern uint64_t fw_nctg_pc_name(
     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
 
-/* Native UI / Video Menu / Font engine */
+/* Native UI / Multi-Menu / Font engine */
+extern uint64_t fw_photo_entry(void *window);
+extern uint64_t fw_photo_refresh(void *window);
 extern uint64_t fw_video_entry(void *window);
 extern uint64_t fw_video_refresh(void *window);
+extern uint64_t fw_setup_entry(void *window);
+extern uint64_t fw_setup_refresh(void *window);
+extern uint64_t fw_custom_entry(void *window);
+extern uint64_t fw_custom_refresh(void *window);
 extern uint64_t fw_sub_entry(void *window);
 extern void    *fw_row_value(void *window, uint32_t item, uint32_t widget);
 extern void     fw_text_store(const char *text, uint32_t slot, uint32_t style);
@@ -116,5 +128,36 @@ extern uint32_t fw_language(void);
 extern uint32_t fw_font_face(uint32_t language, uint32_t label);
 extern uint32_t fw_font_size(uint32_t language, uint32_t label);
 extern void     fw_font_align(uint32_t language, uint32_t label, uint8_t *h, uint8_t *v);
+
+/* SD Card File I/O API (A:\ Slot 1, B:\ Slot 2) */
+#define FW_FS_O_RDONLY            0x000u
+#define FW_FS_O_CREAT_WRONLY      0x101u
+#define FW_FS_ATTR_NONE           0x00u
+#define FW_FS_ATTR_ARCHIVE        0x20u
+#define FW_FS_STAT_BUF_SIZE       0x240u
+#define FW_FS_STAT_SIZE_LO_OFF    0x218u
+#define FW_FS_STAT_SIZE_HI_OFF    0x21Cu
+#define FW_SD_STATUS_OK           0x04320080u
+
+extern int32_t  fw_fs_open(const char *path, uint32_t flags, uint32_t attr);
+extern int32_t  fw_fs_close(int32_t fd);
+extern int32_t  fw_fs_read(int32_t fd, void *buf, uint32_t len, uint32_t *out_read);
+extern int32_t  fw_fs_write(int32_t fd, const void *buf, uint32_t len, uint32_t *out_written);
+extern uint32_t fw_fs_seek(int32_t fd, uint32_t offset, uint32_t whence, uint32_t *out_pos);
+extern int32_t  fw_fs_rename(const char *old_path, const char *new_path);
+extern int32_t  fw_fs_unlink(const char *path);
+extern int32_t  fw_fs_stat(const char *path, void *stat_buf_0x240);
+extern int32_t  fw_fs_mkdir(const char *path);
+extern int32_t  fw_fs_rmdir(const char *path);
+extern int32_t  fw_fs_dir_exists(const char *path);
+extern int32_t  fw_fs_file_exists(const char *path);
+
+/* Cache maintenance, RTOS heap & SD slot helpers */
+extern void     fw_dcache_clean(const void *buf, uint32_t len);
+extern void     fw_dcache_inv(void *buf, uint32_t len);
+extern void    *fw_heap_alloc(uint32_t size, uint32_t flags);
+extern void     fw_heap_free(void *ptr);
+extern uint32_t fw_sd_active_slot(void);
+extern uint32_t fw_sd_is_mounted(uint32_t flag, uint8_t *out_mounted);
 
 #endif /* Z52_FW_API_H */

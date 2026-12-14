@@ -9,6 +9,7 @@ from .core.ui_zh.feature import UiZhFeature
 from .display.false_color.feature import FalseColorFeature
 from .photo.photo_lut.feature import PhotoLutFeature
 from .video.log.feature import LogFeature
+from .video.log_lut.feature import VideoLogLutFeature
 from .video.nraw_opengate.feature import NrawOpengateFeature
 
 # Canonical build order (inspired by wonder-lantern-z30 FEATURE_ORDER):
@@ -17,6 +18,7 @@ from .video.nraw_opengate.feature import NrawOpengateFeature
 ALL_FEATURES: tuple[type[Feature], ...] = (
     GateFeature,
     LogFeature,
+    VideoLogLutFeature,
     UiZhFeature,
     FalseColorFeature,
     ShutterSoundFeature,
@@ -31,7 +33,7 @@ PRESETS: dict[str, tuple[str, ...]] = {
     "base":    ("gate",),
     "log":     ("gate", "log"),
     "default": ("gate", "log", "ui_zh"),
-    "full":    ("gate", "log", "ui_zh", "false_color", "shutter_sound", "photo_lut", "nraw_opengate"),
+    "full":    ("gate", "log", "log_lut", "ui_zh", "false_color", "shutter_sound", "photo_lut", "nraw_opengate"),
 }
 
 

@@ -42,9 +42,15 @@ FW_FUNCS: dict[str, int] = {
     "fw_nctg_tone_tag":   0x406DB6DC,  # NCTG desc[17]+0x18 tone tag writer
     "fw_nctg_pc_name":    0x406DC41C,  # NCTG desc[56]+0x18 picture-control name writer
 
-    # Native UI / Video Recording Menu / Sub-page / Font engine
-    "fw_video_entry":     0x4057DAFC,  # Video Recording Menu entry handler
-    "fw_video_refresh":   0x4057DE04,  # Video Recording Menu refresh handler
+    # Native UI / Photo, Video, Setup, Custom Menus / Sub-page / Font engine
+    "fw_photo_entry":     0x405ED834,  # Photo Shooting Menu (0x01A) entry handler
+    "fw_photo_refresh":   0x405EDA64,  # Photo Shooting Menu (0x01A) refresh handler
+    "fw_video_entry":     0x4057DAFC,  # Video Recording Menu (0x105) entry handler
+    "fw_video_refresh":   0x4057DE04,  # Video Recording Menu (0x105) refresh handler
+    "fw_setup_entry":     0x405A8938,  # Setup Menu (0x297) entry handler
+    "fw_setup_refresh":   0x405A8BF8,  # Setup Menu (0x297) refresh handler
+    "fw_custom_entry":    0x4058C680,  # Custom Settings Menu (0x3ED) entry handler
+    "fw_custom_refresh":  0x4058C708,  # Custom Settings Menu (0x3ED) refresh handler
     "fw_sub_entry":       0x40577910,  # Sub-page 0x114 entry handler
     "fw_sub_ok":          0x4057797C,  # Sub-page 0x114 stock OK handler
     "fw_row_value":       0x40515C7C,  # Lookup value widget for a menu row item
@@ -66,6 +72,28 @@ FW_FUNCS: dict[str, int] = {
 
     # Hardware JPEG encoder kick
     "fw_jpeg_kick":       0x40C0D800,  # EXPEED 7 HW JPEG encode kick
+
+    # SD Card File I/O API (A:\ Slot 1, B:\ Slot 2; IPC wrappers around 0x402E3CD4)
+    "fw_fs_open":         0x402E3E94,  # int32_t (path, flags, attr) -> fd >= 0
+    "fw_fs_close":        0x402E3EF4,  # int32_t (fd) -> 0
+    "fw_fs_read":         0x402E3F94,  # int32_t (fd, buf, len, &out_read) -> 0
+    "fw_fs_write":        0x402E4000,  # int32_t (fd, buf, len, &out_written) -> 0
+    "fw_fs_seek":         0x402E406C,  # uint32_t (fd, off, whence, &out_pos) -> 1
+    "fw_fs_rename":       0x402E41A0,  # int32_t (old_path, new_path) -> 0
+    "fw_fs_unlink":       0x402E41F0,  # int32_t (path) -> 0
+    "fw_fs_stat":         0x402E423C,  # int32_t (path, stat_buf_0x240) -> 0 (u64 size @ +0x218)
+    "fw_fs_mkdir":        0x402E4338,  # int32_t (path) -> 0
+    "fw_fs_rmdir":        0x402E4388,  # int32_t (path) -> 0
+    "fw_fs_dir_exists":   0x402E45A8,  # int32_t (path) -> 0 if exists
+    "fw_fs_file_exists":  0x402E45F4,  # int32_t (path) -> >= 0 if exists
+
+    # Cache maintenance, RTOS heap & SD slot mount helpers
+    "fw_dcache_clean":    0x40D30B3C,  # void (buf, len)
+    "fw_dcache_inv":      0x40D30BC4,  # void (buf, len)
+    "fw_heap_alloc":      0x40D3168C,  # void *(size, flags)
+    "fw_heap_free":       0x40D316CC,  # void (ptr)
+    "fw_sd_active_slot":  0x40883B18,  # uint32_t () -> 0 (A:\) or 1 (B:\)
+    "fw_sd_is_mounted":   0x40883C50,  # uint32_t (flag, &mounted) -> 0x04320080 on OK
 }
 
 # ---------------------------------------------------------------------------
@@ -85,7 +113,18 @@ FW_DATA = SimpleNamespace(
     # SNOR-persisted RAM settings word (item 0x0F0B; bits 0..7 stock, 8..31 patch)
     PERSIST_WORD_VA=0x0A03EA2374,
 
-    # Video Recording Menu & Sub-page 0x114 descriptors
+    # Photo Shooting Menu (Page ID 0x01A) descriptors
+    PHOTO_PAGE_VA=0x0A028D0780,
+    PHOTO_ROWS_PTR_VA=0x0A028D0790,
+    PHOTO_EVENTS_PTR_VA=0x0A028D0798,
+    PHOTO_COUNT_VA=0x0A028D07A0,
+    STOCK_PHOTO_ROWS=0x43C87158,
+    STOCK_PHOTO_EVENTS=0x43C87998,
+    STOCK_PHOTO_COUNT=48,
+    PHOTO_ENTRY_PTR_VA=0x0A028EAA98,
+    PHOTO_REFRESH_PTR_VA=0x0A028EAAB8,
+
+    # Video Recording Menu (Page ID 0x105) & Sub-page 0x114 descriptors
     VIDEO_PAGE_VA=0x0A028C35D0,
     VIDEO_ROWS_PTR_VA=0x0A028C35E0,
     VIDEO_EVENTS_PTR_VA=0x0A028C35E8,
@@ -96,6 +135,28 @@ FW_DATA = SimpleNamespace(
 
     VIDEO_ENTRY_PTR_VA=0x0A028ECF78,
     VIDEO_REFRESH_PTR_VA=0x0A028ECF98,
+
+    # Setup Menu (Page ID 0x297) descriptors
+    SETUP_PAGE_VA=0x0A028CDBC0,
+    SETUP_ROWS_PTR_VA=0x0A028CDBD0,
+    SETUP_EVENTS_PTR_VA=0x0A028CDBD8,
+    SETUP_COUNT_VA=0x0A028CDBE0,
+    STOCK_SETUP_ROWS=0x43C06E10,
+    STOCK_SETUP_EVENTS=0x43C076D8,
+    STOCK_SETUP_COUNT=51,
+    SETUP_ENTRY_PTR_VA=0x0A028F0E70,
+    SETUP_REFRESH_PTR_VA=0x0A028F0E90,
+
+    # Custom Settings Menu (Page ID 0x3ED) descriptors
+    CUSTOM_PAGE_VA=0x0A028C6230,
+    CUSTOM_ROWS_PTR_VA=0x0A028C6240,
+    CUSTOM_EVENTS_PTR_VA=0x0A028C6248,
+    CUSTOM_COUNT_VA=0x0A028C6250,
+    STOCK_CUSTOM_ROWS=0x43B15C24,
+    STOCK_CUSTOM_EVENTS=0x43B15DB0,
+    STOCK_CUSTOM_COUNT=9,
+    CUSTOM_ENTRY_PTR_VA=0x0A028F44D0,
+    CUSTOM_REFRESH_PTR_VA=0x0A028F44F0,
 
     SUB_PAGE_VA=0x0A028C3A80,
     SUB_ELEMENTS_VA=0x0A028C3A88,

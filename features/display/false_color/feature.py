@@ -26,6 +26,9 @@ class FalseColorFeature(Feature):
                 options=("OFF", "ARRI IRE", "SmallHD"),
                 get_fn="z52_false_color_menu_get",
                 pick_fn="z52_false_color_menu_pick",
-                after_stock_row=9,
+                after_stock_row=50,
+                kind="choice",
+                category="display",
+                target="setup",
             )
         ]

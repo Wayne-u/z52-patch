@@ -52,8 +52,8 @@ class NrawOpengateFeature(Feature):
         return [
             MenuItemSpec(
                 id="nraw_quality",
-                title="N-RAW quality",
-                options=("Normal 1.5", "Basic 1.0", "Low 0.8", "Fine 2.0"),
+                title="N-RAW bitrate",
+                options=("Normal", "Basic", "Low", "Fine"),
                 get_fn="z52_nraw_quality_menu_get",
                 pick_fn="z52_nraw_quality_menu_pick",
                 after_stock_row=9,
@@ -62,7 +62,7 @@ class NrawOpengateFeature(Feature):
             MenuItemSpec(
                 id="nraw_format",
                 title="N-RAW format",
-                options=("4K 16:9", "4K 3:2 OG", "6K 16:9", "6K 3:2 OG"),
+                options=("4K", "4K OG", "6K", "6K OG"),
                 get_fn="z52_nraw_format_menu_get",
                 pick_fn="z52_nraw_format_menu_pick",
                 after_stock_row=9,

@@ -39,9 +39,9 @@ class TestNrawOpengateFeature(unittest.TestCase):
         items = feat.menu_items()
         self.assertEqual(len(items), 2)
         self.assertEqual(items[0].id, "nraw_quality")
-        self.assertEqual(items[0].options, ("Normal 1.5", "Basic 1.0", "Low 0.8", "Fine 2.0"))
+        self.assertEqual(items[0].options, ("Normal", "Basic", "Low", "Fine"))
         self.assertEqual(items[1].id, "nraw_format")
-        self.assertEqual(items[1].options, ("4K 16:9", "4K 3:2 OG", "6K 16:9", "6K 3:2 OG"))
+        self.assertEqual(items[1].options, ("4K", "4K OG", "6K", "6K OG"))
 
     def test_v60_bitrate_math(self) -> None:
         # 4K 16:9 @ 24p: Basic (1.0) & Low (0.8) & Normal (1.5) fit V60 (<= 60 MB/s)

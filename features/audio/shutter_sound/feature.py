@@ -32,8 +32,9 @@ class ShutterSoundFeature(Feature):
                 options=self.MENU_OPTIONS,
                 get_fn="z52_shutter_sound_menu_get",
                 pick_fn="z52_shutter_sound_menu_pick",
-                after_stock_row=9,
+                after_stock_row=50,
                 kind="choice",
                 category="audio",
+                target="setup",
             )
         ]

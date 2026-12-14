@@ -42,9 +42,10 @@ class PhotoLutFeature(Feature):
                 options=PHOTO_LUT_OPTIONS,
                 get_fn="z52_photo_lut_menu_get",
                 pick_fn="z52_photo_lut_menu_pick",
-                after_stock_row=9,
+                after_stock_row=47,
                 kind="choice",
                 category="photo",
+                target="photo",
             )
         ]
 
