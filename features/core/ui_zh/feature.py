@@ -7,6 +7,7 @@ from z52patch.builder import BuildContext, Feature
 
 class UiZhFeature(Feature):
     name = "ui_zh"
+    domain = "core"
     description = "Redirect default UI language slot[0] (JP) to Simplified Chinese (lang[8] + SC font)"
 
     def apply_hooks(self, ctx: BuildContext) -> None:

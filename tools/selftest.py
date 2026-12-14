@@ -2,16 +2,18 @@
 """End-to-end self-test for the Z5 II modular patch toolchain.
 
 Verifies:
-  1. Clang AArch64 compilation & ELF relocation with named FW_FUNCS symbols
-  2. Checked Image edits (zero-check, expected-bytes check, non-overlap check)
-  3. AES-256-CTR + salted SHA-1 + CRC16 repacking & independent verification
-  4. Feature dependency resolution + multi-feature dry-run (base, log, default)
+  1. Host unit tests under tests/ (feature registry/conflicts, allocators, hook bus, menu_gen)
+  2. Clang AArch64 compilation & ELF relocation with named FW_FUNCS symbols
+  3. Checked Image edits (zero-check, expected-bytes check, non-overlap check)
+  4. AES-256-CTR + salted SHA-1 + CRC16 repacking & independent verification
+  5. Feature dependency resolution + multi-feature dry-run (base, log, default)
 """
 from __future__ import annotations
 
 import json
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +38,13 @@ unsigned int z52_selftest_entry(unsigned int x) {
 
 
 def main() -> None:
+    print("[1/5] Running host unit tests under tests/...")
+    suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), pattern="test_*.py")
+    runner = unittest.TextTestRunner(verbosity=1)
+    result = runner.run(suite)
+    if not result.wasSuccessful():
+        sys.exit(1)
+
     fw_path = ROOT / "origin_bin" / "Z5_2_0120.bin"
     aes_path = ROOT / "keys_backup" / "z52_aes_48b.bin"
     salt_path = ROOT / "keys_backup" / "z52_sha1_salt_8b.bin"
@@ -44,7 +53,7 @@ def main() -> None:
     aes_48b = aes_path.read_bytes()
     salt_8b = salt_path.read_bytes()
 
-    print("[1/4] Compiling & linking AArch64 C unit with named FW_FUNCS symbols...")
+    print("[2/5] Compiling & linking AArch64 C unit with named FW_FUNCS symbols...")
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "selftest.c"
         src.write_text(SAMPLE_C, encoding="utf-8")
@@ -57,7 +66,7 @@ def main() -> None:
         )
     print(f"      Linked {len(blob)} bytes, relocs={len(relocs)}, entry={syms['z52_selftest_entry']:#x}")
 
-    print("[2/4] Applying checked cave edit + repacking + independent verification...")
+    print("[3/5] Applying checked cave edit + repacking + independent verification...")
     pkg = Z52Package(stock_raw, aes_48b, salt_8b)
     img = Image(pkg.eg_payload)
     img.put(0x408D4000, blob, "selftest cave injection", zero=True)
@@ -74,7 +83,7 @@ def main() -> None:
     )
     print(json.dumps(report, indent=2))
 
-    print("[3/4] Dry-run verifying all feature presets (base, log, default)...")
+    print("[4/5] Dry-run verifying all feature presets (base, log, default)...")
     with tempfile.TemporaryDirectory() as td:
         for preset_name, feat_names in PRESETS.items():
             builder = PatchBuilder()
@@ -89,7 +98,7 @@ def main() -> None:
                 f"cave={res['cave_used_bytes']}B ram={res['ram_used_bytes']}B edits={res['edit_count']}"
             )
 
-    print("[4/4] ALL Z5 II TOOLCHAIN & MODULAR FEATURE CHECKS PASSED!")
+    print("[5/5] ALL Z5 II TOOLCHAIN & MODULAR FEATURE CHECKS PASSED!")
 
 
 if __name__ == "__main__":

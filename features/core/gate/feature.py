@@ -8,6 +8,7 @@ from z52patch.image import ROOT
 
 class GateFeature(Feature):
     name = "gate"
+    domain = "core"
     description = "Base runtime safety gate (INERT by default) + shared SNOR persistence service"
     c_sources = (
         ROOT / "runtime" / "z52_gate.c",

@@ -26,7 +26,8 @@ def cmd_list() -> None:
     print("Available features:")
     for name, cls in REGISTRY.items():
         deps = f" (requires: {', '.join(cls.requires)})" if cls.requires else ""
-        print(f"  - {name:<12} {cls.description}{deps}")
+        confl = f" (conflicts: {', '.join(cls.conflicts)})" if cls.conflicts else ""
+        print(f"  - [{cls.domain:<7}] {name:<12} {cls.description}{deps}{confl}")
     print("\nPresets:")
     for pname, feats in PRESETS.items():
         print(f"  - {pname:<12} {', '.join(feats)}")

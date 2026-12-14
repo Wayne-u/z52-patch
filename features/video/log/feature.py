@@ -13,6 +13,7 @@ FEAT_DIR = Path(__file__).resolve().parent
 
 class LogFeature(Feature):
     name = "log"
+    domain = "video"
     description = "Multi-Log (S-Log3 / Log3G10) ISP curves, View Assist LUTs, NCTG tags & Video Menu"
     requires = ("gate",)
     c_sources = (FEAT_DIR / "log.c",)

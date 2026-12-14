@@ -19,10 +19,14 @@ struct z52_nav {
     uint32_t next;
 };
 
+#define Z52_MENU_KIND_CHOICE 0u
+#define Z52_MENU_KIND_TOGGLE 1u
+
 typedef struct z52_menu_item_desc {
     const char        *title;
     const char *const *options;
     uint32_t           option_count;
+    uint32_t           kind;
     uint32_t           parent_item_id;
     uint32_t           opt_item_base;
     uint32_t           label_slot;

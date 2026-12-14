@@ -1,18 +1,22 @@
-"""Feature registry, presets, and topological dependency resolver."""
+"""Feature registry, canonical FEATURE_ORDER, presets, and conflict-checked dependency resolver."""
 from __future__ import annotations
 
 from z52patch.builder import Feature
 
-from .gate.feature import GateFeature
-from .log.feature import LogFeature
-from .ui_zh.feature import UiZhFeature
+from .core.gate.feature import GateFeature
+from .core.ui_zh.feature import UiZhFeature
+from .video.log.feature import LogFeature
 
+# Canonical build order (inspired by wonder-lantern-z30 FEATURE_ORDER):
+# builds with the same feature set always produce deterministic output
+# regardless of CLI argument order or duplicates.
 ALL_FEATURES: tuple[type[Feature], ...] = (
     GateFeature,
     LogFeature,
     UiZhFeature,
 )
 
+FEATURE_ORDER: tuple[str, ...] = tuple(cls.name for cls in ALL_FEATURES)
 REGISTRY: dict[str, type[Feature]] = {cls.name: cls for cls in ALL_FEATURES}
 
 PRESETS: dict[str, tuple[str, ...]] = {
@@ -22,27 +26,56 @@ PRESETS: dict[str, tuple[str, ...]] = {
 }
 
 
-def resolve_features(requested: list[str]) -> list[Feature]:
-    """Resolve feature names with dependencies in deterministic topological order."""
-    ordered: list[str] = []
-    visiting: set[str] = set()
-    visited: set[str] = set()
+def resolve_features(
+    requested: list[str],
+    *,
+    registry: dict[str, type[Feature]] | None = None,
+    feature_order: tuple[str, ...] | None = None,
+) -> list[Feature]:
+    """Resolve feature names with dependencies and conflict checks in deterministic order."""
+    reg = registry if registry is not None else REGISTRY
+    order = feature_order if feature_order is not None else tuple(reg.keys())
+    order_rank = {name: i for i, name in enumerate(order)}
 
-    def visit(name: str) -> None:
-        if name in visited:
+    # 1. Expand transitive dependencies and detect cycles / unknown features
+    selected: set[str] = set()
+    visiting: set[str] = set()
+
+    def expand(name: str) -> None:
+        if name in selected:
             return
         if name in visiting:
             raise ValueError(f"Circular feature dependency involving '{name}'")
-        if name not in REGISTRY:
-            raise ValueError(f"Unknown feature '{name}'. Available: {', '.join(REGISTRY)}")
+        if name not in reg:
+            raise ValueError(f"Unknown feature '{name}'. Available: {', '.join(reg)}")
         visiting.add(name)
-        for dep in REGISTRY[name].requires:
-            visit(dep)
+        for dep in reg[name].requires:
+            expand(dep)
         visiting.remove(name)
-        visited.add(name)
-        ordered.append(name)
+        selected.add(name)
 
     for name in requested:
-        visit(name)
+        expand(name)
 
-    return [REGISTRY[name]() for name in ordered]
+    # 2. Enforce mutual-exclusion / conflict declarations (symmetric check)
+    for name in sorted(selected, key=lambda n: order_rank.get(n, len(order_rank))):
+        for conflict in reg[name].conflicts:
+            if conflict in selected:
+                raise ValueError(f"Conflicting features selected: '{name}' conflicts with '{conflict}'")
+
+    # 3. Topological sort with canonical FEATURE_ORDER tie-breaking
+    ordered: list[str] = []
+    emitted: set[str] = set()
+
+    def emit(name: str) -> None:
+        if name in emitted:
+            return
+        for dep in sorted(reg[name].requires, key=lambda n: order_rank.get(n, len(order_rank))):
+            emit(dep)
+        emitted.add(name)
+        ordered.append(name)
+
+    for name in sorted(selected, key=lambda n: order_rank.get(n, len(order_rank))):
+        emit(name)
+
+    return [reg[name]() for name in ordered]

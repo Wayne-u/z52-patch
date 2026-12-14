@@ -27,7 +27,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from features.log.tables import (  # noqa: E402
+from features.video.log.tables import (  # noqa: E402
     VA_CURVEB_LOG3G10_LCD,
     VA_CURVEB_SLOG3_LCD,
     _inv3,

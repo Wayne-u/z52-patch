@@ -129,6 +129,11 @@ uint64_t z52_menu_sub_entry(void *window) {
     }
     uint32_t active_id = desc->opt_item_base + clamped_value(desc);
     if (fw_entry_guard() != 1u) {
+        /* Reset cached list cursor & scroll top so switching between custom sub-pages
+         * of differing option counts never leaves highlight/selection out of sync. */
+        uint64_t w = (uint64_t)(uintptr_t)window;
+        *(volatile uint16_t *)(uintptr_t)(w + 0x32u) = 0u;
+        *(volatile uint16_t *)(uintptr_t)(w + 0x58u) = 0u;
         fw_set_cursor(window, active_id);
     }
     return fw_set_mark(window, active_id, 1u);
