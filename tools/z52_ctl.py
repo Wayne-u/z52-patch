@@ -8,9 +8,11 @@ Usage:
   python3 tools/z52_ctl.py arm | disarm
   python3 tools/z52_ctl.py persist-status
   python3 tools/z52_ctl.py menu-status
-  python3 tools/z52_ctl.py log-status
-  python3 tools/z52_ctl.py log-mode <nlog|slog3|log3g10>
-  python3 tools/z52_ctl.py log-tables
+  python3 tools/z52_ctl.py log-status | log-mode <nlog|slog3|log3g10> | log-tables
+  python3 tools/z52_ctl.py fc-status | fc-set <off|arri|smallhd>
+  python3 tools/z52_ctl.py shutter-status | shutter-set <stock|leica|dslr|film>
+  python3 tools/z52_ctl.py lut-status | lut-set <off|cine_teal|kodak_warm|bw_high>
+  python3 tools/z52_ctl.py nraw-status | nraw-set <normal|basic|low|fine|4k16x9|4k3x2|6k16x9|6k3x2|force=0|1> ...
 """
 from __future__ import annotations
 
@@ -34,10 +36,16 @@ MENU_STATE_VA = STATE_RAM_VA + 0x60
 
 SOCK_DEFAULT = Path(os.environ.get("Z52_RUN_DIR", str(Path.home() / "z52-qemu-build" / "run_z52"))) / "qmp.sock"
 MANIFEST_DEFAULT = ROOT / "build" / "default" / "manifest.json"
+MANIFEST_FULL = ROOT / "build" / "full" / "manifest.json"
 
 STATE_NAMES = {0: "INERT", 1: "ARMED", 2: "DISARMED"}
 SRC_NAMES = {0: "NONE", 1: "SD_FILE", 2: "CMD", 3: "MENU"}
 LOG_NAMES = {0: "N-Log", 1: "S-Log3", 2: "Log3G10"}
+FC_NAMES = {0: "OFF", 1: "ARRI IRE", 2: "SmallHD"}
+SHUTTER_NAMES = {0: "Stock", 1: "Leica M", 2: "Mech DSLR", 3: "Film Click"}
+LUT_NAMES = {0: "OFF", 1: "Cine Teal", 2: "Kodak Warm", 3: "B&W High"}
+NRAW_QUAL_NAMES = {0: "Normal 1.5", 1: "Basic 1.0", 2: "Low 0.8", 3: "Fine 2.0"}
+NRAW_FMT_NAMES = {0: "4K 16:9", 1: "4K 3:2 OG", 2: "6K 16:9", 3: "6K 3:2 OG"}
 
 
 class QmpClient:
@@ -135,27 +143,43 @@ def gdb_write_u32(host: str, port: int, addr: int, val: int) -> None:
         s.close()
 
 
-def resolve_feature_ram_va(manifest_path: Path, feature_name: str) -> int:
-    if manifest_path.exists():
-        m = json.loads(manifest_path.read_text(encoding="utf-8"))
-        slots = m.get("ram_slots", {})
-        if feature_name in slots:
-            return int(slots[feature_name]["va"])
-    return STATE_RAM_VA + CORE_RAM_SIZE
+def resolve_feature_ram_va(manifest_path: Path | None, feature_name: str) -> int:
+    candidates: list[Path] = []
+    if manifest_path is not None:
+        candidates.append(manifest_path)
+    else:
+        candidates.extend([MANIFEST_FULL, MANIFEST_DEFAULT])
+    for path in candidates:
+        if path.exists():
+            m = json.loads(path.read_text(encoding="utf-8"))
+            slots = m.get("ram_slots", {})
+            if feature_name in slots:
+                return int(slots[feature_name]["va"])
+    if feature_name == "log":
+        return STATE_RAM_VA + CORE_RAM_SIZE
+    raise RuntimeError(
+        f"Feature '{feature_name}' RAM slot not found in {[str(p) for p in candidates]}. "
+        "Pass --manifest build/<name>/manifest.json."
+    )
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Inspect/control Z5 II custom firmware in QEMU.")
-    ap.add_argument("--manifest", type=Path, default=MANIFEST_DEFAULT, help="Path to build manifest.json")
+    ap.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Path to build manifest.json (auto-detects build/full or build/default if omitted)",
+    )
     ap.add_argument("action", nargs="?", default="status")
-    ap.add_argument("arg", nargs="?", default=None)
-    args = ap.parse_args()
+    ap.add_argument("args", nargs="*")
+    ns = ap.parse_args()
 
     sock = Path(os.environ.get("Z52_QMP_SOCK", str(SOCK_DEFAULT)))
     gdb_port = int(os.environ.get("Z52_GDB_PORT", "1234"))
-    log_va = resolve_feature_ram_va(args.manifest, "log")
+    arg0 = ns.args[0] if ns.args else None
 
-    if args.action == "status":
+    if ns.action == "status":
         qmp = QmpClient(sock)
         magic, ver, state, cmd, fmask, src, ever, polls, rc = read_words(qmp, GATE_STATE_VA, 9)
         print(json.dumps({
@@ -170,11 +194,11 @@ def main() -> None:
             "poll_count": polls,
             "last_probe_rc": rc,
         }, indent=2))
-    elif args.action in ("arm", "disarm"):
-        cmd_val = 1 if args.action == "arm" else 2
+    elif ns.action in ("arm", "disarm"):
+        cmd_val = 1 if ns.action == "arm" else 2
         gdb_write_u32("127.0.0.1", gdb_port, GATE_STATE_VA + 0x0C, cmd_val)
-        print(f"[+] Sent Z52_CMD_{args.action.upper()} ({cmd_val}) to {GATE_STATE_VA + 0x0C:#x} via GDB :{gdb_port}")
-    elif args.action == "persist-status":
+        print(f"[+] Sent Z52_CMD_{ns.action.upper()} ({cmd_val}) to {GATE_STATE_VA + 0x0C:#x} via GDB :{gdb_port}")
+    elif ns.action == "persist-status":
         qmp = QmpClient(sock)
         valid, payload, saves = read_words(qmp, PERSIST_STATE_VA, 3)
         pw = read_words(qmp, FW_DATA.PERSIST_WORD_VA, 1)[0]
@@ -184,7 +208,7 @@ def main() -> None:
             "save_count": saves,
             "snor_word": hex(pw),
         }, indent=2))
-    elif args.action == "menu-status":
+    elif ns.action == "menu-status":
         qmp = QmpClient(sock)
         ve, vr, oc, se, pk, active, last_item, last_row = read_words(qmp, MENU_STATE_VA, 8)
         print(json.dumps({
@@ -197,7 +221,8 @@ def main() -> None:
             "last_picked_item": last_item,
             "last_picked_row": last_row,
         }, indent=2))
-    elif args.action == "log-status":
+    elif ns.action == "log-status":
+        log_va = resolve_feature_ram_va(ns.manifest, "log")
         qmp = QmpClient(sock)
         pw = read_words(qmp, FW_DATA.PERSIST_WORD_VA, 1)[0]
         magic, ver, req, applied, va_mode, bk, applies, restores, pload, psaves, ntag, nname = read_words(qmp, log_va, 12)
@@ -218,15 +243,16 @@ def main() -> None:
             "nctg_tag_count": ntag,
             "nctg_name_count": nname,
         }, indent=2))
-    elif args.action == "log-mode":
-        mode_map = {"nlog": 0, "slog3": 1, "log3g10": 2}
-        mode_str = (args.arg or "").lower()
+    elif ns.action == "log-mode":
+        log_va = resolve_feature_ram_va(ns.manifest, "log")
+        mode_map = {"nlog": 0, "slog3": 1, "log3g10": 2, "0": 0, "1": 1, "2": 2}
+        mode_str = (arg0 or "").lower()
         if mode_str not in mode_map:
             print("Usage: z52_ctl.py log-mode <nlog|slog3|log3g10>", file=sys.stderr)
             sys.exit(2)
         gdb_write_u32("127.0.0.1", gdb_port, log_va + 0x08, mode_map[mode_str])
         print(f"[+] Set requested_mode={mode_str} ({mode_map[mode_str]}) at {log_va + 0x08:#x}")
-    elif args.action == "log-tables":
+    elif ns.action == "log-tables":
         qmp = QmpClient(sock)
         snap = {
             "m1_nlog": read_i16s(qmp, FW_DATA.DATA_M1_NLOG_VA, 9),
@@ -244,6 +270,175 @@ def main() -> None:
             "va_cb_word": hex(read_words(qmp, FW_DATA.VA_CB_WORD_VA, 1)[0]),
         }
         print(json.dumps(snap, indent=2))
+    elif ns.action == "fc-status":
+        fc_va = resolve_feature_ram_va(ns.manifest, "false_color")
+        qmp = QmpClient(sock)
+        (
+            magic, ver, mode, frames, last_w, last_h, menu_paused,
+            pload, psaves, ticks, dirty, active_disp, menu_hits, clears,
+        ) = read_words(qmp, fc_va, 14)
+        print(json.dumps({
+            "ram_va": hex(fc_va),
+            "magic": hex(magic),
+            "magic_ok": magic == 0x5A353246,
+            "version": ver,
+            "mode": FC_NAMES.get(mode, f"UNKNOWN({mode})"),
+            "mode_id": mode,
+            "active_frames": frames,
+            "last_w": last_w,
+            "last_h": last_h,
+            "menu_paused": bool(menu_paused),
+            "persist_loaded": bool(pload),
+            "persist_saves": psaves,
+            "tick_counter": ticks,
+            "overlay_dirty": bool(dirty),
+            "active_disp": None if active_disp == 0xFFFFFFFF else active_disp,
+            "menu_hits": menu_hits,
+            "clear_count": clears,
+        }, indent=2))
+    elif ns.action == "fc-set":
+        fc_va = resolve_feature_ram_va(ns.manifest, "false_color")
+        mode_map = {"off": 0, "arri": 1, "smallhd": 2, "0": 0, "1": 1, "2": 2}
+        mode_str = (arg0 or "").lower()
+        if mode_str not in mode_map:
+            print("Usage: z52_ctl.py fc-set <off|arri|smallhd>", file=sys.stderr)
+            sys.exit(2)
+        gdb_write_u32("127.0.0.1", gdb_port, fc_va + 0x08, mode_map[mode_str])
+        print(f"[+] Set false_color.mode={mode_str} ({mode_map[mode_str]}) at {fc_va + 0x08:#x}")
+    elif ns.action == "shutter-status":
+        sh_va = resolve_feature_ram_va(ns.manifest, "shutter_sound")
+        qmp = QmpClient(sock)
+        (
+            magic, ver, mode, applied, applies, restores, crc32,
+            pload, psaves, backed_up, redirected,
+        ) = read_words(qmp, sh_va, 11)
+        print(json.dumps({
+            "ram_va": hex(sh_va),
+            "magic": hex(magic),
+            "magic_ok": magic == 0x5A353253,
+            "version": ver,
+            "mode": SHUTTER_NAMES.get(mode, f"UNKNOWN({mode})"),
+            "mode_id": mode,
+            "applied_mode": SHUTTER_NAMES.get(applied, f"UNKNOWN({applied})"),
+            "apply_count": applies,
+            "restore_count": restores,
+            "active_pcm_crc32": f"{crc32:#010x}",
+            "persist_loaded": bool(pload),
+            "persist_saves": psaves,
+            "slots_backed_up": bool(backed_up),
+            "slots_redirected_mask": hex(redirected),
+        }, indent=2))
+    elif ns.action == "shutter-set":
+        sh_va = resolve_feature_ram_va(ns.manifest, "shutter_sound")
+        mode_map = {"stock": 0, "leica": 1, "dslr": 2, "film": 3, "0": 0, "1": 1, "2": 2, "3": 3}
+        mode_str = (arg0 or "").lower()
+        if mode_str not in mode_map:
+            print("Usage: z52_ctl.py shutter-set <stock|leica|dslr|film>", file=sys.stderr)
+            sys.exit(2)
+        gdb_write_u32("127.0.0.1", gdb_port, sh_va + 0x08, mode_map[mode_str])
+        print(f"[+] Set shutter_sound.mode={mode_str} ({mode_map[mode_str]}) at {sh_va + 0x08:#x}")
+    elif ns.action == "lut-status":
+        lut_va = resolve_feature_ram_va(ns.manifest, "photo_lut")
+        qmp = QmpClient(sock)
+        (
+            magic, ver, mode, lv_frames, jpeg_bakes, last_w, last_h, menu_paused,
+            pload, psaves, osd_painted, tick_div, y_lo, y_hi, uv_lo, uv_hi, jpeg_skips,
+        ) = read_words(qmp, lut_va, 17)
+        print(json.dumps({
+            "ram_va": hex(lut_va),
+            "magic": hex(magic),
+            "magic_ok": magic == 0x5A353250,
+            "version": ver,
+            "mode": LUT_NAMES.get(mode, f"UNKNOWN({mode})"),
+            "mode_id": mode,
+            "lv_frames": lv_frames,
+            "jpeg_bakes": jpeg_bakes,
+            "last_w": last_w,
+            "last_h": last_h,
+            "menu_paused": bool(menu_paused),
+            "persist_loaded": bool(pload),
+            "persist_saves": psaves,
+            "osd_painted": bool(osd_painted),
+            "tick_div": tick_div,
+            "last_graded_y": hex((y_hi << 32) | y_lo),
+            "last_graded_uv": hex((uv_hi << 32) | uv_lo),
+            "jpeg_skips": jpeg_skips,
+        }, indent=2))
+    elif ns.action == "lut-set":
+        lut_va = resolve_feature_ram_va(ns.manifest, "photo_lut")
+        mode_map = {
+            "off": 0, "cine_teal": 1, "teal": 1, "kodak_warm": 2, "kodak": 2,
+            "bw_high": 3, "bw": 3, "0": 0, "1": 1, "2": 2, "3": 3,
+        }
+        mode_str = (arg0 or "").lower()
+        if mode_str not in mode_map:
+            print("Usage: z52_ctl.py lut-set <off|cine_teal|kodak_warm|bw_high>", file=sys.stderr)
+            sys.exit(2)
+        gdb_write_u32("127.0.0.1", gdb_port, lut_va + 0x08, mode_map[mode_str])
+        print(f"[+] Set photo_lut.mode={mode_str} ({mode_map[mode_str]}) at {lut_va + 0x08:#x}")
+    elif ns.action == "nraw-status":
+        nr_va = resolve_feature_ram_va(ns.manifest, "nraw_opengate")
+        qmp = QmpClient(sock)
+        words = read_words(qmp, nr_va, 20)
+        (
+            magic, ver, qmode, fmode, applied_tenc, applied_fmt,
+            active_w, active_h, est_mbps, est_mb_s, v60_safe, force_apply,
+            bk_ready, applies, restores, pload, hook_hits,
+        ) = words[:17]
+        nctg_swapped = words[19]
+        tenc0_idx7 = read_words(qmp, FW_DATA.TENC_FACTOR_TBL0_VA + 7 * 4, 1)[0]
+        tenc1_idx7 = read_words(qmp, FW_DATA.TENC_FACTOR_TBL1_VA + 7 * 4, 1)[0]
+        fx4k_wh = read_u16s(qmp, 0x0A02996190, 2)
+        print(json.dumps({
+            "ram_va": hex(nr_va),
+            "magic": hex(magic),
+            "magic_ok": magic == 0x5A35324E,
+            "version": ver,
+            "quality_mode": NRAW_QUAL_NAMES.get(qmode, f"UNKNOWN({qmode})"),
+            "format_mode": NRAW_FMT_NAMES.get(fmode, f"UNKNOWN({fmode})"),
+            "applied_tenc_factor": applied_tenc,
+            "applied_format": NRAW_FMT_NAMES.get(applied_fmt, f"UNKNOWN({applied_fmt})"),
+            "active_w": active_w,
+            "active_h": active_h,
+            "est_mbps": est_mbps,
+            "est_mb_per_s": est_mb_s,
+            "v60_safe": bool(v60_safe),
+            "force_apply": bool(force_apply),
+            "backup_ready": bool(bk_ready),
+            "apply_count": applies,
+            "restore_count": restores,
+            "persist_loaded": bool(pload),
+            "hook_hits": hook_hits,
+            "nctg_swapped": bool(nctg_swapped),
+            "live_tenc0_idx7": tenc0_idx7,
+            "live_tenc1_idx7": tenc1_idx7,
+            "live_fx4k_dims": fx4k_wh,
+        }, indent=2))
+    elif ns.action == "nraw-set":
+        nr_va = resolve_feature_ram_va(ns.manifest, "nraw_opengate")
+        qual_map = {"normal": 0, "basic": 1, "low": 2, "fine": 3}
+        fmt_map = {"4k16x9": 0, "4k3x2": 1, "4kog": 1, "6k16x9": 2, "6k3x2": 3, "6kog": 3}
+        if not ns.args:
+            print(
+                "Usage: z52_ctl.py nraw-set <normal|basic|low|fine> [4k16x9|4k3x2|6k16x9|6k3x2] [force=0|1]",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        for tok in ns.args:
+            t = tok.lower()
+            if t in qual_map:
+                gdb_write_u32("127.0.0.1", gdb_port, nr_va + 0x08, qual_map[t])
+                print(f"[+] Set nraw_opengate.quality_mode={t} ({qual_map[t]}) at {nr_va + 0x08:#x}")
+            elif t in fmt_map:
+                gdb_write_u32("127.0.0.1", gdb_port, nr_va + 0x0C, fmt_map[t])
+                print(f"[+] Set nraw_opengate.format_mode={t} ({fmt_map[t]}) at {nr_va + 0x0C:#x}")
+            elif t in ("force=0", "force=1"):
+                v = int(t.split("=")[1])
+                gdb_write_u32("127.0.0.1", gdb_port, nr_va + 0x2C, v)
+                print(f"[+] Set nraw_opengate.force_apply={v} at {nr_va + 0x2C:#x}")
+            else:
+                print(f"Unknown nraw-set token: {tok!r}", file=sys.stderr)
+                sys.exit(2)
     else:
         ap.print_help()
         sys.exit(2)

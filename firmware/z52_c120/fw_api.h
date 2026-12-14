@@ -51,10 +51,34 @@
 #define FW_DATA_VA_CURB_EVF_VA    0x0A028119B8ULL /* 128 B */
 #define FW_VA_CB_WORD_VA          0x0A02F8DFA0ULL /* Cache byte CB at byte 1 (0x0A02F8DFA1) */
 
-/* ---- Display Unit 1 (LCD / LiveView OSD) MMIO & DRAM bounds ---- */
+/* ---- Display Units (EVF=DISP0, LCD=DISP1) MMIO & DRAM bounds ---- */
+#define FW_DISP0_BASE             0x15480000ULL
 #define FW_DISP1_BASE             0x15484000ULL
 #define FW_DRAM_BASE              0x0A00000000ULL
 #define FW_DRAM_LIMIT             0x0A80000000ULL
+
+/* ---- Electronic Shutter Sound PCM (.rodata, DRAM buffers & runtime slots) ---- */
+#define FW_SHUTTER_RODATA_0       0x43E784C8ULL
+#define FW_SHUTTER_RODATA_0_LEN   0x1E20u         /* 7,712 B (1,928 stereo 48 kHz frames) */
+#define FW_SHUTTER_RODATA_1       0x43E7A2E8ULL
+#define FW_SHUTTER_RODATA_1_LEN   0x1E40u         /* 7,744 B */
+#define FW_SHUTTER_DRAM_0         0x0A1C317980ULL
+#define FW_SHUTTER_DRAM_1         0x0A1C319800ULL
+#define FW_SHUTTER_SLOTS_VA       0x0A03A587B0ULL /* 8 runtime (u64 ptr, u32 len) slots, stride 0x10 */
+
+/* ---- Hardware JPEG Encoder (Still Capture Pre-Encode 3D LUT Hook) ---- */
+#define FW_JPEG0_OBJ_VA           0x0A02808638ULL
+#define FW_JPEG1_OBJ_VA           0x0A02808660ULL
+#define FW_JPEG0_MMIO             0x15E20000ULL
+#define FW_JPEG1_MMIO             0x15E21000ULL
+#define FW_JPEG_KICK_SITE_0       0x40C9C89CULL
+#define FW_JPEG_KICK_SITE_1       0x40C9C8E4ULL
+#define FW_JPEG_KICK_FN           0x40C0D800ULL
+
+/* ---- EXPEED 7 TENC N-RAW Compression Factor Tables (.data, 9 x u32) ---- */
+#define FW_TENC_FACTOR_TBL0_VA    0x0A02AF52C0ULL
+#define FW_TENC_FACTOR_TBL1_VA    0x0A02AF5310ULL
+#define FW_VIDEO_FILE_TYPE_VA     0x0A03EA2360ULL /* 6 == N-RAW */
 
 /* ---- Firmware function prototypes (resolved via FW_FUNCS) ---- */
 

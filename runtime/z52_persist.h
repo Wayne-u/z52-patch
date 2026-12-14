@@ -21,9 +21,19 @@
 #define Z52_PERSIST_MAGIC_MASK  0xE000u
 #define Z52_PERSIST_MAGIC_VAL   0xA000u
 
-/* Allocated field slices within the 13-bit payload */
-#define Z52_PERSIST_LOG_SHIFT   8u
-#define Z52_PERSIST_LOG_MASK    0x3u
+/* Allocated field slices within the 13-bit payload (bits 0..12; 13..15 = magic) */
+#define Z52_PERSIST_FC_SHIFT        0u
+#define Z52_PERSIST_FC_MASK         0x3u
+#define Z52_PERSIST_SHUTTER_SHIFT   2u
+#define Z52_PERSIST_SHUTTER_MASK    0x3u
+#define Z52_PERSIST_LUT_SHIFT       4u
+#define Z52_PERSIST_LUT_MASK        0x3u
+#define Z52_PERSIST_NRAW_TIER_SHIFT 6u
+#define Z52_PERSIST_NRAW_TIER_MASK  0x3u
+#define Z52_PERSIST_LOG_SHIFT       8u
+#define Z52_PERSIST_LOG_MASK        0x3u
+#define Z52_PERSIST_OPENGATE_SHIFT  10u
+#define Z52_PERSIST_OPENGATE_MASK   0x3u
 
 /* Returns 1 if a valid Z52 persisted payload is present and writes it to *out_payload. */
 int      z52_persist_read_raw(uint16_t *out_payload);

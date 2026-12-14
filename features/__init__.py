@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from z52patch.builder import Feature
 
+from .audio.shutter_sound.feature import ShutterSoundFeature
 from .core.gate.feature import GateFeature
 from .core.ui_zh.feature import UiZhFeature
+from .display.false_color.feature import FalseColorFeature
+from .photo.photo_lut.feature import PhotoLutFeature
 from .video.log.feature import LogFeature
+from .video.nraw_opengate.feature import NrawOpengateFeature
 
 # Canonical build order (inspired by wonder-lantern-z30 FEATURE_ORDER):
 # builds with the same feature set always produce deterministic output
@@ -14,6 +18,10 @@ ALL_FEATURES: tuple[type[Feature], ...] = (
     GateFeature,
     LogFeature,
     UiZhFeature,
+    FalseColorFeature,
+    ShutterSoundFeature,
+    PhotoLutFeature,
+    NrawOpengateFeature,
 )
 
 FEATURE_ORDER: tuple[str, ...] = tuple(cls.name for cls in ALL_FEATURES)
@@ -23,6 +31,7 @@ PRESETS: dict[str, tuple[str, ...]] = {
     "base":    ("gate",),
     "log":     ("gate", "log"),
     "default": ("gate", "log", "ui_zh"),
+    "full":    ("gate", "log", "ui_zh", "false_color", "shutter_sound", "photo_lut", "nraw_opengate"),
 }
 
 

@@ -23,7 +23,8 @@ class TestFeatureRegistry(unittest.TestCase):
         b = [f.name for f in resolve_features(["gate", "log", "ui_zh"])]
         self.assertEqual(a, ["gate", "log", "ui_zh"])
         self.assertEqual(a, b)
-        self.assertEqual(tuple(a), FEATURE_ORDER)
+        full_rev = [f.name for f in resolve_features(list(reversed(FEATURE_ORDER)))]
+        self.assertEqual(tuple(full_rev), FEATURE_ORDER)
 
     def test_presets_resolve_cleanly(self) -> None:
         for pname, feats in PRESETS.items():

@@ -63,6 +63,9 @@ FW_FUNCS: dict[str, int] = {
     "fw_font_face":       0x403395D0,  # Query native font face for (lang, label_id)
     "fw_font_size":       0x403396D4,  # Query native font size for (lang, label_id)
     "fw_font_align":      0x40339798,  # Query native font alignment for (lang, label_id)
+
+    # Hardware JPEG encoder kick
+    "fw_jpeg_kick":       0x40C0D800,  # EXPEED 7 HW JPEG encode kick
 }
 
 # ---------------------------------------------------------------------------
@@ -71,6 +74,8 @@ FW_FUNCS: dict[str, int] = {
 FW_HOOKS: dict[str, tuple[int, int]] = {
     "periodic_tick":  (0x41013668, FW_FUNCS["fw_periodic_log"]),
     "boot_batt_temp": (0x40E86A04, FW_FUNCS["fw_set_batt_temp"]),
+    "jpeg_kick_0":    (0x40C9C89C, FW_FUNCS["fw_jpeg_kick"]),
+    "jpeg_kick_1":    (0x40C9C8E4, FW_FUNCS["fw_jpeg_kick"]),
 }
 
 # ---------------------------------------------------------------------------
@@ -147,4 +152,31 @@ FW_DATA = SimpleNamespace(
     LANG_FONT_STYLE_STRIDE=0xE8,
     LANG_FONT_STYLE_COUNT=18,
     LANG_ZH_INDEX=8,
+
+    # Display Units (EVF=DISP0, LCD=DISP1)
+    DISP0_BASE=0x15480000,
+    DISP1_BASE=0x15484000,
+
+    # Electronic Shutter Sound PCM (.rodata, DRAM buffers & runtime slots)
+    SHUTTER_RODATA_0=0x43E784C8,
+    SHUTTER_RODATA_0_LEN=0x1E20,
+    SHUTTER_RODATA_1=0x43E7A2E8,
+    SHUTTER_RODATA_1_LEN=0x1E40,
+    SHUTTER_DRAM_0=0x0A1C317980,
+    SHUTTER_DRAM_1=0x0A1C319800,
+    SHUTTER_SLOTS_VA=0x0A03A587B0,
+
+    # Hardware JPEG Encoder (Still Capture Pre-Encode 3D LUT Hook)
+    JPEG0_OBJ_VA=0x0A02808638,
+    JPEG1_OBJ_VA=0x0A02808660,
+    JPEG0_MMIO=0x15E20000,
+    JPEG1_MMIO=0x15E21000,
+    JPEG_KICK_SITE_0=0x40C9C89C,
+    JPEG_KICK_SITE_1=0x40C9C8E4,
+    JPEG_KICK_FN=0x40C0D800,
+
+    # EXPEED 7 TENC N-RAW Compression Factor Tables (.data, 9 x u32)
+    TENC_FACTOR_TBL0_VA=0x0A02AF52C0,
+    TENC_FACTOR_TBL1_VA=0x0A02AF5310,
+    VIDEO_FILE_TYPE_VA=0x0A03EA2360,
 )
