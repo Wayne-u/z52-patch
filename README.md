@@ -1,6 +1,6 @@
 # Nikon Z5 II (C1.20) Custom Firmware Toolchain
 
-面向 **Nikon Z5 II C1.20** 的自制固件开发、补丁编译链接、加密校验与 QEMU 仿真工具链。
+面向 **Nikon Z5 II C1.20** 的模块化自制固件开发、编译链接、加密校验与 QEMU 仿真工具链。
 
 > 原理说明、安全注意事项、Z5 II 关键地址/寄存器/MCU 引脚映射详见 [docs/Z52_TECHNICAL_NOTES.md](docs/Z52_TECHNICAL_NOTES.md)。
 
@@ -10,127 +10,103 @@
 
 ```text
 Z52_CUSTOM_FIRMWARE/
-├── origin_bin/                  # [只读] 官方原始固件 Z5_2_0120.bin（请勿修改）
-├── keys_backup/                 # [只读] 已提取的 AES 密钥与外层 SHA-1 盐（请勿外泄）
-├── unpacked_z52/                # [只读] 解包后的原始 5 个子镜像（eg2270 / ex2270 / li2270 等）
-├── profiles/
-│   └── z52-c120-package.json    # Z5 II C1.20 固件布局、代码洞与符号配置表
-├── z52patch/                    # 核心补丁框架（Image / clang 链接器 / 加密重打包 / 独立校验）
+├── patch.py                     # 统一构建入口（按 --features / --preset 组合编译+校验）
+├── z52patch/                    # 纯底层补丁框架（crypto / package / image / linker / builder / verify）
+├── firmware/
+│   └── z52_c120/                # 目标固件单一数据源（package.json / symbols.py / fw_api.h）
+├── runtime/                     # 可复用的运行时底座（无具体业务逻辑）
+│   ├── z52_ram.h                # 统一 64 KB 状态 RAM 布局 + 编译期对齐断言
+│   ├── z52_gate.c / .h          # 默认 INERT 安全门控 + 心跳入口
+│   ├── z52_persist.c / .h       # 共享 SNOR 持久化服务（item 0x0F0B 位域 + CRC8）
+│   ├── z52_menu_kit.c / .h      # 通用原生 Video 菜单注入框架（动态插行 + 0x114 子页 + 字体匹配）
+│   └── z52_osd.c / .h           # 通用 LiveView OSD 绘图原语
+├── features/                    # 自包含的功能模块（增删功能只需增删文件夹）
+│   ├── gate/                    # 运行时门控与持久化底座接入
+│   ├── log/                     # Multi-Log（S-Log3 / Log3G10 / View Assist / NCTG / 菜单）
+│   └── ui_zh/                   # 默认回退语言切至简体中文（纯 .rodata）
 ├── tools/
-│   ├── selftest_z52patch.py     # 工具链自检脚本
-│   ├── build_hello_world.py     # 最小端到端 C Hook 补丁模板（编译+注入+重打包+校验）
-│   ├── nikon_fw_tool.py         # 底层解包/重打包工具
-│   ├── nikon_ptp_mem.py         # USB PTP 实机内存读写工具
-│   ├── z52_capture_key.py       # 实机抓 AES 密钥脚本（已完成，留档）
-│   └── z52_capture_salt.py      # 实机抓 SHA-1 盐脚本（已完成，留档）
-├── qemu/
-│   ├── run_z52.sh               # 统一 QEMU 启动器（交互窗口 / 无头截图 / 函数追踪）
-│   ├── setup_qemu.sh            # 一键拉取并编译 QEMU 10.2.4 + z63-qemu + Z5 II 补丁
-│   ├── build_snor_user_z52.py   # 生成合成 SNOR_USER 镜像 (qemu/snor_user_z52.bin)
-│   ├── z52_nand_provision.py    # 制作 Z5 II NAND 镜像 (nand_z52.img)
-│   ├── diag_z52_tasks.sh        # 导出运行中 RTOS 全部 255 个任务状态
-│   └── z52_qemu_overlay.patch   # Z5 II 相对 z63-qemu 的完整适配补丁
-├── docs/
-│   └── Z52_TECHNICAL_NOTES.md   # 原理、注意事项、关键地址/寄存器/引脚参考
-└── build/                       # 编译输出目录（.gitignore 忽略）
+│   ├── selftest.py              # 工具链与全预设自检
+│   ├── z52_ctl.py               # QEMU QMP/GDB 实时状态观测与控制
+│   ├── make_sensor_raw.py       # 真实图片 / 24 色卡转 NZ9RAW1 传感器输入
+│   ├── color_eval.py            # 离线 EXPEED 7 色彩管线评估与 16-bit PNG 导出
+│   └── archive/                 # 已完成留档的实机抓 Key / PTP / 解包工具
+├── qemu/                        # QEMU 仿真启动与配置脚本
+├── docs/                        # 技术原理与逆向参考文档
+├── origin_bin/ keys_backup/ unpacked_z52/  # [只读] 原始固件与密钥材料（.gitignore 忽略）
+└── build/                       # 编译输出与自动生成头文件（.gitignore 忽略）
 ```
 
 ---
 
-## 2. 迁移到原生 WSL
-
-在 WSL（如 Ubuntu 26.04）中执行：
-
-```bash
-# 1. 复制工程到原生 Linux 文件系统（避免 /mnt/d 的跨文件系统 IO 瓶颈）
-cp -a /mnt/d/Z52_CUSTOM_FIRMWARE ~/Z52_CUSTOM_FIRMWARE
-cd ~/Z52_CUSTOM_FIRMWARE
-
-# 2. 确保脚本为 LF 换行并具备执行权限
-sed -i 's/\r$//' qemu/*.sh
-chmod +x qemu/*.sh
-
-# 3. 确认 Python / clang 依赖（若尚未安装）
-sudo apt-get update && sudo apt-get install -y python3 python3-cryptography clang
-```
-
-> 说明：已编译好的 QEMU 和运行时镜像默认位于 `~/z52-qemu-build/qemu-z63`（分支 `nikon-z52`）和 `~/z52-qemu-build/run_z52/`（含 `nand_z52.img` 与 `bars.raw`）。如需换目录，可设置环境变量 `Z52_QEMU_DIR` / `Z52_RUN_DIR`。
-> 若在新 WSL 环境中从零编译 QEMU，直接运行 `./qemu/setup_qemu.sh`。
-
----
-
-## 3. 常用命令速查
+## 2. 常用命令速查
 
 所有命令均在工程根目录（`~/Z52_CUSTOM_FIRMWARE`）下执行：
 
-### 3.1 补丁编译与校验
+### 2.1 补丁构建与校验
 
 ```bash
-# 工具链自检（clang 编译链接 + 加密重打包 + 独立校验）
-python3 tools/selftest_z52patch.py
+# 列出所有可用功能模块与预设组合
+python3 patch.py --list
 
-# 构建并校验最小 Hello World C Hook 补丁
-# 产物：build/hello_world/eg2270_hello.bi（QEMU 用）和 Z5_2_0120_hello.bin（加密包）
-python3 tools/build_hello_world.py
+# 工具链与全预设自检
+python3 tools/selftest.py
 
-# 重新生成合成 SNOR_USER 镜像（qemu/snor_user_z52.bin）
-python3 qemu/build_snor_user_z52.py
+# 构建默认完整预设（gate + log + ui_zh），产物位于 build/default/
+python3 patch.py --preset default
+
+# 自由组合功能模块（自动解析依赖）
+python3 patch.py --features gate                 # 仅门控底座
+python3 patch.py --features log                  # 仅 Multi-Log（原厂默认语言）
+python3 patch.py --features log,ui_zh --dry-run  # 仅编译链接与检查冲突，不重打包
 ```
 
-### 3.2 QEMU 启动与调试
+### 2.2 QEMU 仿真与实时控制
 
 ```bash
-# 1. 启动交互式 GUI 窗口（WSLg / X11，运行官方原版固件）
-./qemu/run_z52.sh
+# 1. 启动交互式 GUI 窗口（运行自定义补丁固件）
+./qemu/run_z52.sh --fw build/default/eg2270_default.bi
 
-# 2. 启动交互式 GUI 窗口（运行自定义补丁固件）
-./qemu/run_z52.sh --fw build/hello_world/eg2270_hello.bi
+# 2. 使用真实图片或 Macbeth 24 色卡作为传感器输入，并启用实时色彩管线（auto / log / va）
+python3 tools/make_sensor_raw.py --chart colorchecker -o build/colorchecker.raw
+# 或导入任意实拍图：python3 tools/make_sensor_raw.py --input photo.jpg -o build/photo.raw
+# auto 模式：照相模式及视频 SDR/HLG 保持正常 sRGB；切至视频模式并选用 10-bit/RAW + N-Log 后，
+# 实时跟随当前 Log 曲线（N-Log / S-Log3 / Log3G10）及菜单 g14「查看辅助 ON/OFF」自动切换平坦 Log / 监看还原
+# （交互窗口按 V 键可随时切换照相/视频拨杆，QMP 可发送 mcu-keys "lever=video" / "lever=photo"）
+./qemu/run_z52.sh --fw build/default/eg2270_default.bi --raw build/colorchecker.raw --color-pipe auto
+# 强制预览平坦 Log 或 View Assist（不限模式，适合快速测色）：
+# ./qemu/run_z52.sh --fw build/default/eg2270_default.bi --raw build/colorchecker.raw --color-pipe log
+# ./qemu/run_z52.sh --fw build/default/eg2270_default.bi --raw build/colorchecker.raw --color-pipe va
 
-# 3. 无头启动 + 唤醒拍摄 HUD + 导出 1024x682 截图
-./qemu/run_z52.sh --headless --wake-hud --out-png build/hud.png
+# 3. 离线色卡 ΔE 评估 & 导出 16-bit Log PNG（可直接拖进达芬奇套官方 LUT）
+python3 tools/color_eval.py --raw build/colorchecker.raw --out-dir build/color_eval
 
-# 4. 无头启动 + 追踪指定 AArch64 函数调用（验证 C Hook 是否命中）
-./qemu/run_z52.sh --fw build/hello_world/eg2270_hello.bi \
-  --headless --trace 0x408d4000:0x40c8f574
+# 4. 无头启动 + 唤醒 HUD + 导出 1024x682 截图
+./qemu/run_z52.sh --fw build/default/eg2270_default.bi --headless --wake-hud --out-png build/hud.png
 
-# 5. 仅启用 Z5 II RTOS 模块日志追踪（输出在 ~/z52-qemu-build/run_z52/z52_trace.log）
-./qemu/run_z52.sh --headless --trace default
-
-# 6. 导出 RTOS 全部存活任务状态表（输出在 ~/z52-qemu-build/run_z52/tasks_z52.txt）
-./qemu/diag_z52_tasks.sh
-```
-
-### 3.3 QMP 运行时控制（触屏 / 按键）
-
-QEMU 启动后会监听 Unix Socket `~/z52-qemu-build/run_z52/qmp.sock`，可实时发送触屏或按键：
-
-```bash
-# 示例：唤醒 HUD（拉低 GPIOF 行引脚 F8/F9/F10）
-# 示例：触屏点击 (x, y)，坐标范围 0..1023 x 0..681，抬起为 "up"
-python3 -c '
-import socket, json, time
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.connect("/home/wayne/z52-qemu-build/run_z52/qmp.sock")
-s.recv(4096); s.sendall(b"{\"execute\":\"qmp_capabilities\"}\n"); s.recv(4096)
-s.sendall(json.dumps({"execute":"qom-set","arguments":{"path":"/machine","property":"touch","value":"512:341"}}).encode()+b"\n")
-print(s.recv(4096).decode())
-time.sleep(0.3)
-s.sendall(json.dumps({"execute":"qom-set","arguments":{"path":"/machine","property":"touch","value":"up"}}).encode()+b"\n")
-print(s.recv(4096).decode())
-'
+# 5. 运行时观测/控制（配合 QEMU 启动）
+python3 tools/z52_ctl.py status
+python3 tools/z52_ctl.py menu-status
+python3 tools/z52_ctl.py log-status
+python3 tools/z52_ctl.py persist-status
+python3 tools/z52_ctl.py log-tables
 ```
 
 ---
 
-## 4. 人工开发标准流程
+## 3. 新增功能开发指南
 
-1. **编写补丁脚本**：复制 `tools/build_hello_world.py` 作为起点，在 C 代码中用 `extern ... original_<hex_va>(...);` 引用原固件函数，通过 `z52patch.compile_and_link()` 链接进 `cave_primary` (`0x408D4000`)。
-2. **施加受检修改**：用 `Image.put(va, data, purpose, expected=...)` 或 `zero=True` 修改原镜像，确保无重叠、原字节严格匹配。
-3. **重打包与独立校验**：调用 `pkg.replace_main()` 生成新固件包，并用 `verify_package_pair()` 验证除允许范围外其余字节 100% 一致且 SHA-1/CRC16 合法。
-4. **QEMU 实机仿真验证**：先用 `./qemu/run_z52.sh --fw <eg2270_patched.bi> --headless --trace <hook_va>` 确认 Hook 命中且能正常进入实时取景，再开 GUI 窗口实测交互。
-5. **绝对不要跳过 QEMU 直接刷机**：任何涉及可执行代码或菜单结构的修改，必须先通过 `verify_package_pair` 与 QEMU 启动验证。
+1. 在 `firmware/z52_c120/symbols.py` 与 `fw_api.h` 中登记新逆向确认的固件符号（全项目共享，无需写 `original_<hex>`）。
+2. 新建 `features/<name>/feature.py`（继承 `Feature`）及配套 `.c/.h`：
+   - 需要周期心跳：设置 `tick_fn = "z52_<name>_tick"`，构建期自动汇入 `z52_dispatch.c`；
+   - 需要运行时 RAM：设置 `ram_bytes = ...`，构建期自动分配不重叠槽位 `Z52_RAM_<NAME>_VA`；
+   - 需要原生 Video 菜单项：重写 `menu_items()` 返回 `MenuItemSpec`，底层自动完成插行、字体匹配与子页复用；
+   - 需要断电记忆：在 `runtime/z52_persist.h` 分配位域并调用 `z52_persist_get_field()` / `z52_persist_set_field()`。
+3. 在 `features/__init__.py` 的 `ALL_FEATURES` 中注册新类，运行 `python3 patch.py --features <name>` 并在 QEMU 中验证。
+4. **安全红线**：绝不跳过 `verify_package_pair` 与 QEMU 启动验证直接刷机。
 
-## 5. 参考链接
+---
+
+## 4. 参考链接
 https://github.com/RdWing/z63patch
 
 https://github.com/XinmiaoZhao/NikonFirmwarePatch

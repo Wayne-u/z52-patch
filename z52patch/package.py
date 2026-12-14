@@ -5,14 +5,9 @@ import hashlib
 import json
 import re
 import struct
-import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
-import nikon_fw_tool as fwt  # noqa: E402
-
-from .image import PROFILE_PATH, require, sha  # noqa: E402
+from .crypto import aes_ctr_crypt, crc16_xmodem_fast
+from .image import PROFILE_PATH, require, sha
 
 
 def load_profile() -> dict:
@@ -38,7 +33,7 @@ class Z52Package:
         self.iv = aes_48b[32:48]
         self.salt = salt_8b
 
-        self.body = raw[0x260:0x280] + fwt.aes_ctr_crypt(self.key, self.iv, raw[0x280:], block_offset=2)
+        self.body = raw[0x260:0x280] + aes_ctr_crypt(self.key, self.iv, raw[0x280:], block_offset=2)
         require(sha(self.body) == profile["body_sha256"], "Decrypted body SHA-256 mismatch")
         expected_sha1 = raw[0x240:0x254]
         actual_sha1 = hashlib.sha1(self.body + self.salt).digest()
@@ -52,7 +47,7 @@ class Z52Package:
 
     def replace_main(self, new_main_payload: bytes, new_eg_name: str | None = None) -> bytes:
         require(len(new_main_payload) == self.eg_member_bytes - 2, "Patched MAIN payload length mismatch")
-        eg_crc = fwt.crc16_xmodem_fast(new_main_payload)
+        eg_crc = crc16_xmodem_fast(new_main_payload)
         eg_member = new_main_payload + struct.pack(">H", eg_crc)
 
         body = bytearray(self.body)
@@ -64,7 +59,7 @@ class Z52Package:
         body[self.eg_offset:self.eg_offset + self.eg_member_bytes] = eg_member
 
         # Recompute package CRC16 at body[-16:-14]
-        pkg_crc = fwt.crc16_xmodem_fast(bytes(body[:-16]))
+        pkg_crc = crc16_xmodem_fast(bytes(body[:-16]))
         body[-16:-14] = struct.pack(">H", pkg_crc)
 
         body_bytes = bytes(body)
@@ -73,5 +68,5 @@ class Z52Package:
         header = bytearray(self.header)
         header[0x240:0x254] = new_sha1
 
-        enc = fwt.aes_ctr_crypt(self.key, self.iv, body_bytes[0x20:], block_offset=2)
+        enc = aes_ctr_crypt(self.key, self.iv, body_bytes[0x20:], block_offset=2)
         return bytes(header) + body_bytes[:0x20] + enc

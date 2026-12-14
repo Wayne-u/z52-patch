@@ -23,6 +23,8 @@ FW="$ROOT_DIR/unpacked_z52/eg2270_0120i0.bi"
 MCU="$ROOT_DIR/unpacked_z52/ex2270_010000.bi"
 SNOR="$ROOT_DIR/qemu/snor_user_z52.bin"
 
+RAW_FILE="$RUN_DIR/bars.raw"
+COLOR_PIPE="off"
 HEADLESS=0
 WAKE_HUD=0
 RESET_SETTINGS=0
@@ -37,6 +39,8 @@ usage() {
 
 Options:
   --fw <path>         Path to decrypted eg2270*.bi (default: unpacked_z52/eg2270_0120i0.bi)
+  --raw <path>        Path to NZ9RAW1 sensor input (default: $Z52_RUN_DIR/bars.raw)
+  --color-pipe <mode> Live QEMU ISP color pipeline: off (stock sRGB) | auto (Photo/SDR=sRGB, Video+N-Log=Log/VA) | log | va
   --headless          Run without display window; dump 1024x682 screenshot to PNG
   --wake-hud          In headless mode, wait for Live View then pulse F8 via QMP to show HUD
   --reset-settings    Reset persisted camera settings (snor_run.bin) back to factory image
@@ -44,12 +48,18 @@ Options:
   --trace <addrs>     Enable libz63log.so with optional colon-separated A53 call hooks (e.g. 0x408d4000:0x40c8f574)
   --out-png <path>    Output PNG path in --headless mode (default: $Z52_RUN_DIR/frame.png)
   -h, --help          Show this help
+
+Interactive GUI keys:
+  V                   Toggle Photo / Video mode lever (QMP: mcu-keys "lever=video" / "lever=photo")
+  M / I / Arrows / Enter / Esc / Q,E  Camera MENU / i-menu / D-pad / OK / Cancel / Command dial
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --fw)            FW="$2"; shift 2 ;;
+    --raw)           RAW_FILE="$2"; shift 2 ;;
+    --color-pipe)    COLOR_PIPE="$2"; shift 2 ;;
     --headless)      HEADLESS=1; shift ;;
     --wake-hud)      WAKE_HUD=1; HEADLESS=1; shift ;;
     --reset-settings) RESET_SETTINGS=1; shift ;;
@@ -64,6 +74,7 @@ done
 [[ -x "$QEMU_BIN" ]] || { echo "[!] QEMU binary not found: $QEMU_BIN" >&2; exit 1; }
 [[ -f "$FW" ]]       || { echo "[!] Firmware not found: $FW" >&2; exit 1; }
 [[ -f "$MCU" ]]      || { echo "[!] MCU image not found: $MCU" >&2; exit 1; }
+[[ -f "$RAW_FILE" ]] || { echo "[!] Sensor RAW not found: $RAW_FILE" >&2; exit 1; }
 [[ -f "$RUN_DIR/nand_z52.img" ]] || { echo "[!] NAND image missing: $RUN_DIR/nand_z52.img (see README.md)" >&2; exit 1; }
 
 if [[ ! -f "$SNOR" ]]; then
@@ -79,9 +90,15 @@ cp "$RUN_DIR/nand_z52.img" "$RUN_DIR/nand_run.img"
 rm -f "$RUN_DIR/frame.ppm" "$RUN_DIR/qmp.sock" "$RUN_DIR/z52_run.log" "$RUN_DIR/z52_trace.log"
 
 MACHINE="nikon-z63,snor-user=$RUN_DIR/snor_run.bin,nand=$RUN_DIR/nand_run.img"
-MACHINE+=",mcu-image=$MCU,mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7"
-MACHINE+=",z9-capture=on,z9-capture-raw=$RUN_DIR/bars.raw"
+MACHINE+=",mcu-image=$MCU,mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+G8=a3:12+D7=a3:7"
+MACHINE+=",z9-capture=on,z9-capture-raw=$RAW_FILE"
 MACHINE+=",gfx-skip-unmodelled=on,sio-sink=9:8:7:5"
+
+if [[ "$COLOR_PIPE" != "off" ]]; then
+  export Z52_COLOR_PIPE="$COLOR_PIPE"
+else
+  unset Z52_COLOR_PIPE || true
+fi
 
 CMD=("$QEMU_BIN" -name z52 -cpu cortex-a53 -smp 4,maxcpus=5 -bios "$FW" -serial null -monitor none)
 
@@ -108,7 +125,7 @@ if [[ "$HEADLESS" -eq 1 ]]; then
     QPID=$!
     trap 'kill "$QPID" 2>/dev/null || true' EXIT
     for _ in $(seq 1 $((TIMEOUT_SEC * 2))); do
-      grep -q "direct input (live view)" "$RUN_DIR/z52_run.log" 2>/dev/null && break
+      grep -qE "direct input \(live view\)|Z63_SCANOUT: first frame" "$RUN_DIR/z52_run.log" 2>/dev/null && break
       kill -0 "$QPID" 2>/dev/null || break
       sleep 0.5
     done

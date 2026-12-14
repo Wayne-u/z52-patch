@@ -76,7 +76,7 @@
 | `SNOR_USER` 99 记录表 | `0x0A02923B30` | 步长 `0x30`，ID `0x00..0x62`，读取函数 `0x40D6E388` |
 | `SNOR_USER` 分区表 | `0x0A02924DC0` | 文件偏移 `0x4947DBC`，步长 `0x28`，44 项 |
 | 传感器版本检查 | `0x41146D70` | 读 `record 0x62` (`0x47E80000`) `+0x117014..+0x117015`，要求 `b0 == 0x11` 且版本 `>= 0x100` |
-| 29 语言字符串表 | 指针表 `0x431F84F0` / 文本块 `0x438777C0` | 每语种 3015 条 UTF-16LE；英文=`1`，简中=`8`，关键 ID 见 `profiles/z52-c120-package.json` |
+| 29 语言字符串表 | 指针表 `0x431F84F0` / 文本块 `0x438777C0` | 每语种 3015 条 UTF-16LE；英文=`1`，简中=`8`，关键 ID 见 `firmware/z52_c120/package.json` |
 | 视频菜单页表 | `0x0A028C35D0` | 行表 `0x43A953E0`（46 行 × 44 B），事件表 `0x43A95BC8` |
 
 ---
@@ -95,19 +95,30 @@
 
 ## 5. Z5 II 相对 Z6 III 的 QEMU 硬件差异（`nikon-z52` 分支）
 
-所有改动已保存在 `qemu/z52_qemu_overlay.patch`（5 个文件，+54/-27 行）：
+所有改动已保存在 `qemu/z52_qemu_overlay.patch`（基于上游 `0c19869` 的 4 个提交）：
 
 1. **EXPEED 初始页表 DRAM 映射 (`nikon-z63.c`)**：Z5 II 固件启动前要求在物理地址预置三段映射：`0x40200000+0xa00000 -> 0xa15c00000`、`0x40c00000+0xa00000 -> 0xa16600000`、`0x40168000+0x26000 -> 0xa17000000`。
 2. **双 SD 卡槽 (`nikon-z63.c`)**：Z5 II 两个卡槽均为 SD（无 CFexpress），额外映射 `z52_sd2_region` / `z52_sd2_phy`，`Z63_TOP_SIZE = 0x400`。
 3. **EXPEED `GENADC` (`nikon-z63.c`)**：`0x0e002010..0x0e00201c` 返回中值 `0x200`（约 `24.9°C`）。
-4. **真实 MCU (`ex2270_010000.bi`) 握手引脚**：
+4. **真实 MCU (`ex2270_010000.bi`) 握手、快门与采集同步引脚**：
    - Z5 II 的 `TX_READY` (`EXPEED port 3 bit 2`) 是 **`PB14`**（Z6 III 为 `PB12`）！
-   - 标准连线参数：`mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7`（**切勿**连接 `F4=a3:12`，因为 `GPIOF` 是按键矩阵）。
+   - 标准连线参数：`mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+G8=a3:12+D7=a3:7`（其中 `PG8=a3:12` / `PD7=a3:7` 为快门/采集同步线，消除照相↔视频切换时的 `Err`；**切勿**连接 `F4=a3:12`，因为 `GPIOF` 是按键矩阵）。
+   - 快门马达使能引脚 (`nikon-z63-stm32.h`)：Z6 III 为 `PA11`，Z5 II 为 **`PD0`**，仿真同时兼容两者。
    - STM32 `I2C1` 新增设备地址 `0x18`（`nikon-z63-stm32.h`）。
-5. **机身按键矩阵差异**：Z6 III 使用 `FMPI2C1` (`0x22`/`0x23`) IO 扩展器；Z5 II 使用 **`GPIOF` 5×7 按键矩阵**：
-   - `PF2..PF6`：5 列低有效扫描输出（`0x78 / 0x74 / 0x6c / 0x5c / 0x3c`）
-   - `PF7..PF13`：7 行上拉输入（拉低任意行如 `F8=0` / `F9=0` / `F10=0` 即可触发对应按键并唤醒 HUD）
-6. **`SENSOR-IF` 与日志插件**：
+5. **机身按键矩阵与照相/视频拨杆 (`nikon-z63-mcukeys.h`)**：
+   - Z6 III 使用 `FMPI2C1` (`0x22`/`0x23`) IO 扩展器；Z5 II 使用 **`GPIOF` 5×6 按键矩阵**（`PF2..PF6` 5 列低有效扫描，`PF7..PF12` 行上拉输入）。
+   - **照相/视频拨杆**位于矩阵 `(row 3, col 0)`（映射至 `family 2 kind 1` 报告字节 `0x57`：`0=Photo`、`1=Video`）；交互窗口按 **`V`** 键切换，QMP 通过 `qom-set /machine mcu-keys "lever=video|photo"` 控制，并导出 `z52_lever_video`。
+6. **实时视频 Live View 支持 (`nikon-z63-z9lab.h`, `nikon-z63-z9lab.c`)**：
+   - 启用 15 项视频传输/流接收/排空模型属性（`engine1543-video-control-model`、`video-raw-transport-model`、`engine151-video-stream-model`、`engine152c-stream-receiver-model` 等）。
+   - `engine1543_video_ready()` 放行 Z5 II 视频内部流基址（如 `0xe000e100`，`0xe0000000..0xe1000000` 且 128B 对齐）以及 `a[1] == 2`（Z5 II 未置 `0x15422004` bit `0x200`）。
+   - `primary_bounded_reset_write()` 将 `z63_still` 清除 `event_control_1508[0]` 限制在连拍/静态捕捉路径，防止照相→视频重置时熄灭 `event_timing_active`。
+7. **带缓存的实时色彩与 View Assist 管线 (`nikon-z52-colorpipe.h`, `nikon-z9-pixels.h`)**：
+   - 通过 `Z52_COLOR_PIPE=off|auto|log|va`（对应 `run_z52.sh --color-pipe`）控制，按 ~2 KB `.data` 色彩表 FNV-1a 哈希缓存，稳态零额外开销。
+   - `auto` 模式门控地址（均经 Z5 II C1.20 实测确认）：
+     - 视频文件类型 (`item 0x0f06`)：`0x0A03EA2360`（`3=H.265 10-bit MOV`, `4=MP4`, `5=RAW2`, `6=N-RAW`）
+     - 各编码色调模式：`0x0A03EA243C` (`0x0f3d`) / `0x0A03EA2440` (`0x0f3e`) / `0x0A03EA2588` (`0x0f4c`) / `0x0A03EA258C` (`0x0f4d`)，值为 `2` 时为 N-Log
+     - 自定义设定 `g14` 查看辅助 (`item 0x18c6`)：`0x0A03EA4F14` (`u8`: `0=OFF`, `1=ON`)，结合显示驱动状态块 `0x0A02F8E154`（`+0 disp_state`, `+4 va_mode`, `+8 hdr_flag`）判定是否启用 View Assist 监看还原。
+8. **`SENSOR-IF` 与日志插件**：
    - `nikon-z63-sensorif.h` 补充 Z5 II 的 `0x004c / 0x0058 / 0x005c` ACK 偏移。
    - `z63-tools/plugins/z63log.c` 默认日志钩子更新为 Z5 II 的 `0x40c069b0`、`0x40c06cfc` 和 `0x40e9e8c0`。
 
@@ -131,7 +142,7 @@
   - `0x41013668`（`BL 0x40F11720`）：稳态周期 RTOS 心跳轮询点（Live View 期间 ~140 Hz 稳定运行）。
   - `0x40E86A04`（`BL 0x40C8F574`）：早期启动初始化点。
   - 默认处于 `Z52_STATE_INERT (0)`（100% 等同原厂行为）；通过 `z52_is_armed()` / `z52_feature_enabled(bit)` 门控所有后续功能模块；`ever_armed` 锁存位用于激活后拒绝固件升级。
-  - 构建与 QEMU 实测：`python3 tools/build_z52_base.py` 与 `python3 tools/z52_gate_ctl.py [status|arm|disarm]`。
+  - 构建与 QEMU 实测：`python3 patch.py --preset base` / `python3 patch.py --preset default` 与 `python3 tools/z52_ctl.py [status|arm|disarm|persist-status|menu-status|log-status]`。
 - **排障速查**：
   - **QEMU 偶发未出画面**：真实 MCU 握手存在轻微时序抖动（偶发跳过 `family 4 kind 3`），重新运行 `./qemu/run_z52.sh` 即可；查看 `~/z52-qemu-build/run_z52/z52_run.log` 中是否出现 `Z63_SCANOUT: direct input (live view)`。
   - **实时取景只有彩条没有 HUD 图标**：启动后默认处于无 HUD 视图或未唤醒状态，使用 `--wake-hud` 或通过 QMP 脉冲 `F8/F9/F10` 即可点亮完整拍摄 HUD。

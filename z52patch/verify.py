@@ -4,14 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import struct
-import sys
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "tools"))
-import nikon_fw_tool as fwt  # noqa: E402
-
-PROFILE_PATH = ROOT / "profiles" / "z52-c120-package.json"
+from .crypto import aes_ctr_crypt, crc16_xmodem_fast
+from .image import PROFILE_PATH
 
 
 def _sha(data: bytes) -> str:
@@ -39,8 +34,8 @@ def verify_package_pair(
         raise ValueError("Outer header modified outside SHA-1 field (0x240..0x253)")
 
     key, iv = aes_48b[:32], aes_48b[32:48]
-    stock_body = stock_raw[0x260:0x280] + fwt.aes_ctr_crypt(key, iv, stock_raw[0x280:], block_offset=2)
-    patched_body = patched_raw[0x260:0x280] + fwt.aes_ctr_crypt(key, iv, patched_raw[0x280:], block_offset=2)
+    stock_body = stock_raw[0x260:0x280] + aes_ctr_crypt(key, iv, stock_raw[0x280:], block_offset=2)
+    patched_body = patched_raw[0x260:0x280] + aes_ctr_crypt(key, iv, patched_raw[0x280:], block_offset=2)
 
     # Verify outer salted SHA-1
     calc_sha1 = hashlib.sha1(patched_body + salt_8b).digest()
@@ -48,7 +43,7 @@ def verify_package_pair(
         raise ValueError("Patched outer salted SHA-1 verification failed")
 
     # Verify package CRC16
-    pkg_crc_calc = fwt.crc16_xmodem_fast(patched_body[:-16])
+    pkg_crc_calc = crc16_xmodem_fast(patched_body[:-16])
     pkg_crc_stored = struct.unpack_from(">H", patched_body, len(patched_body) - 16)[0]
     if pkg_crc_calc != pkg_crc_stored:
         raise ValueError(f"Package CRC16 mismatch: calc={pkg_crc_calc:#06x} stored={pkg_crc_stored:#06x}")
@@ -60,7 +55,7 @@ def verify_package_pair(
         name_bytes = patched_body[48 + idx * 32:48 + idx * 32 + 16]
         name = name_bytes.rstrip(b"\x00").decode("ascii")
         chunk = patched_body[off:off + sz]
-        crc_calc = fwt.crc16_xmodem_fast(chunk[:-2])
+        crc_calc = crc16_xmodem_fast(chunk[:-2])
         crc_stored = struct.unpack_from(">H", chunk, sz - 2)[0]
         if crc_calc != crc_stored:
             raise ValueError(f"Component {name} CRC16 mismatch")
@@ -76,7 +71,6 @@ def verify_package_pair(
     diff_count = sum(1 for a, b in zip(old_main, new_main) if a != b)
 
     if allowed_main_ranges is not None:
-        # Check every modified byte falls inside allowed_main_ranges
         mask = bytearray(len(old_main))
         for start, end in allowed_main_ranges:
             mask[start:end] = b"\x01" * (end - start)

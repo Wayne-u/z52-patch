@@ -7,7 +7,7 @@ import struct
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-PROFILE_PATH = ROOT / "profiles" / "z52-c120-package.json"
+PROFILE_PATH = ROOT / "firmware" / "z52_c120" / "package.json"
 
 _PROFILE = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
 _LAYOUT = _PROFILE["main_layout"]

@@ -1,39 +1,21 @@
-#!/usr/bin/env python3
-"""Generate runtime/z52_log_tables.h for Nikon Z5 II C1.20 Multi-Log + View Assist.
-
-Reads Z5 II C1.20 stock 229-node abscissa table (@ 0x0A02AD552C) and stock N-Log View Assist
-BT.2020->LCD (@ 0x0A02810BA0) / BT.2020->EVF (@ 0x0A02810BB8) matrices from eg2270_0120i0.bi,
-and generates:
-  - S-Log3 (Sony S-Gamut3.Cine) 229-pt RGB15 & NLG12 LUTs (0.00045 * node), M1 (Q10),
-    View Assist LCD/EVF 24-byte matrices & 128-byte Curve B tables
-  - Log3G10 (REDWideGamutRGB) 229-pt RGB15 & NLG12 LUTs (0.00045 * node), M1 (Q10),
-    View Assist LCD/EVF 24-byte matrices & 128-byte Curve B tables
-  - Standard BT.709 M2 (Q9) and constant Cpxs (Q8) compensation coefficients
-"""
+"""Build-time LUT & View Assist matrix generator for Z5 II C1.20 Multi-Log."""
 from __future__ import annotations
 
 import math
 import struct
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-EG_PATH = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
-OUT_H = ROOT / "runtime" / "z52_log_tables.h"
-
-DATA_OFF = 0x482B000
-DATA_VA = 0x0A02808000
-NODES_VA = 0x0A02AD552C
-VA_MAT_LCD_VA = 0x0A02810BA0  # Stock Z5 II N-Log View Assist LCD matrix (24 B)
-VA_MAT_EVF_VA = 0x0A02810BB8  # Stock Z5 II N-Log View Assist EVF matrix (24 B)
+from firmware.z52_c120.symbols import FW_DATA
+from z52patch.image import Image
 
 
-def slog3_c10(x: float) -> float:
+def _slog3_c10(x: float) -> float:
     if x >= 0.01125:
         return 420.0 + math.log10((x + 0.01) / (0.18 + 0.01)) * 261.5
     return (x * (171.2102946929 - 95.0) / 0.01125) + 95.0
 
 
-def log3g10_c10(x: float) -> float:
+def _log3g10_c10(x: float) -> float:
     xp = x + 0.01
     y = xp * 15.1927 if xp < 0.0 else 0.224282 * math.log10(xp * 155.975327 + 1.0)
     return max(0.0, min(1.0, y)) * 1023.0
@@ -83,14 +65,6 @@ def _pack_va_mat(q10: list[int]) -> bytes:
     return b"\x01\x01" + struct.pack("<9h", *q10) + b"\x01\x00\x00\x00"
 
 
-# EXPEED 7 View Assist 128-byte Curve B tables (32 x u16 outputs 0..0x1FFC + 32 x u16 hardware nodes)
-VA_CURVEB_NODES = [
-    0x0002, 0x0004, 0x0006, 0x0008, 0x000C, 0x0010, 0x0018, 0x0020,
-    0x0030, 0x0040, 0x0060, 0x0080, 0x00C0, 0x0100, 0x0180, 0x0200,
-    0x0300, 0x0400, 0x0600, 0x0800, 0x0A00, 0x0C00, 0x0E00, 0x1000,
-    0x1200, 0x1400, 0x1600, 0x1800, 0x1A00, 0x1C00, 0x1E00, 0x0000,  # placeholder, replaced below
-]
-
 VA_CURVEB_SLOG3_LCD = bytes([
     0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,
     0x01,0x00,0x09,0x00,0x61,0x00,0x15,0x01,0xa7,0x01,0x8b,0x02,0x4b,0x03,0xd9,0x04,
@@ -136,7 +110,7 @@ VA_CURVEB_LOG3G10_EVF = bytes([
 ])
 
 
-def fmt_u16_array(name: str, vals: list[int], per_line: int = 12) -> str:
+def _fmt_u16_array(name: str, vals: list[int], per_line: int = 12) -> str:
     lines = [f"static const uint16_t {name}[{len(vals)}] = {{"]
     for i in range(0, len(vals), per_line):
         chunk = ", ".join(f"0x{v:04X}u" for v in vals[i : i + per_line])
@@ -145,7 +119,7 @@ def fmt_u16_array(name: str, vals: list[int], per_line: int = 12) -> str:
     return "\n".join(lines)
 
 
-def fmt_u8_array(name: str, vals: bytes, per_line: int = 16) -> str:
+def _fmt_u8_array(name: str, vals: bytes, per_line: int = 16) -> str:
     lines = [f"static const uint8_t {name}[{len(vals)}] = {{"]
     for i in range(0, len(vals), per_line):
         chunk = ", ".join(f"0x{b:02X}u" for b in vals[i : i + per_line])
@@ -154,30 +128,25 @@ def fmt_u8_array(name: str, vals: bytes, per_line: int = 16) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
-    data = EG_PATH.read_bytes()
-    raw_nodes = list(struct.unpack_from("<229H", data, DATA_OFF + (NODES_VA - DATA_VA)))
-    # EXPEED 7 229-node LUT abscissa scale is 0.00045 * node (verified against stock N-Log @ 0x0A029C6E84).
-    # For indices 204..228 where the 15-bit table clamps at 32767, extend with the EXPEED 7
-    # hardware 16-bit step progression (32768 + 1365.33*(i-204) -> 65535 at i=228) so highlights
-    # above 14.7x linear map smoothly without hard-clipping early.
+def generate_log_tables_header(img: Image, out_path: Path) -> None:
+    """Derive S-Log3 / Log3G10 LUTs and Z5 II View Assist matrices from stock MAIN image."""
+    raw_nodes = list(struct.unpack("<229H", img.read(FW_DATA.DATA_NODES_VA, 229 * 2)))
     nodes = list(raw_nodes)
     for i in range(204, 229):
         nodes[i] = min(65535, int(round(32768 + (65535 - 32768) * (i - 204) / 24.0)))
     xs = [0.00045 * n for n in nodes]
 
-    slog3_rgb15 = [min(32736, max(0, int(math.floor(32.0 * slog3_c10(x) + 0.5)))) for x in xs]
+    slog3_rgb15 = [min(32736, max(0, int(math.floor(32.0 * _slog3_c10(x) + 0.5)))) for x in xs]
     slog3_nlg12 = [(v + 4) >> 3 for v in slog3_rgb15]
 
-    log3g10_rgb15 = [min(24693, max(0, int(math.floor(32.0 * log3g10_c10(x) + 0.5)))) for x in xs]
+    log3g10_rgb15 = [min(24693, max(0, int(math.floor(32.0 * _log3g10_c10(x) + 0.5)))) for x in xs]
     log3g10_nlg12 = [(v + 4) >> 3 for v in log3g10_rgb15]
 
-    assert slog3_rgb15[0] == 0x0BE0 and slog3_rgb15[-1] == 31775, f"Unexpected S-Log3 range: {slog3_rgb15[0]}..{slog3_rgb15[-1]}"
-    assert log3g10_rgb15[0] == 0x0BB5 and log3g10_rgb15[-1] == 24693, f"Unexpected Log3G10 range: {log3g10_rgb15[0]}..{log3g10_rgb15[-1]}"
+    assert slog3_rgb15[0] == 0x0BE0 and slog3_rgb15[-1] == 31775
+    assert log3g10_rgb15[0] == 0x0BB5 and log3g10_rgb15[-1] == 24693
 
-    # Compute Z5 II panel-specific View Assist matrices from stock BT.2020->LCD / EVF matrices
     def read_stock_va_mat(va: int) -> list[list[float]]:
-        m = struct.unpack_from("<9h", data, DATA_OFF + (va - DATA_VA) + 2)
+        m = struct.unpack("<9h", img.read(va + 2, 18))
         return [
             [m[0] / 1024.0, m[1] / 1024.0, m[2] / 1024.0],
             [m[3] / 1024.0, m[4] / 1024.0, m[5] / 1024.0],
@@ -190,21 +159,20 @@ def main() -> None:
     sg3c_to_2020 = _matmul(_inv3(xyz_2020), xyz_sg3c)
     rwg_to_2020 = _matmul(_inv3(xyz_2020), xyz_rwg)
 
-    m_lcd = read_stock_va_mat(VA_MAT_LCD_VA)
-    m_evf = read_stock_va_mat(VA_MAT_EVF_VA)
+    m_lcd = read_stock_va_mat(FW_DATA.DATA_VA_MAT_LCD_VA)
+    m_evf = read_stock_va_mat(FW_DATA.DATA_VA_MAT_EVF_VA)
 
     va_mat_slog3_lcd = _pack_va_mat(_quantize_q10(_matmul(m_lcd, sg3c_to_2020)))
     va_mat_slog3_evf = _pack_va_mat(_quantize_q10(_matmul(m_evf, sg3c_to_2020)))
     va_mat_log3g10_lcd = _pack_va_mat(_quantize_q10(_matmul(m_lcd, rwg_to_2020)))
     va_mat_log3g10_evf = _pack_va_mat(_quantize_q10(_matmul(m_evf, rwg_to_2020)))
 
-    header = f"""/* Auto-generated by tools/gen_z52_log_tables.py for Z5 II C1.20 (0.00045 * node). */
+    header = f"""/* Auto-generated at build time by features/log/tables.py. Do not commit. */
 #ifndef Z52_LOG_TABLES_H
 #define Z52_LOG_TABLES_H
 
 #include <stdint.h>
 
-/* Calibrated M1 linear colour matrices (Q10, 1024 = 1.0) */
 static const int16_t k_z52_m1_slog3[9] = {{
     1041,  208, -213,
      -13, 1237, -184,
@@ -217,49 +185,41 @@ static const int16_t k_z52_m1_log3g10[9] = {{
       47,  156,  839,
 }};
 
-/* Standard BT.709 YCbCr M2 matrix (Q9, 512 = 1.0) */
 static const int16_t k_z52_m2_bt709[9] = {{
      109,  366,   37,
      -59, -197,  256,
      256, -233,  -23,
 }};
 
-/* Constant Cpxs chroma compensation row (Q8, 256 = 1.0; replicated across all 32 hue nodes) */
 static const int16_t k_z52_cpxs_const[6] = {{
      253,  -28,  -19,  252,   26,   50,
 }};
 
-{fmt_u16_array("k_z52_slog3_rgb15", slog3_rgb15)}
+{_fmt_u16_array("k_z52_slog3_rgb15", slog3_rgb15)}
 
-{fmt_u16_array("k_z52_slog3_nlg12", slog3_nlg12)}
+{_fmt_u16_array("k_z52_slog3_nlg12", slog3_nlg12)}
 
-{fmt_u16_array("k_z52_log3g10_rgb15", log3g10_rgb15)}
+{_fmt_u16_array("k_z52_log3g10_rgb15", log3g10_rgb15)}
 
-{fmt_u16_array("k_z52_log3g10_nlg12", log3g10_nlg12)}
+{_fmt_u16_array("k_z52_log3g10_nlg12", log3g10_nlg12)}
 
-/* Z5 II panel-calibrated View Assist 24-byte matrix records (LCD @ 0x0A02810BA0, EVF @ 0x0A02810BB8) */
-{fmt_u8_array("k_z52_va_mat_slog3_lcd", va_mat_slog3_lcd, 12)}
+{_fmt_u8_array("k_z52_va_mat_slog3_lcd", va_mat_slog3_lcd, 12)}
 
-{fmt_u8_array("k_z52_va_mat_slog3_evf", va_mat_slog3_evf, 12)}
+{_fmt_u8_array("k_z52_va_mat_slog3_evf", va_mat_slog3_evf, 12)}
 
-{fmt_u8_array("k_z52_va_mat_log3g10_lcd", va_mat_log3g10_lcd, 12)}
+{_fmt_u8_array("k_z52_va_mat_log3g10_lcd", va_mat_log3g10_lcd, 12)}
 
-{fmt_u8_array("k_z52_va_mat_log3g10_evf", va_mat_log3g10_evf, 12)}
+{_fmt_u8_array("k_z52_va_mat_log3g10_evf", va_mat_log3g10_evf, 12)}
 
-/* EXPEED 7 View Assist 128-byte Curve B records (LCD @ 0x0A02811938, EVF @ 0x0A028119B8) */
-{fmt_u8_array("k_z52_va_curb_slog3_lcd", VA_CURVEB_SLOG3_LCD, 16)}
+{_fmt_u8_array("k_z52_va_curb_slog3_lcd", VA_CURVEB_SLOG3_LCD, 16)}
 
-{fmt_u8_array("k_z52_va_curb_slog3_evf", VA_CURVEB_SLOG3_EVF, 16)}
+{_fmt_u8_array("k_z52_va_curb_slog3_evf", VA_CURVEB_SLOG3_EVF, 16)}
 
-{fmt_u8_array("k_z52_va_curb_log3g10_lcd", VA_CURVEB_LOG3G10_LCD, 16)}
+{_fmt_u8_array("k_z52_va_curb_log3g10_lcd", VA_CURVEB_LOG3G10_LCD, 16)}
 
-{fmt_u8_array("k_z52_va_curb_log3g10_evf", VA_CURVEB_LOG3G10_EVF, 16)}
+{_fmt_u8_array("k_z52_va_curb_log3g10_evf", VA_CURVEB_LOG3G10_EVF, 16)}
 
 #endif /* Z52_LOG_TABLES_H */
 """
-    OUT_H.write_text(header, encoding="utf-8")
-    print(f"[+] Wrote {OUT_H} (S-Log3 {slog3_rgb15[0]:#x}..{slog3_rgb15[-1]:#x}, Log3G10 {log3g10_rgb15[0]:#x}..{log3g10_rgb15[-1]:#x})")
-
-
-if __name__ == "__main__":
-    main()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(header, encoding="utf-8")
