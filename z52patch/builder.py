@@ -9,10 +9,12 @@ from pathlib import Path
 from firmware.z52_c120.symbols import (
     CAVE_CODE_LIMIT,
     CAVE_CODE_START,
+    CAVE_COPY_END,
     CORE_RAM_SIZE,
     FW_DATA,
     FW_FUNCS,
     LOADER_BOUNDARY_VA,
+    LOADER_RAM_VA,
     STATE_RAM_CODE_VA,
     STATE_RAM_SIZE,
     STATE_RAM_VA,
@@ -27,9 +29,9 @@ from .menu_gen import (
     MENU_SLOT_ITEM_BASE,
     MENU_SLOT_SUB_OPT_BASE,
     MENU_SLOT_SUB_TITLE,
-    MENU_TARGET_META,
-    MENU_VALID_TARGETS,
     MenuItemSpec,
+    TextSlotAllocator,
+    apply_menu_hooks,
     generate_menu_tables_header,
 )
 from .package import Z52Package
@@ -59,12 +61,16 @@ class CaveAllocator:
 
 
 class RamAllocator:
-    """Sequential, aligned, bounds-checked allocator inside the feature arena of RW state RAM."""
+    """Sequential, aligned, bounds-checked allocator inside the feature arena of RW state RAM.
+
+    Reserves the top 4 KB (0x0A165FF000..0x0A165FFFFF, Z52_RAM_LOADER_VA) for the
+    resident flash-once loader's z52_loader_ram_t state block.
+    """
 
     def __init__(
         self,
         start_va: int = STATE_RAM_VA + CORE_RAM_SIZE,
-        limit_va: int = STATE_RAM_VA + STATE_RAM_SIZE,
+        limit_va: int = LOADER_RAM_VA,
     ) -> None:
         self.start_va = start_va
         self.cursor = start_va
@@ -98,6 +104,7 @@ class BuildContext:
     gen_dir: Path
     enabled_features: tuple[str, ...]
     ram_slots: dict[str, dict] = field(default_factory=dict)
+    text_slots: TextSlotAllocator = field(default_factory=TextSlotAllocator)
     menu_items: list[dict] = field(default_factory=list)
     hook_chains: list[dict] = field(default_factory=list)
     symbols: dict[str, int] = field(default_factory=dict)
@@ -156,17 +163,19 @@ class PatchBuilder:
         self._loader_extended = False
 
     def ensure_loader_boundary(self) -> None:
-        """Extend the cold-boot .text copy boundary to CAVE_CODE_LIMIT (0x40BF0000).
+        """Extend the cold-boot .text copy boundary to CAVE_COPY_END (0x40BF0000).
 
-        Leaving 0x40BF0000..0x40C00000 outside the copy range ensures the cold-boot
-        copy loop never overwrites our 64 KB RW state RAM alias at 0x0A165F0000.
+        Static code/rodata stays below CAVE_CODE_LIMIT (0x40B80000), while copying up
+        to CAVE_COPY_END (0x40BF0000) zero-initializes the 256 KB LUT DRAM pool
+        (0x0A165A0000..0x0A165DFFFF) on cold boot and leaves the 64 KB RW state RAM
+        alias at 0x0A165F0000..0x0A165FFFFF untouched.
         """
         if self._loader_extended:
             return
         self.img.put(
             LOADER_BOUNDARY_VA,
-            movz(8, 0x0000) + movk(8, 0x40BF, 16),
-            "extend .text copy boundary to 0x40BF0000 (covers cave_primary code, preserves state RAM)",
+            movz(8, CAVE_COPY_END & 0xFFFF) + movk(8, (CAVE_COPY_END >> 16) & 0xFFFF, 16),
+            f"extend .text copy boundary to {CAVE_COPY_END:#x} (covers cave + zeroed LUT pool, preserves state RAM)",
             expected=movz(8, 0x3458) + movk(8, 0x408D, 16),
         )
         self._loader_extended = True
@@ -319,9 +328,14 @@ class PatchBuilder:
             for rec in ctx.hook_chains:
                 hook_ext_syms[rec["orig_sym"]] = rec["orig_callee"]
 
-        # Generate native Video Recording Menu tables & include z52_menu_kit.c if needed
+        # Generate native Multi-Domain Menu tables & include z52_menu_kit.c if needed
         if menu_specs:
-            ctx.menu_items = generate_menu_tables_header(self.img, menu_specs, gen_dir / "z52_menu_gen.h")
+            ctx.menu_items = generate_menu_tables_header(
+                self.img,
+                menu_specs,
+                gen_dir / "z52_menu_gen.h",
+                slot_allocator=ctx.text_slots,
+            )
             menu_kit_c = runtime_dir / "z52_menu_kit.c"
             if menu_kit_c not in c_sources:
                 c_sources.append(menu_kit_c)
@@ -342,55 +356,8 @@ class PatchBuilder:
             )
             ctx.symbols = exported
 
-        # 5. Install Multi-Menu (Photo / Video / Setup) .data descriptor hooks if any menu item exists
-        if menu_specs:
-            counts_by_target = {t: 0 for t in MENU_VALID_TARGETS}
-            for spec in menu_specs:
-                counts_by_target[spec.target] += 1
-
-            for target in MENU_VALID_TARGETS:
-                added = counts_by_target[target]
-                if added == 0:
-                    continue
-                meta = MENU_TARGET_META[target]
-                total_rows = meta["stock_count"] + added
-                self.put_u64(
-                    meta["rows_ptr_va"],
-                    ctx.symbols[meta["rows_sym"]],
-                    f"{target} menu rows pointer -> {meta['rows_sym']} ({total_rows} rows)",
-                    expected=meta["stock_rows"],
-                )
-                self.put_u64(
-                    meta["events_ptr_va"],
-                    ctx.symbols[meta["events_sym"]],
-                    f"{target} menu events pointer -> {meta['events_sym']} ({total_rows} rows)",
-                    expected=meta["stock_events"],
-                )
-                self.put_u16(
-                    meta["count_va"],
-                    total_rows,
-                    f"{target} menu row count: {meta['stock_count']} -> {total_rows}",
-                    expected=meta["stock_count"],
-                )
-                self.put_u64(
-                    meta["entry_ptr_va"],
-                    ctx.symbols[meta["hook_entry_sym"]],
-                    f"{target} menu entry handler -> {meta['hook_entry_sym']}",
-                    expected=FW_FUNCS[meta["fw_entry_key"]],
-                )
-                self.put_u64(
-                    meta["refresh_ptr_va"],
-                    ctx.symbols[meta["hook_refresh_sym"]],
-                    f"{target} menu refresh handler -> {meta['hook_refresh_sym']}",
-                    expected=FW_FUNCS[meta["fw_refresh_key"]],
-                )
-
-            self.put_u64(
-                FW_DATA.SUB_ENTRY_PTR_VA,
-                ctx.symbols["z52_menu_sub_entry"],
-                "sub-page 0x114 entry handler -> z52_menu_sub_entry",
-                expected=FW_FUNCS["fw_sub_entry"],
-            )
+        # 5. Install Multi-Domain Menu .data descriptor hooks (delegated to menu_gen)
+        apply_menu_hooks(self, ctx, menu_specs)
 
         # 6. Install build-time shared BL hook trampolines
         for rec in ctx.hook_chains:

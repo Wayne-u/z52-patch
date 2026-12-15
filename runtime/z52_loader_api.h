@@ -22,8 +22,10 @@
 
 #define Z52_WL_LOAD_VA            0x40900000u
 #define Z52_WL_CODE_MAX           0x00280000u  /* 2.5 MB */
+#define Z52_WL_FILE_MAX           Z52_WL_CODE_MAX /* Max total WL.PATCH file bytes (64 + code + data) */
 #define Z52_WL_DATA_VA            0x0A16580000ULL
-#define Z52_WL_DATA_MAX           0x00060000u  /* 384 KB (leaves 64 KB at 0x0A165E0000 for QEMU mailbox) */
+#define Z52_WL_DATA_MAX           0x00060000u  /* 384 KB loader ABI upper limit */
+#define Z52_WL_DATA_SAFE_LIMIT    0x00020000u  /* 128 KB safe build limit (leaves 0x0A165A0000..0x0A165DFFFF for 256 KB LUT pool) */
 #define Z52_WL_VA_TO_RW_OFFSET    0x09D5A00000ULL
 
 #define Z52_WL_FLAG_AUTO_ARM      (1u << 0)
@@ -46,9 +48,12 @@
 
 /* Menu target IDs for register_menu_item() (matches z52_menu_kit.h) */
 #ifndef Z52_MENU_TARGET_PHOTO
-#define Z52_MENU_TARGET_PHOTO     0u   /* Photo Shooting Menu  (0x01A) */
-#define Z52_MENU_TARGET_VIDEO     1u   /* Video Recording Menu (0x105) */
-#define Z52_MENU_TARGET_SETUP     2u   /* Setup Menu           (0x297) */
+#define Z52_MENU_TARGET_PHOTO       0u /* Photo Shooting Menu    (0x01A) */
+#define Z52_MENU_TARGET_VIDEO       1u /* Video Recording Menu   (0x105) */
+#define Z52_MENU_TARGET_SETUP       2u /* Setup Menu             (0x297) */
+#define Z52_MENU_TARGET_CUSTOM      3u /* Custom Settings a..g   (0x18A) */
+#define Z52_MENU_TARGET_CAM_SOUNDS  4u /* Setup -> Camera sounds (0x2D5) */
+#define Z52_MENU_TARGET_COUNT       5u
 #endif
 
 typedef void (*z52_tick_cb_t)(void);

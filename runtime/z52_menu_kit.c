@@ -2,24 +2,30 @@
 
 #define Z52_FN(f) ((uint64_t)(uintptr_t)(f))
 
-/* Forward declarations needed by generated z52_menu_gen.h */
-uint64_t    z52_menu_photo_entry(void *window);
-uint64_t    z52_menu_photo_refresh(void *window);
-uint64_t    z52_menu_video_entry(void *window);
-uint64_t    z52_menu_video_refresh(void *window);
-uint64_t    z52_menu_setup_entry(void *window);
-uint64_t    z52_menu_setup_refresh(void *window);
-uint64_t    z52_menu_sub_entry(void *window);
-void        z52_menu_open_nraw(struct z52_nav *n);
-static void z52_menu_open_custom(uint32_t item_idx);
-uint32_t    z52_menu_guard_custom(void);
-uint32_t    z52_menu_guard_parent(void);
-void        z52_menu_pick_custom(struct z52_nav *n);
+/* Internal generic dispatchers invoked by generated trampolines in z52_menu_gen.h */
+static uint64_t z52_menu_parent_entry(
+    void *window, uint32_t target, uint64_t (*stock_entry)(void *), uint32_t unhide_custom);
+static uint64_t z52_menu_parent_refresh(
+    void *window, uint32_t target, uint64_t (*stock_refresh)(void *));
+static uint64_t z52_menu_sub_entry_domain(
+    void *window, uint32_t sub_domain, uint64_t (*stock_entry)(void *));
+static void     z52_menu_open_custom(uint32_t item_idx);
+void            z52_menu_restore_stock_sub(struct z52_nav *n);
+uint32_t        z52_menu_guard_custom(void);
+uint32_t        z52_menu_guard_parent(void);
+void            z52_menu_pick_custom(struct z52_nav *n);
 
 #include "z52_menu_gen.h"
 
-/* Match the native font face, size, and alignment of stock menu labels */
-__attribute__((noinline)) static void z52_menu_apply_font(uint32_t slot) {
+static const uint64_t k_sub_page_va[Z52_SUB_DOMAIN_COUNT] = {
+    FW_SUB_PHOTO_PAGE_VA,   /* Z52_SUB_DOMAIN_PHOTO  (0x0BC) */
+    FW_SUB_PAGE_VA,         /* Z52_SUB_DOMAIN_VIDEO  (0x114) */
+    FW_SUB_CUSTOM_PAGE_VA,  /* Z52_SUB_DOMAIN_CUSTOM (0x23F) */
+    FW_SUB_SETUP_PAGE_VA,   /* Z52_SUB_DOMAIN_SETUP  (0x2D7) */
+};
+
+/* Match the native font face, size, and alignment of stock left-column menu labels */
+__attribute__((noinline)) void z52_menu_apply_font_slot(uint32_t slot) {
     if (slot < Z52_MENU_SLOT_FONT_FIRST || slot > Z52_MENU_SLOT_FONT_LAST) {
         return;
     }
@@ -29,10 +35,10 @@ __attribute__((noinline)) static void z52_menu_apply_font(uint32_t slot) {
         ((record - cache) & 15u) != 0u || ((record - cache) >> 4) > 0x7FFFFFFFull) {
         return;
     }
-    uint32_t lang = fw_language();
-    if (lang >= 32u) {
-        return;
-    }
+    /* Always query the English (Latin) menu label font so ASCII labels
+     * (e.g. 'q' in "Video quality") never hit CJK icon glyph collisions
+     * when the camera UI language is Chinese/Japanese. */
+    uint32_t lang = FW_LANG_EN;
     uint32_t face = fw_font_face(lang, FW_MENU_REF_LABEL_ID);
     uint32_t size = fw_font_size(lang, FW_MENU_REF_LABEL_ID);
     uint8_t horiz = 0u, vert = 0u;
@@ -52,9 +58,14 @@ __attribute__((noinline)) static void z52_menu_apply_font(uint32_t slot) {
         (uint32_t)((record - cache) >> 4);
 }
 
-static void set_menu_text(const char *text, uint32_t slot) {
-    fw_text_store(text, slot, 4u);
-    z52_menu_apply_font(slot);
+void z52_menu_set_label(const char *text, uint32_t slot) {
+    fw_text_store(text, slot, FW_TEXT_STYLE_LABEL);
+    z52_menu_apply_font_slot(slot);
+}
+
+/* Right-column parent row summary value: use Nikon native style 0x46 (compact right-aligned) */
+void z52_menu_set_value(const char *short_text, uint32_t slot) {
+    fw_text_store(short_text, slot, FW_TEXT_STYLE_VALUE);
 }
 
 static uint32_t clamped_value(const z52_menu_item_desc_t *desc) {
@@ -66,8 +77,12 @@ void z52_menu_refresh_all_texts(void) {
     for (uint32_t i = 0u; i < Z52_MENU_ITEM_COUNT; i++) {
         const z52_menu_item_desc_t *desc = &k_z52_menu_items[i];
         uint32_t cur = clamped_value(desc);
-        set_menu_text(desc->title, desc->label_slot);
-        set_menu_text(desc->options[cur], desc->value_slot);
+        const char *short_txt = desc->get_short_label ? desc->get_short_label(cur) : NULL;
+        if (!short_txt || short_txt[0] == '\0') {
+            short_txt = desc->short_options ? desc->short_options[cur] : desc->options[cur];
+        }
+        z52_menu_set_label(desc->title, desc->label_slot);
+        z52_menu_set_value(short_txt, desc->value_slot);
     }
 }
 
@@ -76,7 +91,7 @@ int z52_menu_register_dynamic(uint32_t target, const z52_menu_item_t *item) {
     if (target >= Z52_MENU_TARGET_COUNT || !item || !item->title || !item->options) {
         return -1;
     }
-    if (item->option_count == 0u || item->option_count > 8u) {
+    if (item->option_count == 0u || item->option_count > 9u) {
         return -2;
     }
     volatile z52_menu_dyn_reg_t *reg = z52_menu_dyn_reg();
@@ -100,19 +115,37 @@ int z52_menu_register_dynamic(uint32_t target, const z52_menu_item_t *item) {
     return (int)idx;
 }
 
-__attribute__((noinline)) static void set_sub_descriptor(
-    uint64_t elements, uint64_t items, uint64_t events, uint16_t count) {
-    *(volatile uint64_t *)(uintptr_t)FW_SUB_ELEMENTS_VA = elements;
-    *(volatile uint64_t *)(uintptr_t)FW_SUB_ITEMS_VA    = items;
-    *(volatile uint64_t *)(uintptr_t)FW_SUB_EVENTS_VA   = events;
-    *(volatile uint16_t *)(uintptr_t)FW_SUB_COUNT_VA    = count;
+__attribute__((noinline)) static void set_sub_descriptor_for(
+    uint32_t sub_domain, uint64_t elements, uint64_t items, uint64_t events, uint16_t count, uint32_t clean_hdr) {
+    if (sub_domain >= Z52_SUB_DOMAIN_COUNT) {
+        return;
+    }
+    uint64_t page_va = k_sub_page_va[sub_domain];
+    if (clean_hdr) {
+        *(volatile uint64_t *)(uintptr_t)(page_va + 0x00ULL) = FW_SUB_HDR_CLEAN_LIST;
+    }
+    *(volatile uint64_t *)(uintptr_t)(page_va + 0x08ULL) = elements;
+    *(volatile uint64_t *)(uintptr_t)(page_va + 0x10ULL) = items;
+    *(volatile uint64_t *)(uintptr_t)(page_va + 0x18ULL) = events;
+    if (clean_hdr) {
+        *(volatile uint64_t *)(uintptr_t)(page_va + 0x20ULL) = FW_SUB_GEOM_CLEAN_20 | (uint64_t)count;
+        *(volatile uint64_t *)(uintptr_t)(page_va + 0x28ULL) = FW_SUB_GEOM_CLEAN_28;
+        *(volatile uint64_t *)(uintptr_t)(page_va + 0x30ULL) = FW_SUB_GEOM_CLEAN_30;
+    } else {
+        *(volatile uint16_t *)(uintptr_t)(page_va + 0x20ULL) = count;
+    }
     __asm__ volatile("dmb ishst" ::: "memory");
 }
 
-static int find_active_custom_item(void) {
-    uint64_t cur_items = *(volatile const uint64_t *)(uintptr_t)FW_SUB_ITEMS_VA;
+static int find_active_custom_item_in_domain(uint32_t sub_domain) {
+    if (sub_domain >= Z52_SUB_DOMAIN_COUNT) {
+        return -1;
+    }
+    uint64_t page_va   = k_sub_page_va[sub_domain];
+    uint64_t cur_items = *(volatile const uint64_t *)(uintptr_t)(page_va + 0x10ULL);
     for (uint32_t i = 0u; i < Z52_MENU_ITEM_COUNT; i++) {
-        if (cur_items == (uint64_t)(uintptr_t)k_z52_menu_items[i].sub_items) {
+        if (k_z52_menu_items[i].sub_domain == sub_domain &&
+            cur_items == (uint64_t)(uintptr_t)k_z52_menu_items[i].sub_items) {
             return (int)i;
         }
     }
@@ -130,6 +163,12 @@ static void bind_target_rows(void *window, uint32_t target) {
         if (val_w) {
             fw_text_bind(val_w, desc->value_slot);
         }
+        if (target == Z52_MENU_TARGET_CUSTOM) {
+            void *badge_w = fw_row_value(window, desc->parent_item_id, FW_MENU_BADGE_WIDGET);
+            if (badge_w) {
+                fw_widget_show(badge_w, 0u);
+            }
+        }
         void *row_w = fw_widget_find(desc->parent_item_id, (uint8_t *)window + 0x18);
         if (row_w) {
             fw_row_enable(row_w, 0u);
@@ -137,58 +176,44 @@ static void bind_target_rows(void *window, uint32_t target) {
     }
 }
 
-/* Photo Shooting Menu (0x01A) entry & refresh handlers */
-uint64_t z52_menu_photo_entry(void *window) {
+static uint64_t z52_menu_parent_entry(
+    void *window, uint32_t target, uint64_t (*stock_entry)(void *), uint32_t unhide_custom) {
     z52_menu_state()->video_entry_cnt++;
     z52_menu_refresh_all_texts();
-    return fw_photo_entry(window);
-}
-
-uint64_t z52_menu_photo_refresh(void *window) {
-    uint64_t ret = fw_photo_refresh(window);
-    z52_menu_state()->video_refresh_cnt++;
-    bind_target_rows(window, Z52_MENU_TARGET_PHOTO);
+    uint64_t ret = stock_entry ? stock_entry(window) : 0ULL;
+    if (unhide_custom) {
+        for (uint32_t i = 0u; i < Z52_MENU_ITEM_COUNT; i++) {
+            const z52_menu_item_desc_t *desc = &k_z52_menu_items[i];
+            if (desc->target != target) {
+                continue;
+            }
+            int32_t ridx = fw_row_index(window, desc->parent_item_id);
+            if (ridx >= 0) {
+                fw_hide_row(window, (uint32_t)ridx, 0u);
+            }
+        }
+    }
     return ret;
 }
 
-/* Video Recording Menu (0x105) entry & refresh handlers */
-uint64_t z52_menu_video_entry(void *window) {
-    z52_menu_state()->video_entry_cnt++;
-    z52_menu_refresh_all_texts();
-    return fw_video_entry(window);
-}
-
-uint64_t z52_menu_video_refresh(void *window) {
-    uint64_t ret = fw_video_refresh(window);
+static uint64_t z52_menu_parent_refresh(
+    void *window, uint32_t target, uint64_t (*stock_refresh)(void *)) {
+    uint64_t ret = stock_refresh ? stock_refresh(window) : 0ULL;
     z52_menu_state()->video_refresh_cnt++;
-    bind_target_rows(window, Z52_MENU_TARGET_VIDEO);
+    bind_target_rows(window, target);
     return ret;
 }
 
-/* Setup Menu (0x297) entry & refresh handlers */
-uint64_t z52_menu_setup_entry(void *window) {
-    z52_menu_state()->video_entry_cnt++;
-    z52_menu_refresh_all_texts();
-    return fw_setup_entry(window);
-}
-
-uint64_t z52_menu_setup_refresh(void *window) {
-    uint64_t ret = fw_setup_refresh(window);
-    z52_menu_state()->video_refresh_cnt++;
-    bind_target_rows(window, Z52_MENU_TARGET_SETUP);
-    return ret;
-}
-
-/* Sub-page 0x114 entry handler (replaces fw_sub_entry at 0x0A028ED2C0) */
-uint64_t z52_menu_sub_entry(void *window) {
-    int idx = find_active_custom_item();
+static uint64_t z52_menu_sub_entry_domain(
+    void *window, uint32_t sub_domain, uint64_t (*stock_entry)(void *)) {
+    int idx = find_active_custom_item_in_domain(sub_domain);
     if (idx < 0) {
-        return fw_sub_entry(window);
+        return stock_entry ? stock_entry(window) : 0ULL;
     }
     const z52_menu_item_desc_t *desc = &k_z52_menu_items[(uint32_t)idx];
     z52_menu_state()->sub_entry_cnt++;
 
-    fw_text_store(desc->title, Z52_SLOT_SUB_TITLE, 3u);
+    fw_text_store(desc->title, Z52_SLOT_SUB_TITLE, FW_TEXT_STYLE_TITLE);
     void *title = fw_widget_find(FW_MENU_TITLE_WIDGET, (uint8_t *)window + 0x18);
     if (title) {
         fw_text_bind(title, Z52_SLOT_SUB_TITLE);
@@ -196,8 +221,6 @@ uint64_t z52_menu_sub_entry(void *window) {
     }
     uint32_t active_id = desc->opt_item_base + clamped_value(desc);
     if (fw_entry_guard() != 1u) {
-        /* Reset cached list cursor & scroll top so switching between custom sub-pages
-         * of differing option counts never leaves highlight/selection out of sync. */
         uint64_t w = (uint64_t)(uintptr_t)window;
         *(volatile uint16_t *)(uintptr_t)(w + 0x32u) = 0u;
         *(volatile uint16_t *)(uintptr_t)(w + 0x58u) = 0u;
@@ -206,11 +229,18 @@ uint64_t z52_menu_sub_entry(void *window) {
     return fw_set_mark(window, active_id, 1u);
 }
 
-/* Stock row 9 (N-RAW) open callback: restore stock sub-page 0x114 descriptor */
-void z52_menu_open_nraw(struct z52_nav *n) {
+/* Restore stock Video sub-page 0x114 descriptor if the stock row is ever opened */
+void z52_menu_restore_stock_sub(struct z52_nav *n) {
     (void)n;
     z52_menu_state()->active_custom_idx = 0xFFFFFFFFu;
-    set_sub_descriptor(FW_STOCK_SUB_ELEMENTS, FW_STOCK_SUB_ITEMS, FW_STOCK_SUB_EVENTS, 2u);
+    set_sub_descriptor_for(
+        Z52_SUB_DOMAIN_VIDEO,
+        FW_STOCK_SUB_ELEMENTS,
+        FW_STOCK_SUB_ITEMS,
+        FW_STOCK_SUB_EVENTS,
+        2u,
+        0u
+    );
 }
 
 /* Generic open callback invoked by generated z52_menu_open_item_<k> trampolines */
@@ -223,14 +253,24 @@ static void z52_menu_open_custom(uint32_t item_idx) {
     mst->open_custom_cnt++;
     mst->active_custom_idx = item_idx;
 
-    set_sub_descriptor(
+    if (desc->on_open) {
+        desc->on_open();
+    }
+
+    set_sub_descriptor_for(
+        desc->sub_domain,
         (uint64_t)(uintptr_t)z52_menu_sub_elements,
         (uint64_t)(uintptr_t)desc->sub_items,
         (uint64_t)(uintptr_t)desc->sub_events,
-        (uint16_t)desc->option_count
+        (uint16_t)desc->option_count,
+        1u
     );
     for (uint32_t i = 0u; i < desc->option_count; i++) {
-        set_menu_text(desc->options[i], Z52_SLOT_SUB_OPT_BASE + i);
+        const char *lbl = desc->get_option_label ? desc->get_option_label(i) : NULL;
+        if (!lbl || lbl[0] == '\0') {
+            lbl = desc->options[i];
+        }
+        z52_menu_set_label(lbl, Z52_SLOT_SUB_OPT_BASE + i);
     }
 }
 
@@ -242,21 +282,30 @@ uint32_t z52_menu_guard_parent(void) {
     return fw_parent_guard();
 }
 
-/* Shared OK handler for all custom sub-pages */
+/* Shared OK handler for all domain-isolated custom leaf sub-pages */
 void z52_menu_pick_custom(struct z52_nav *n) {
     if (!n || !n->window) {
         return;
     }
     uint64_t w = (uint64_t)(uintptr_t)n->window;
-    if (*(volatile const uint64_t *)(uintptr_t)(w + 0x50u) != FW_SUB_PAGE_VA) {
+    uint64_t page_va = *(volatile const uint64_t *)(uintptr_t)(w + 0x50u);
+
+    int sub_domain = -1;
+    for (uint32_t d = 0u; d < Z52_SUB_DOMAIN_COUNT; d++) {
+        if (page_va == k_sub_page_va[d]) {
+            sub_domain = (int)d;
+            break;
+        }
+    }
+    if (sub_domain < 0) {
         return;
     }
-    int idx = find_active_custom_item();
+    int idx = find_active_custom_item_in_domain((uint32_t)sub_domain);
     if (idx < 0) {
         return;
     }
     const z52_menu_item_desc_t *desc = &k_z52_menu_items[(uint32_t)idx];
-    if (*(volatile const uint16_t *)(uintptr_t)FW_SUB_COUNT_VA != (uint16_t)desc->option_count) {
+    if (*(volatile const uint16_t *)(uintptr_t)(page_va + 0x20ULL) != (uint16_t)desc->option_count) {
         return;
     }
     uint32_t row = (uint32_t)*(volatile const uint16_t *)(uintptr_t)(w + 0x32u) +

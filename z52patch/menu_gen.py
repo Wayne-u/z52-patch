@@ -1,21 +1,39 @@
-"""Declarative native Multi-Menu (Photo / Video / Setup) & Sub-page 0x114 table generator."""
+"""Generic data-driven native menu table & sub-page generator (zero feature coupling).
+
+Architecture:
+- Target firmware menu descriptors live in `firmware/z52_c120/menu_catalog.py`.
+- Dynamic text slots (280..299) are managed via `TextSlotAllocator` on `BuildContext`,
+  so both declarative `MenuItemSpec` rows and feature-owned native sub-page extensions
+  (such as 0x111/0x113, Tone mode, or Image area) share the pool without hardcoded IDs.
+- Generic helpers (`read_page_rows_events`, `read_event_table`, `emit_c_event_table`,
+  `fmt_c_row`) are exported for any feature extending a native Nikon sub-page.
+"""
 from __future__ import annotations
 
 import json
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
+from firmware.z52_c120.menu_catalog import (
+    MENU_SUB_DOMAINS,
+    MENU_TARGET_CODES,
+    MENU_TARGET_META,
+    MENU_VALID_TARGETS,
+)
 from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS
 
 from .image import Image, require
 
-# Dynamic text slot & unused item ID pools shared across Photo / Video / Setup menus
+if TYPE_CHECKING:
+    from .builder import BuildContext, PatchBuilder
+
+# Nikon EXPEED 7 dynamic text slot pool (0..299 total; 270..299 reserved for patch UI)
 MENU_SLOT_SUB_TITLE = 270
-MENU_SLOT_SUB_OPT_BASE = 271   # 271..278: shared across all sub-pages (max 8 options)
-MENU_MAX_OPTIONS = 8
-MENU_SLOT_ITEM_BASE = 280      # 280..299: 2 slots (label + value) per custom row (max 10 rows)
+MENU_SLOT_SUB_OPT_BASE = 271   # 271..279: shared across leaf sub-pages (max 9 options)
+MENU_MAX_OPTIONS = 9
+MENU_SLOT_ITEM_BASE = 280      # 280..299: dynamically allocated by TextSlotAllocator
 MENU_SLOT_MAX = 299
 MENU_ITEM_ID_BASE = 12181      # 0x2F95+, guaranteed unused on Z5 II C1.20
 
@@ -25,77 +43,76 @@ MENU_KIND_CODES = {
     "toggle": "Z52_MENU_KIND_TOGGLE",
 }
 
-MENU_VALID_TARGETS = ("photo", "video", "setup")
-MENU_TARGET_CODES = {
-    "photo": "Z52_MENU_TARGET_PHOTO",
-    "video": "Z52_MENU_TARGET_VIDEO",
-    "setup": "Z52_MENU_TARGET_SETUP",
-}
 
-MENU_TARGET_META: dict[str, dict] = {
-    "photo": {
-        "label": "Photo Shooting Menu (0x01A)",
-        "stock_count": FW_DATA.STOCK_PHOTO_COUNT,
-        "rows_ptr_va": FW_DATA.PHOTO_ROWS_PTR_VA,
-        "events_ptr_va": FW_DATA.PHOTO_EVENTS_PTR_VA,
-        "count_va": FW_DATA.PHOTO_COUNT_VA,
-        "stock_rows": FW_DATA.STOCK_PHOTO_ROWS,
-        "stock_events": FW_DATA.STOCK_PHOTO_EVENTS,
-        "entry_ptr_va": FW_DATA.PHOTO_ENTRY_PTR_VA,
-        "refresh_ptr_va": FW_DATA.PHOTO_REFRESH_PTR_VA,
-        "fw_entry_key": "fw_photo_entry",
-        "fw_refresh_key": "fw_photo_refresh",
-        "rows_sym": "z52_menu_photo_rows",
-        "events_sym": "z52_menu_photo_events",
-        "hook_entry_sym": "z52_menu_photo_entry",
-        "hook_refresh_sym": "z52_menu_photo_refresh",
-        "has_macro": "Z52_MENU_HAS_PHOTO",
-        "total_macro": "Z52_MENU_PHOTO_TOTAL_ROWS",
-    },
-    "video": {
-        "label": "Video Recording Menu (0x105)",
-        "stock_count": FW_DATA.STOCK_VIDEO_COUNT,
-        "rows_ptr_va": FW_DATA.VIDEO_ROWS_PTR_VA,
-        "events_ptr_va": FW_DATA.VIDEO_EVENTS_PTR_VA,
-        "count_va": FW_DATA.VIDEO_COUNT_VA,
-        "stock_rows": FW_DATA.STOCK_VIDEO_ROWS,
-        "stock_events": FW_DATA.STOCK_VIDEO_EVENTS,
-        "entry_ptr_va": FW_DATA.VIDEO_ENTRY_PTR_VA,
-        "refresh_ptr_va": FW_DATA.VIDEO_REFRESH_PTR_VA,
-        "fw_entry_key": "fw_video_entry",
-        "fw_refresh_key": "fw_video_refresh",
-        "rows_sym": "z52_menu_rows",
-        "events_sym": "z52_menu_events",
-        "hook_entry_sym": "z52_menu_video_entry",
-        "hook_refresh_sym": "z52_menu_video_refresh",
-        "has_macro": "Z52_MENU_HAS_VIDEO",
-        "total_macro": "Z52_MENU_TOTAL_ROWS",
-    },
-    "setup": {
-        "label": "Setup Menu (0x297)",
-        "stock_count": FW_DATA.STOCK_SETUP_COUNT,
-        "rows_ptr_va": FW_DATA.SETUP_ROWS_PTR_VA,
-        "events_ptr_va": FW_DATA.SETUP_EVENTS_PTR_VA,
-        "count_va": FW_DATA.SETUP_COUNT_VA,
-        "stock_rows": FW_DATA.STOCK_SETUP_ROWS,
-        "stock_events": FW_DATA.STOCK_SETUP_EVENTS,
-        "entry_ptr_va": FW_DATA.SETUP_ENTRY_PTR_VA,
-        "refresh_ptr_va": FW_DATA.SETUP_REFRESH_PTR_VA,
-        "fw_entry_key": "fw_setup_entry",
-        "fw_refresh_key": "fw_setup_refresh",
-        "rows_sym": "z52_menu_setup_rows",
-        "events_sym": "z52_menu_setup_events",
-        "hook_entry_sym": "z52_menu_setup_entry",
-        "hook_refresh_sym": "z52_menu_setup_refresh",
-        "has_macro": "Z52_MENU_HAS_SETUP",
-        "total_macro": "Z52_MENU_SETUP_TOTAL_ROWS",
-    },
-}
+class TextSlotAllocator:
+    """Bump allocator for Nikon's 280..299 dynamic text slot pool (mirrors RamAllocator)."""
 
+    def __init__(self, start: int = MENU_SLOT_ITEM_BASE, limit: int = MENU_SLOT_MAX) -> None:
+        self.start = start
+        self.limit = limit
+        self.cursor = start
+        self.allocations: list[dict] = []
+
+    def reserve(self, owner: str, count: int) -> int:
+        require(count > 0, f"TextSlotAllocator.reserve({owner!r}) requires count > 0")
+        first = self.cursor
+        last = first + count - 1
+        require(
+            last <= self.limit,
+            f"Dynamic text slot pool exhausted by '{owner}': need {count} slots at {first}..{last} (max {self.limit})",
+        )
+        self.cursor = last + 1
+        self.allocations.append({"owner": owner, "start": first, "count": count})
+        return first
+
+
+# ---- Generic reusable native-page table extraction helpers for features ----
+
+def read_event_table(img: Image, at: int) -> list[tuple[int, int, int, int]]:
+    """Read a 0x3F7-terminated 32-byte-per-entry Nikon menu event transition table."""
+    out: list[tuple[int, int, int, int]] = []
+    for i in range(120):
+        r = struct.unpack("<4Q", img.read(at + i * 32, 32))
+        out.append(r)
+        if r[0] == FW_DATA.EVENT_TERM_CODE:
+            return out
+    raise ValueError(f"Unterminated event table at {at:#x}")
+
+
+def read_page_rows_events(
+    img: Image, rows_va: int, events_va: int, count: int
+) -> tuple[list[tuple[int, ...]], list[int]]:
+    """Read a Nikon menu page's 44-byte row descriptors and 8-byte event table pointers."""
+    rows = [struct.unpack("<11I", img.read(rows_va + i * 44, 44)) for i in range(count)]
+    events = list(struct.unpack(f"<{count}Q", img.read(events_va, count * 8)))
+    return rows, events
+
+
+def fmt_c_row(vals: Iterable[int]) -> str:
+    return "{" + ", ".join(f"{v:#x}u" for v in vals) + "}"
+
+
+def emit_c_event_table(
+    name: str,
+    trans: list[tuple[int, int, int, int]],
+    replace_handlers: dict[int, str],
+) -> list[str]:
+    """Emit a C static event transition table replacing specific stock handler VAs."""
+    guard_2ae = FW_FUNCS["fw_event_guard_2ae"]
+    out = [f"static const uint64_t {name}[{len(trans)}][4] = {{"]
+    for e, h, g, f in trans:
+        h_expr = f"((uint64_t)(uintptr_t)({replace_handlers[h]}))" if h in replace_handlers else f"{h:#x}ull"
+        g_expr = f"{guard_2ae:#x}ull" if e == 0x2AE else f"{g:#x}ull"
+        out.append(f"    {{{e:#x}ull, {h_expr}, {g_expr}, {f:#x}ull}},")
+    out.append("};")
+    return out
+
+
+# ---- Declarative MenuItemSpec & generic generator ----
 
 @dataclass(frozen=True)
 class MenuItemSpec:
-    """Declarative native Photo / Video / Setup Menu row + sub-page specification."""
+    """Declarative native Multi-Domain Menu row + leaf sub-page specification."""
 
     id: str
     title: str
@@ -106,6 +123,10 @@ class MenuItemSpec:
     kind: str = "choice"
     category: str = "video"
     target: str = "video"
+    short_options: tuple[str, ...] = ()
+    on_open_fn: str | None = None
+    get_option_label_fn: str | None = None
+    get_short_label_fn: str | None = None
 
     def __post_init__(self) -> None:
         require(bool(self.id), "MenuItemSpec.id must not be empty")
@@ -116,6 +137,12 @@ class MenuItemSpec:
             1 <= len(self.options) <= MENU_MAX_OPTIONS,
             f"MenuItemSpec '{self.id}' must have 1..{MENU_MAX_OPTIONS} options",
         )
+        if self.short_options:
+            require(
+                len(self.short_options) == len(self.options),
+                f"MenuItemSpec '{self.id}' short_options length ({len(self.short_options)}) "
+                f"must match options length ({len(self.options)})",
+            )
         if self.kind == "toggle":
             require(
                 len(self.options) == 2,
@@ -123,27 +150,46 @@ class MenuItemSpec:
             )
         require(self.get_fn.isidentifier(), f"MenuItemSpec '{self.id}' invalid get_fn: {self.get_fn!r}")
         require(self.pick_fn.isidentifier(), f"MenuItemSpec '{self.id}' invalid pick_fn: {self.pick_fn!r}")
+        if self.on_open_fn is not None:
+            require(
+                self.on_open_fn.isidentifier(),
+                f"MenuItemSpec '{self.id}' invalid on_open_fn: {self.on_open_fn!r}",
+            )
+        if self.get_option_label_fn is not None:
+            require(
+                self.get_option_label_fn.isidentifier(),
+                f"MenuItemSpec '{self.id}' invalid get_option_label_fn: {self.get_option_label_fn!r}",
+            )
+        if self.get_short_label_fn is not None:
+            require(
+                self.get_short_label_fn.isidentifier(),
+                f"MenuItemSpec '{self.id}' invalid get_short_label_fn: {self.get_short_label_fn!r}",
+            )
 
 
 def allocate_menu_items(
     specs: list[MenuItemSpec],
     stock_count: int | None = None,
+    slot_allocator: TextSlotAllocator | None = None,
 ) -> list[dict]:
-    """Deterministically allocate globally unique item IDs and text slots across all menu targets."""
+    """Deterministically allocate globally unique item IDs and dynamic text slots."""
     require(len(specs) > 0, "allocate_menu_items called with no menu specs")
 
+    alloc_pool = slot_allocator if slot_allocator is not None else TextSlotAllocator()
     seen_ids: set[str] = set()
     next_item_id = MENU_ITEM_ID_BASE
+    hidden_cursor: dict[str, int] = {t: 0 for t in MENU_VALID_TARGETS}
     allocated: list[dict] = []
 
     for idx, spec in enumerate(specs):
         require(spec.id not in seen_ids, f"Duplicate MenuItemSpec id: '{spec.id}'")
         seen_ids.add(spec.id)
 
+        meta = MENU_TARGET_META[spec.target]
         target_stock_count = (
             stock_count
             if (stock_count is not None and spec.target == "video")
-            else MENU_TARGET_META[spec.target]["stock_count"]
+            else meta["stock_count"]
         )
         require(
             0 <= spec.after_stock_row < target_stock_count,
@@ -151,13 +197,23 @@ def allocate_menu_items(
             f"(target='{spec.target}' has {target_stock_count} stock rows)",
         )
 
-        label_slot = MENU_SLOT_ITEM_BASE + idx * 2
+        label_slot = alloc_pool.reserve(f"menu:{spec.id}", 2)
         value_slot = label_slot + 1
-        require(value_slot <= MENU_SLOT_MAX, f"Exceeded dynamic text slot budget (max {MENU_SLOT_MAX})")
 
-        parent_id = next_item_id
-        opt_base = parent_id + 1
-        next_item_id = opt_base + len(spec.options)
+        reuse_pool = meta.get("reuse_hidden_items", ())
+        r_idx = hidden_cursor[spec.target]
+        reused_stock_row: int | None = None
+        if r_idx < len(reuse_pool):
+            reused_stock_row, parent_id = reuse_pool[r_idx]
+            hidden_cursor[spec.target] = r_idx + 1
+            opt_base = next_item_id
+            next_item_id = opt_base + len(spec.options)
+        else:
+            parent_id = next_item_id
+            opt_base = parent_id + 1
+            next_item_id = opt_base + len(spec.options)
+        sub_domain = meta["sub_domain"]
+        short_opts = list(spec.short_options) if spec.short_options else list(spec.options)
 
         allocated.append(
             {
@@ -167,26 +223,43 @@ def allocate_menu_items(
                 "kind": spec.kind,
                 "category": spec.category,
                 "target": spec.target,
+                "sub_domain": sub_domain,
                 "options": list(spec.options),
+                "short_options": short_opts,
                 "after_stock_row": spec.after_stock_row,
+                "reused_stock_row": reused_stock_row,
                 "parent_item_id": parent_id,
                 "opt_item_base": opt_base,
                 "label_slot": label_slot,
                 "value_slot": value_slot,
                 "get_fn": spec.get_fn,
                 "pick_fn": spec.pick_fn,
+                "on_open_fn": spec.on_open_fn,
+                "get_option_label_fn": spec.get_option_label_fn,
+                "get_short_label_fn": spec.get_short_label_fn,
             }
         )
 
     return allocated
 
 
+def active_sub_domains(specs: Iterable[MenuItemSpec]) -> list[str]:
+    """Return ordered list of active leaf sub-page domains required by specs."""
+    seen: list[str] = []
+    for spec in specs:
+        dom = MENU_TARGET_META[spec.target]["sub_domain"]
+        if dom not in seen:
+            seen.append(dom)
+    return seen
+
+
 def generate_menu_tables_header(
     img: Image,
     specs: list[MenuItemSpec],
     out_path: Path,
+    slot_allocator: TextSlotAllocator | None = None,
 ) -> list[dict]:
-    """Extract stock Z5 II Photo/Video/Setup Menu tables and emit build-time gen/z52_menu_gen.h."""
+    """Extract stock menu tables from catalog and emit build-time gen/z52_menu_gen.h."""
     require(len(specs) > 0, "generate_menu_tables_header called with no menu specs")
 
     def u64(va: int) -> int:
@@ -195,59 +268,27 @@ def generate_menu_tables_header(
     def u16(va: int) -> int:
         return struct.unpack("<H", img.read(va, 2))[0]
 
-    def read_event_table(at: int) -> list[tuple[int, int, int, int]]:
-        out = []
-        for i in range(80):
-            r = struct.unpack("<4Q", img.read(at + i * 32, 32))
-            out.append(r)
-            if r[0] == FW_DATA.EVENT_TERM_CODE:
-                return out
-        raise ValueError(f"Unterminated event table at {at:#x}")
-
-    # Always validate sub-page 0x114 & Video row 9 template (used as the verified custom row blueprint)
+    # Validate shared clean leaf sub-page visual elements & option row template
     require(u64(FW_DATA.SUB_ELEMENTS_VA) == FW_DATA.STOCK_SUB_ELEMENTS, "Unexpected SUB_ELEMENTS")
     require(u64(FW_DATA.SUB_ITEMS_VA) == FW_DATA.STOCK_SUB_ITEMS, "Unexpected SUB_ITEMS")
     require(u64(FW_DATA.SUB_EVENTS_VA) == FW_DATA.STOCK_SUB_EVENTS, "Unexpected SUB_EVENTS")
     require(u16(FW_DATA.SUB_COUNT_VA) == FW_DATA.STOCK_SUB_COUNT, "Unexpected SUB_COUNT")
     require(u64(FW_DATA.SUB_ENTRY_PTR_VA) == FW_FUNCS["fw_sub_entry"], "Unexpected SUB_ENTRY")
 
-    video_stock_rows = [
-        struct.unpack("<11I", img.read(FW_DATA.STOCK_VIDEO_ROWS + i * 44, 44))
-        for i in range(FW_DATA.STOCK_VIDEO_COUNT)
-    ]
-    video_stock_events = list(
-        struct.unpack(
-            f"<{FW_DATA.STOCK_VIDEO_COUNT}Q",
-            img.read(FW_DATA.STOCK_VIDEO_EVENTS, FW_DATA.STOCK_VIDEO_COUNT * 8),
-        )
-    )
-    require(video_stock_rows[9][6] == 0x3011, f"Unexpected stock video row 9 item id: {video_stock_rows[9][6]:#x}")
-    nraw_trans = read_event_table(video_stock_events[9])
-    parent_guard = FW_FUNCS["fw_parent_guard"]
-    opens = [r for r in nraw_trans if r[3] == FW_DATA.OPEN_SUBPAGE]
-    require(bool(opens) and all(r[2] in (0, parent_guard) for r in opens), "Unexpected row 9 transitions")
-
     elements = [struct.unpack("<17I", img.read(FW_DATA.STOCK_SUB_ELEMENTS + i * 68, 68)) for i in range(4)]
     require(sum(1 for e in elements if e[1] == 1) == 1, "Expected exactly 1 title element in SUB_ELEMENTS")
-
     sub_item0 = struct.unpack("<11I", img.read(FW_DATA.STOCK_SUB_ITEMS, 44))
-    sub_ev_ptr = u64(FW_DATA.STOCK_SUB_EVENTS)
-    sub_trans = read_event_table(sub_ev_ptr)
-    ok_handlers = {r[1] for r in sub_trans if r[0] == FW_DATA.OK_EVENT_CODE}
-    require(
-        len(ok_handlers) == 1 and next(iter(ok_handlers)) == FW_FUNCS["fw_sub_ok"],
-        f"Unexpected sub OK handler: {ok_handlers}",
-    )
-    sub_ok = next(iter(ok_handlers))
 
-    allocated = allocate_menu_items(specs)
+    allocated = allocate_menu_items(specs, slot_allocator=slot_allocator)
 
     by_target: dict[str, list[dict]] = {t: [] for t in MENU_VALID_TARGETS}
     for item in allocated:
         by_target[item["target"]].append(item)
 
-    # Validate invariants for every target menu that has at least 1 custom item
-    target_stock_tables: dict[str, tuple[list[tuple[int, ...]], list[int]]] = {}
+    used_domains = active_sub_domains(specs)
+
+    # Validate & extract stock parent tables + per-target event templates
+    target_stock_tables: dict[str, tuple[list[tuple[int, ...]], list[int], list[tuple[int, int, int, int]]]] = {}
     for target in MENU_VALID_TARGETS:
         if not by_target[target]:
             continue
@@ -263,28 +304,57 @@ def generate_menu_tables_header(
             u64(meta["refresh_ptr_va"]) == FW_FUNCS[meta["fw_refresh_key"]],
             f"Unexpected {target} REFRESH handler",
         )
-        sc = meta["stock_count"]
-        t_rows = [struct.unpack("<11I", img.read(meta["stock_rows"] + i * 44, 44)) for i in range(sc)]
-        t_events = list(struct.unpack(f"<{sc}Q", img.read(meta["stock_events"], sc * 8)))
-        target_stock_tables[target] = (t_rows, t_events)
+        t_rows, t_events = read_page_rows_events(
+            img, meta["stock_rows"], meta["stock_events"], meta["stock_count"]
+        )
+        tpl_idx = meta["tpl_row_idx"]
+        tpl_trans = read_event_table(img, t_events[tpl_idx])
+        tpl_open_page = meta["tpl_open_page"]
+        opens = [r for r in tpl_trans if r[3] == tpl_open_page]
+        require(bool(opens), f"Template row {tpl_idx} in {target} has no transitions to {tpl_open_page:#x}")
+        target_stock_tables[target] = (t_rows, t_events, tpl_trans)
 
-    row_template = video_stock_rows[9]  # Row 9 (N-RAW) has the verified sub-page row layout
+    # Validate active domain leaf sub-page entry handlers, and extract the canonical
+    # clean leaf sub-page OK transition table from 0x114 (contains 0x2b2/0x2b7/0x2da
+    # -> 0x6e3 pop-back and pure generic 0x403bc8xx navigation handlers; avoids
+    # page-specific quirks such as 0x0BC missing hardware OK event 0x2b7).
+    for dom in used_domains:
+        dm = MENU_SUB_DOMAINS[dom]
+        require(
+            u64(dm["entry_ptr_va"]) == FW_FUNCS[dm["fw_entry_key"]],
+            f"Unexpected {dom} sub-page entry handler",
+        )
+    sub_ev0 = u64(FW_DATA.STOCK_SUB_EVENTS)
+    canonical_sub_tr = read_event_table(img, sub_ev0)
+    canonical_ok_fn = FW_FUNCS["fw_sub_ok"]
+    require(
+        any(r[0] == FW_DATA.OK_EVENT_CODE and r[1] == canonical_ok_fn for r in canonical_sub_tr),
+        f"Expected stock OK handler {canonical_ok_fn:#x} on canonical sub-page 0x114",
+    )
+
     guard_2ae = FW_FUNCS["fw_event_guard_2ae"]
+    parent_guard = FW_FUNCS["fw_parent_guard"]
 
-    def fmt_row(vals: Iterable[int]) -> str:
-        return "{" + ", ".join(f"{v:#x}u" for v in vals) + "}"
-
-    def fmt_parent_trans(open_fn: str, g0: str, gp: str) -> list[str]:
+    def fmt_parent_trans(
+        tpl_trans: list[tuple[int, int, int, int]],
+        tpl_open_page: int,
+        target_sub_page: int,
+        open_fn: str,
+        g0: str,
+        gp: str,
+    ) -> list[str]:
         out = []
-        for e, h, g, f in nraw_trans:
-            h_expr = f"Z52_FN({open_fn})" if f == FW_DATA.OPEN_SUBPAGE else f"{h:#x}ull"
+        for e, h, g, f in tpl_trans:
+            is_open = (f == tpl_open_page)
+            h_expr = f"Z52_FN({open_fn})" if is_open else f"{h:#x}ull"
+            f_val = target_sub_page if is_open else f
             if e == 0x2AE:
                 g_expr = f"{guard_2ae:#x}ull"
-            elif f == FW_DATA.OPEN_SUBPAGE:
+            elif is_open:
                 g_expr = gp if g else g0
             else:
                 g_expr = f"{g:#x}ull"
-            out.append(f"    {{{e:#x}ull, {h_expr}, {g_expr}, {f:#x}ull}},")
+            out.append(f"    {{{e:#x}ull, {h_expr}, {g_expr}, {f_val:#x}ull}},")
         return out
 
     lines: list[str] = [
@@ -296,36 +366,73 @@ def generate_menu_tables_header(
         f"#define Z52_SLOT_SUB_TITLE       {MENU_SLOT_SUB_TITLE}u",
         f"#define Z52_SLOT_SUB_OPT_BASE    {MENU_SLOT_SUB_OPT_BASE}u",
         f"#define Z52_MENU_SLOT_FONT_FIRST {MENU_SLOT_SUB_OPT_BASE}u",
-        f"#define Z52_MENU_SLOT_FONT_LAST  {MENU_SLOT_ITEM_BASE + len(allocated) * 2 - 1}u",
+        f"#define Z52_MENU_SLOT_FONT_LAST  {MENU_SLOT_MAX}u",
     ]
     for target in MENU_VALID_TARGETS:
         meta = MENU_TARGET_META[target]
         has_t = 1 if by_target[target] else 0
-        total_t = meta["stock_count"] + len(by_target[target])
-        lines.append(f"#define {meta['has_macro']:<24} {has_t}u")
-        lines.append(f"#define {meta['total_macro']:<24} {total_t}u")
+        reused_cnt = sum(1 for it in by_target[target] if it["reused_stock_row"] is not None)
+        total_t = meta["stock_count"] + len(by_target[target]) - reused_cnt
+        lines.append(f"#define {meta['has_macro']:<28} {has_t}u")
+        lines.append(f"#define {meta['total_macro']:<28} {total_t}u")
 
     lines.extend(["", "/* Feature menu callbacks */"])
+    declared_cbs: set[str] = set()
     for item in allocated:
-        lines.append(f"extern uint32_t {item['get_fn']}(void);")
-        lines.append(f"extern void     {item['pick_fn']}(uint32_t idx);")
+        if item["get_fn"] not in declared_cbs:
+            declared_cbs.add(item["get_fn"])
+            lines.append(f"extern uint32_t    {item['get_fn']}(void);")
+        if item["pick_fn"] not in declared_cbs:
+            declared_cbs.add(item["pick_fn"])
+            lines.append(f"extern void        {item['pick_fn']}(uint32_t idx);")
+        if item["on_open_fn"] and item["on_open_fn"] not in declared_cbs:
+            declared_cbs.add(item["on_open_fn"])
+            lines.append(f"extern void        {item['on_open_fn']}(void);")
+        if item["get_option_label_fn"] and item["get_option_label_fn"] not in declared_cbs:
+            declared_cbs.add(item["get_option_label_fn"])
+            lines.append(f"extern const char *{item['get_option_label_fn']}(uint32_t idx);")
+        if item["get_short_label_fn"] and item["get_short_label_fn"] not in declared_cbs:
+            declared_cbs.add(item["get_short_label_fn"])
+            lines.append(f"extern const char *{item['get_short_label_fn']}(uint32_t idx);")
 
     lines.extend(["", "/* Per-item open trampoline declarations */"])
     for item in allocated:
         lines.append(f"static void z52_menu_open_item_{item['index']}(struct z52_nav *n);")
 
-    lines.extend(["", "/* Parent transition tables */"])
-    if by_target["video"]:
-        lines.extend([
-            f"static const uint64_t z52_menu_trans_nraw[{len(nraw_trans)}][4] = {{",
-            *fmt_parent_trans("z52_menu_open_nraw", "0ull", f"{parent_guard:#x}ull"),
-            "};",
-        ])
+    lines.extend(["", "/* Parent transition tables (strictly domain-isolated) */"])
+    for target in MENU_VALID_TARGETS:
+        if not by_target[target]:
+            continue
+        meta = MENU_TARGET_META[target]
+        restore_row = meta.get("restore_stock_sub_row")
+        if restore_row is not None:
+            _, _, tpl_trans = target_stock_tables[target]
+            dm = MENU_SUB_DOMAINS[meta["sub_domain"]]
+            lines.extend([
+                f"static const uint64_t z52_menu_trans_stock_{target}[{len(tpl_trans)}][4] = {{",
+                *fmt_parent_trans(
+                    tpl_trans,
+                    meta["tpl_open_page"],
+                    dm["page_id"],
+                    "z52_menu_restore_stock_sub",
+                    "0ull",
+                    f"{parent_guard:#x}ull",
+                ),
+                "};",
+            ])
+
     for item in allocated:
         idx = item["index"]
+        target = item["target"]
+        meta = MENU_TARGET_META[target]
+        dm = MENU_SUB_DOMAINS[item["sub_domain"]]
+        _, _, tpl_trans = target_stock_tables[target]
         lines.extend([
-            f"static const uint64_t z52_menu_trans_item_{idx}[{len(nraw_trans)}][4] = {{",
+            f"static const uint64_t z52_menu_trans_item_{idx}[{len(tpl_trans)}][4] = {{",
             *fmt_parent_trans(
+                tpl_trans,
+                meta["tpl_open_page"],
+                dm["page_id"],
                 f"z52_menu_open_item_{idx}",
                 "Z52_FN(z52_menu_guard_custom)",
                 "Z52_FN(z52_menu_guard_parent)",
@@ -339,8 +446,12 @@ def generate_menu_tables_header(
         if not t_items:
             continue
         meta = MENU_TARGET_META[target]
-        t_rows, t_events = target_stock_tables[target]
-        total_rows = meta["stock_count"] + len(t_items)
+        t_rows, t_events, _ = target_stock_tables[target]
+        row_tpl = t_rows[meta["tpl_row_idx"]]
+        r10 = meta.get("force_r10", row_tpl[10])
+        restore_row = meta.get("restore_stock_sub_row")
+        consumed_rows = {it["reused_stock_row"] for it in t_items if it["reused_stock_row"] is not None}
+        total_rows = meta["stock_count"] + len(t_items) - len(consumed_rows)
 
         inserts_after: dict[int, list[dict]] = {}
         for item in t_items:
@@ -352,22 +463,23 @@ def generate_menu_tables_header(
             f"const uint32_t {meta['rows_sym']}[{total_rows}][11] = {{",
         ])
         for i, r in enumerate(t_rows):
-            lines.append(f"    {fmt_row(r)}, /* stock {i} */")
+            if i not in consumed_rows:
+                lines.append(f"    {fmt_c_row(r)}, /* stock {i} */")
             for item in inserts_after.get(i, ()):
                 custom_row = (
                     item["label_slot"],
-                    row_template[1],
-                    row_template[2],
-                    row_template[3],
-                    row_template[4] | 0x200,
+                    0xFFFF,
+                    0xFFFF,
+                    row_tpl[3],
+                    row_tpl[4] | 0x200 | 0x0D,  # dynamic label slot + right-column value widget
                     item["value_slot"],
                     item["parent_item_id"],
-                    row_template[7],
-                    row_template[8],
-                    row_template[9],
-                    row_template[10],
+                    row_tpl[7],
+                    row_tpl[8],
+                    row_tpl[9],
+                    r10,
                 )
-                lines.append(f"    {fmt_row(custom_row)}, /* custom: {item['id']} */")
+                lines.append(f"    {fmt_c_row(custom_row)}, /* custom: {item['id']} */")
         lines.append("};")
         lines.append(f'_Static_assert(sizeof({meta["rows_sym"]}) == {total_rows}u * 44u, "{target} row table size");')
 
@@ -377,41 +489,42 @@ def generate_menu_tables_header(
             f"const uint64_t {meta['events_sym']}[{total_rows}] = {{",
         ])
         for i, ev in enumerate(t_events):
-            if target == "video" and i == 9:
-                lines.append("    Z52_FN(z52_menu_trans_nraw), /* stock 9 */")
-            else:
-                lines.append(f"    {ev:#x}ull, /* stock {i} */")
+            if i not in consumed_rows:
+                if restore_row is not None and i == restore_row:
+                    lines.append(f"    Z52_FN(z52_menu_trans_stock_{target}), /* stock {i} */")
+                else:
+                    lines.append(f"    {ev:#x}ull, /* stock {i} */")
             for item in inserts_after.get(i, ()):
                 lines.append(f"    Z52_FN(z52_menu_trans_item_{item['index']}), /* custom: {item['id']} */")
         lines.append("};")
 
+    # Emit shared canonical leaf sub-page OK transition table (used by all 4 domains)
     lines.extend([
         "",
-        "/* Shared sub-page OK transition table */",
-        f"static const uint64_t z52_menu_ok_custom[{len(sub_trans)}][4] = {{",
+        "/* Canonical leaf sub-page OK transition table (0x2b2/0x2b7/0x2da -> z52_menu_pick_custom -> 0x6e3) */",
+        *emit_c_event_table("z52_menu_ok_trans", canonical_sub_tr, {canonical_ok_fn: "z52_menu_pick_custom"}),
     ])
-    for e, h, g, f in sub_trans:
-        h_expr = "Z52_FN(z52_menu_pick_custom)" if h == sub_ok else f"{h:#x}ull"
-        g_expr = f"{guard_2ae:#x}ull" if e == 0x2AE else f"{g:#x}ull"
-        lines.append(f"    {{{e:#x}ull, {h_expr}, {g_expr}, {f:#x}ull}},")
-    lines.append("};")
 
     lines.extend([
         "",
-        "/* Shared sub-page visual elements (title bound to Z52_SLOT_SUB_TITLE) */",
+        "/* Shared clean leaf sub-page visual elements (title bound to Z52_SLOT_SUB_TITLE) */",
         "static const uint32_t z52_menu_sub_elements[4][17] = {",
     ])
     for e in elements:
         patched = (MENU_SLOT_SUB_TITLE if e[1] == 1 else e[0], 2 if e[1] == 1 else e[1], *e[2:])
-        lines.append(f"    {fmt_row(patched)},")
+        lines.append(f"    {fmt_c_row(patched)},")
     lines.append("};")
 
-    # Per-item option rows, event tables, and string arrays
+    # Per-item option rows, event tables, and full + short string arrays
     for item in allocated:
         idx = item["index"]
         n_opt = len(item["options"])
+        ok_sym = "z52_menu_ok_trans"
         lines.append("")
-        lines.append(f"/* Custom item {idx}: {item['id']} (target={item['target']}, kind={item['kind']}) */")
+        lines.append(
+            f"/* Custom item {idx}: {item['id']} "
+            f"(target={item['target']}, domain={item['sub_domain']}, kind={item['kind']}) */"
+        )
         lines.append(f"static const uint32_t z52_menu_items_item_{idx}[{n_opt}][11] = {{")
         for oi in range(n_opt):
             opt_row = (
@@ -427,15 +540,19 @@ def generate_menu_tables_header(
                 sub_item0[9],
                 sub_item0[10],
             )
-            lines.append(f"    {fmt_row(opt_row)},")
+            lines.append(f"    {fmt_c_row(opt_row)},")
         lines.append("};")
         lines.append(f"static const uint64_t z52_menu_events_item_{idx}[{n_opt}] = {{")
         for _ in range(n_opt):
-            lines.append("    Z52_FN(z52_menu_ok_custom),")
+            lines.append(f"    Z52_FN({ok_sym}),")
         lines.append("};")
         lines.append(f"static const char *const z52_menu_opt_labels_{idx}[{n_opt}] = {{")
         for opt in item["options"]:
             lines.append(f"    {json.dumps(opt)},")
+        lines.append("};")
+        lines.append(f"static const char *const z52_menu_short_labels_{idx}[{n_opt}] = {{")
+        for sopt in item["short_options"]:
+            lines.append(f"    {json.dumps(sopt)},")
         lines.append("};")
 
     lines.extend([
@@ -447,24 +564,58 @@ def generate_menu_tables_header(
         idx = item["index"]
         kind_macro = MENU_KIND_CODES[item["kind"]]
         target_macro = MENU_TARGET_CODES[item["target"]]
+        sub_dom_macro = MENU_SUB_DOMAINS[item["sub_domain"]]["code"]
         lines.extend([
             "    {",
             f"        .title          = {json.dumps(item['title'])},",
             f"        .options        = z52_menu_opt_labels_{idx},",
+            f"        .short_options  = z52_menu_short_labels_{idx},",
             f"        .option_count   = {len(item['options'])}u,",
             f"        .kind           = {kind_macro},",
             f"        .target         = {target_macro},",
+            f"        .sub_domain     = {sub_dom_macro},",
             f"        .parent_item_id = {item['parent_item_id']}u,",
             f"        .opt_item_base  = {item['opt_item_base']}u,",
             f"        .label_slot     = {item['label_slot']}u,",
             f"        .value_slot     = {item['value_slot']}u,",
             f"        .sub_items      = z52_menu_items_item_{idx},",
             f"        .sub_events     = z52_menu_events_item_{idx},",
-            f"        .get_value      = {item['get_fn']},",
-            f"        .on_pick        = {item['pick_fn']},",
+            f"        .get_value        = {item['get_fn']},",
+            f"        .on_pick          = {item['pick_fn']},",
+            f"        .on_open          = {item['on_open_fn'] or 'NULL'},",
+            f"        .get_option_label = {item['get_option_label_fn'] or 'NULL'},",
+            f"        .get_short_label  = {item['get_short_label_fn'] or 'NULL'},",
             "    },",
         ])
     lines.append("};")
+    lines.append("")
+
+    # Data-driven parent & domain sub-page entry/refresh trampolines (only emitted for active targets!)
+    lines.append("/* Active parent menu entry/refresh trampolines */")
+    for target in MENU_VALID_TARGETS:
+        if not by_target[target]:
+            continue
+        meta = MENU_TARGET_META[target]
+        t_macro = MENU_TARGET_CODES[target]
+        unhide_flag = 1 if meta.get("unhide_custom_on_entry") else 0
+        lines.append(
+            f"uint64_t {meta['hook_entry_sym']}(void *window) "
+            f"{{ return z52_menu_parent_entry(window, {t_macro}, {meta['fw_entry_key']}, {unhide_flag}u); }}"
+        )
+        lines.append(
+            f"uint64_t {meta['hook_refresh_sym']}(void *window) "
+            f"{{ return z52_menu_parent_refresh(window, {t_macro}, {meta['fw_refresh_key']}); }}"
+        )
+
+    lines.append("")
+    lines.append("/* Active domain leaf sub-page entry trampolines */")
+    for dom in used_domains:
+        dm = MENU_SUB_DOMAINS[dom]
+        lines.append(
+            f"uint64_t {dm['hook_entry_sym']}(void *window) "
+            f"{{ return z52_menu_sub_entry_domain(window, {dm['code']}, {dm['fw_entry_key']}); }}"
+        )
+
     lines.append("")
     for item in allocated:
         idx = item["index"]
@@ -478,3 +629,60 @@ def generate_menu_tables_header(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return allocated
+
+
+def apply_menu_hooks(builder: PatchBuilder, ctx: BuildContext, menu_specs: list[MenuItemSpec]) -> None:
+    """Install .data menu descriptor & handler hooks for all active targets and domains."""
+    if not menu_specs:
+        return
+    counts_by_target = {t: 0 for t in MENU_VALID_TARGETS}
+    for spec in menu_specs:
+        counts_by_target[spec.target] += 1
+
+    for target in MENU_VALID_TARGETS:
+        added = counts_by_target[target]
+        if added == 0:
+            continue
+        meta = MENU_TARGET_META[target]
+        reused = min(added, len(meta.get("reuse_hidden_items", ())))
+        total_rows = meta["stock_count"] + added - reused
+        builder.put_u64(
+            meta["rows_ptr_va"],
+            ctx.symbols[meta["rows_sym"]],
+            f"{target} menu rows pointer -> {meta['rows_sym']} ({total_rows} rows)",
+            expected=meta["stock_rows"],
+        )
+        builder.put_u64(
+            meta["events_ptr_va"],
+            ctx.symbols[meta["events_sym"]],
+            f"{target} menu events pointer -> {meta['events_sym']} ({total_rows} rows)",
+            expected=meta["stock_events"],
+        )
+        if total_rows != meta["stock_count"]:
+            builder.put_u16(
+                meta["count_va"],
+                total_rows,
+                f"{target} menu row count: {meta['stock_count']} -> {total_rows}",
+                expected=meta["stock_count"],
+            )
+        builder.put_u64(
+            meta["entry_ptr_va"],
+            ctx.symbols[meta["hook_entry_sym"]],
+            f"{target} menu entry handler -> {meta['hook_entry_sym']}",
+            expected=FW_FUNCS[meta["fw_entry_key"]],
+        )
+        builder.put_u64(
+            meta["refresh_ptr_va"],
+            ctx.symbols[meta["hook_refresh_sym"]],
+            f"{target} menu refresh handler -> {meta['hook_refresh_sym']}",
+            expected=FW_FUNCS[meta["fw_refresh_key"]],
+        )
+
+    for dom in active_sub_domains(menu_specs):
+        dm = MENU_SUB_DOMAINS[dom]
+        builder.put_u64(
+            dm["entry_ptr_va"],
+            ctx.symbols[dm["hook_entry_sym"]],
+            f"{dom} leaf sub-page {dm['page_id']:#x} entry handler -> {dm['hook_entry_sym']}",
+            expected=FW_FUNCS[dm["fw_entry_key"]],
+        )

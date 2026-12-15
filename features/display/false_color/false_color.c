@@ -140,6 +140,27 @@ static inline uint32_t fc_disp_rd(uint64_t base, uint32_t off) {
     return *(volatile const uint32_t *)(uintptr_t)(base + (uint64_t)off);
 }
 
+/*
+ * AArch64 64-byte cache-line D-cache maintenance helpers for real Cortex-A53 HW.
+ * Callers batch across rows and issue a single `dsb ish` after all lines so
+ * inner-loop overhead stays minimal on both real hardware and QEMU.
+ */
+static inline void fc_dcache_inv_lines(const volatile void *addr, uint64_t len) {
+    uintptr_t p   = (uintptr_t)addr & ~63ULL;
+    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
+    for (; p < end; p += 64u) {
+        __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
+    }
+}
+
+static inline void fc_dcache_clean_lines(const volatile void *addr, uint64_t len) {
+    uintptr_t p   = (uintptr_t)addr & ~63ULL;
+    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
+    for (; p < end; p += 64u) {
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    }
+}
+
 static uint64_t fc_bus_to_dram(uint64_t bus, uint64_t len) {
     if ((bus >> 34) == 3ULL) {
         bus -= 0x400000000ULL;
@@ -275,15 +296,26 @@ static int fc_acquire_osd(uint64_t base, uint32_t req_w, uint32_t req_h, fc_osd_
 
 /* Layer 2 cleanup: erase ONLY our sentinel alpha 0xD0 pixels back to 0x00 */
 static void fc_clear_sentinel(const fc_osd_plane_t *osd, uint32_t w, uint32_t h) {
+    uint32_t any_dirty = 0u;
     for (uint32_t y = 0u; y < h; y++) {
         volatile uint8_t *arow = osd->alpha + (uint64_t)y * osd->astride;
+        uint32_t row_dirty = 0u;
         for (uint32_t x = 0u; x < w; x++) {
             if (arow[x] == Z52_FC_ALPHA) {
                 arow[x] = 0u;
+                row_dirty = 1u;
             }
         }
+        if (row_dirty) {
+            fc_dcache_clean_lines(arow, (uint64_t)w);
+            any_dirty = 1u;
+        }
     }
-    __asm__ volatile("dmb ishst" ::: "memory");
+    if (any_dirty) {
+        __asm__ volatile("dsb ish" ::: "memory");
+    } else {
+        __asm__ volatile("dmb ishst" ::: "memory");
+    }
 }
 
 static void fc_clear_active_osd(volatile z52_false_color_state_t *st) {
@@ -332,6 +364,12 @@ static void fc_render_2x2(
     uint32_t w,
     uint32_t h,
     const uint32_t *lut) {
+    /* Invalidate D-cache on DMA-written LiveView NV12 even luma rows before CPU reads */
+    for (uint32_t y = 0u; y + 1u < h; y += 2u) {
+        fc_dcache_inv_lines(lv->y + (uint64_t)y * lv->ystride, (uint64_t)w);
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+
     for (uint32_t y = 0u; y + 1u < h; y += 2u) {
         const volatile uint8_t *yrow = lv->y + (uint64_t)y * lv->ystride;
         volatile uint32_t *crow0 = (volatile uint32_t *)(osd->color + (uint64_t)y * osd->cstride);
@@ -366,7 +404,17 @@ static void fc_render_2x2(
             }
         }
     }
-    __asm__ volatile("dmb ishst" ::: "memory");
+
+    /* Clean OSD color (YUVA422 = 2 B/px) & alpha (1 B/px) planes to PoC for Display Unit DMA */
+    uint64_t cbytes = (uint64_t)w * 2ULL;
+    uint64_t abytes = (uint64_t)w;
+    for (uint32_t y = 0u; y + 1u < h; y += 2u) {
+        fc_dcache_clean_lines(osd->color + (uint64_t)y * osd->cstride, cbytes);
+        fc_dcache_clean_lines(osd->color + (uint64_t)(y + 1u) * osd->cstride, cbytes);
+        fc_dcache_clean_lines(osd->alpha + (uint64_t)y * osd->astride, abytes);
+        fc_dcache_clean_lines(osd->alpha + (uint64_t)(y + 1u) * osd->astride, abytes);
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
 }
 
 void z52_false_color_tick(void) {

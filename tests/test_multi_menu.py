@@ -1,4 +1,4 @@
-"""Unit & AArch64 compile tests for Multi-Menu (Photo/Video/Setup) and VideoLogLutFeature."""
+"""Unit & AArch64 compile tests for Multi-Menu (Photo/Video/Custom/Setup), 8-slot VideoLogLutFeature, and SNOR Word 2."""
 from __future__ import annotations
 
 import shutil
@@ -7,20 +7,28 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import tools.z52_ctl as z52_ctl
 from features import PRESETS, REGISTRY, resolve_features
 from features.audio.shutter_sound.feature import ShutterSoundFeature
 from features.display.false_color.feature import FalseColorFeature
 from features.photo.photo_lut.feature import PhotoLutFeature
 from features.video.log.feature import LogFeature
-from features.video.log_lut.feature import LOG_LUT_OPTIONS, VideoLogLutFeature
+from features.video.log_lut.feature import (
+    LOG_LUT_OPTIONS,
+    LOG_LUT_SHORT_OPTIONS,
+    VideoLogLutFeature,
+)
 from features.video.nraw_opengate.feature import NrawOpengateFeature
-from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS
+from firmware.z52_c120.symbols import FW_DATA
 from z52patch.builder import PatchBuilder
 from z52patch.image import Image, ROOT, va_to_offset
+from z52patch.linker import _parse_elf
 from z52patch.menu_gen import (
     MENU_ITEM_ID_BASE,
+    MENU_MAX_OPTIONS,
     MENU_SLOT_ITEM_BASE,
     MENU_SLOT_MAX,
+    MENU_SLOT_SUB_OPT_BASE,
     MENU_TARGET_META,
     MenuItemSpec,
     allocate_menu_items,
@@ -31,49 +39,165 @@ STOCK_EG = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
 LOG_LUT_DIR = ROOT / "features" / "video" / "log_lut"
 
 
+def _assert_pure_ro_elf(tc: unittest.TestCase, obj_bytes: bytes, label: str) -> None:
+    sections, _strtab, _syms = _parse_elf(obj_bytes)
+    for s in sections:
+        sh_type, sh_flags, sh_size = s[1], s[2], s[5]
+        if (sh_flags & 2) and sh_size > 0:
+            tc.assertEqual(sh_type, 1, f"{label} has non-PROGBITS alloc section (.bss forbidden)")
+            tc.assertEqual(sh_flags & 1, 0, f"{label} has writable section (.data forbidden)")
+
+
 class TestMultiMenuAndLogLut(unittest.TestCase):
     def test_feature_menu_placement_is_logical(self) -> None:
-        self.assertEqual(PhotoLutFeature().menu_items()[0].target, "photo")
-        self.assertEqual(LogFeature().menu_items()[0].target, "video")
-        self.assertEqual(VideoLogLutFeature().menu_items()[0].target, "video")
-        self.assertEqual(NrawOpengateFeature().menu_items()[0].target, "video")
-        self.assertEqual(FalseColorFeature().menu_items()[0].target, "setup")
-        self.assertEqual(ShutterSoundFeature().menu_items()[0].target, "setup")
+        # Photo Shooting Menu (0x01A): Photo 3D LUT right after Set Picture Control (HLG) [16]
+        photo_spec = PhotoLutFeature().menu_items()[0]
+        self.assertEqual(photo_spec.target, "photo")
+        self.assertEqual(photo_spec.after_stock_row, 16)
 
-        # Setup custom items must be placed after Firmware version (row 48)
-        for cls in (FalseColorFeature, ShutterSoundFeature):
-            self.assertGreater(cls().menu_items()[0].after_stock_row, 48)
+        # Video Recording Menu (0x105): Log settings after Video file type [7],
+        # Video quality (N-RAW) at [9], Video Log LUT after Manage Picture Control [16]
+        log_spec = LogFeature().menu_items()[0]
+        self.assertEqual(log_spec.target, "video")
+        self.assertEqual(log_spec.title, "Log settings")
+        self.assertEqual(log_spec.after_stock_row, 7)
 
-    def test_video_log_lut_metadata_and_tables(self) -> None:
+        nraw_spec = NrawOpengateFeature().menu_items()[0]
+        self.assertEqual(nraw_spec.target, "video")
+        self.assertEqual(nraw_spec.title, "Video quality (N-RAW)")
+        self.assertEqual(nraw_spec.after_stock_row, 9)
+
+        lut_spec = VideoLogLutFeature().menu_items()[0]
+        self.assertEqual(lut_spec.target, "video")
+        self.assertEqual(lut_spec.after_stock_row, 16)
+
+        # Custom Settings a..g (0x18A): False color right after g Zebra pattern [84]
+        fc_spec = FalseColorFeature().menu_items()[0]
+        self.assertEqual(fc_spec.target, "custom")
+        self.assertEqual(fc_spec.after_stock_row, 84)
+
+        # Setup -> Camera sounds (0x2D5): Shutter sound integrated directly into Camera sounds
+        sh_spec = ShutterSoundFeature().menu_items()[0]
+        self.assertEqual(sh_spec.target, "camera_sounds")
+        self.assertEqual(sh_spec.after_stock_row, 2)
+
+        # Every custom item must define compact short_options (<= 6 chars) to prevent '>' overlap
+        for spec in (photo_spec, log_spec, nraw_spec, lut_spec, fc_spec, sh_spec):
+            self.assertEqual(len(spec.short_options), len(spec.options))
+            for s in spec.short_options:
+                self.assertLessEqual(len(s), 6, f"short_option {s!r} too long for {spec.id}")
+
+    def test_video_log_lut_8slot_metadata_tables_and_ctl_layout(self) -> None:
         feat = VideoLogLutFeature()
         self.assertEqual(feat.name, "log_lut")
         self.assertEqual(feat.domain, "video")
         self.assertEqual(feat.requires, ("gate", "log"))
         self.assertEqual(feat.tick_fn, "z52_log_lut_tick")
-        self.assertEqual(feat.ram_bytes, 128)
+        self.assertEqual(feat.ram_bytes, 512)
         self.assertIn("log_lut", REGISTRY)
 
+        # Shared pure-RO runtime modules wired in c_sources
+        src_names = {p.name for p in feat.c_sources}
+        self.assertTrue({"z52_fs.c", "z52_lut_io.c", "z52_osd.c", "z52_log_lut.c"}.issubset(src_names))
+
+        # 9-option dynamic menu: OFF + Slot 1 Rec.709 + Slots 2..8 Empty
         items = feat.menu_items()
         self.assertEqual(len(items), 1)
         spec = items[0]
         self.assertEqual(spec.id, "log_lut")
         self.assertEqual(spec.target, "video")
-        self.assertEqual(spec.after_stock_row, 9)
+        self.assertEqual(spec.after_stock_row, 16)
         self.assertEqual(spec.options, LOG_LUT_OPTIONS)
-        self.assertEqual(len(spec.options), 5)
+        self.assertEqual(spec.short_options, LOG_LUT_SHORT_OPTIONS)
+        self.assertEqual(len(spec.options), 9)
+        self.assertEqual(spec.options[0], "OFF")
+        self.assertEqual(spec.options[1], "1: Rec.709")
+        for slot in range(2, 9):
+            self.assertEqual(spec.options[slot], f"{slot}: Empty")
+            self.assertEqual(spec.short_options[slot], f"S{slot}")
+        self.assertEqual(spec.on_open_fn, "z52_log_lut_menu_open")
+        self.assertEqual(spec.get_option_label_fn, "z52_log_lut_menu_option_label")
+        self.assertEqual(spec.get_short_label_fn, "z52_log_lut_menu_short_label")
+
+        # Built-in tables: ONLY Slot 1 Rec.709; zero slot2_film / slot3_hicon anywhere in log_lut/
+        slot1_hdr = LOG_LUT_DIR / "tables" / "slot1_rec709.h"
+        self.assertTrue(slot1_hdr.is_file(), "tables/slot1_rec709.h missing")
+        slot1_text = slot1_hdr.read_text(encoding="utf-8")
+        self.assertIn("k_z52_log_lut_slot1_rec709[14739]", slot1_text)
 
         tbl_hdr = LOG_LUT_DIR / "z52_log_lut_tables.h"
         self.assertTrue(tbl_hdr.is_file(), "z52_log_lut_tables.h missing")
-        text = tbl_hdr.read_text(encoding="utf-8")
-        self.assertIn("k_z52_log_lut_slot1_rec709[14739]", text)
-        self.assertIn("k_z52_log_lut_slot2_film[14739]", text)
-        self.assertIn("k_z52_log_lut_slot3_hicon[14739]", text)
+        tbl_text = tbl_hdr.read_text(encoding="utf-8")
+        self.assertIn('#include "tables/slot1_rec709.h"', tbl_text)
+        self.assertIn("#define Z52_LOG_LUT_BUILTIN_CNT 1u", tbl_text)
+
+        for p in LOG_LUT_DIR.rglob("*.[ch]"):
+            txt = p.read_text(encoding="utf-8")
+            self.assertNotIn("slot2_film", txt, f"Legacy slot2_film still present in {p}")
+            self.assertNotIn("slot3_hicon", txt, f"Legacy slot3_hicon still present in {p}")
+
+        # Verify z52_log_lut.c does NOT use blocking fw_sd_is_mounted(1, ...) or fw_heap_alloc
+        c_text = (LOG_LUT_DIR / "z52_log_lut.c").read_text(encoding="utf-8")
+        self.assertNotIn("fw_sd_is_mounted", c_text)
+        self.assertNotIn("fw_heap_alloc", c_text)
+        self.assertIn("z52_lut_load_slot", c_text)
+        self.assertIn("z52_lut_trilinear_17", c_text)
+        self.assertIn("z52_persist2_read_raw", c_text)
+        self.assertIn("z52_persist2_set_field", c_text)
+        self.assertIn("z52_osd_acquire_unit", c_text)
+        self.assertIn("z52_osd_flush_rect", c_text)
+        self.assertIn("z52_dcache_inv_range", c_text)
+        self.assertIn("Z52_DISP_EVF_BASE", c_text)
+        self.assertIn("Z52_DISP_LCD_BASE", c_text)
+
+        # Verify z52_log_lut.h struct offsets match tools/z52_ctl.py LOG_LUT_V2_DEFAULTS byte-for-byte
+        parsed = z52_ctl._parse_c_struct_layout(
+            [z52_ctl.LUT_IO_HEADER, z52_ctl.LOG_LUT_HEADER],
+            "z52_log_lut_state_t",
+            z52_ctl.LOG_LUT_V2_DEFAULTS,
+        )
+        for field, expected in z52_ctl.LOG_LUT_V2_DEFAULTS.items():
+            self.assertEqual(parsed[field], expected, f"Offset mismatch with z52_ctl.py for {field}")
+
+    def test_snor_word2_layout_and_crc8_codec(self) -> None:
+        self.assertEqual(FW_DATA.PERSIST_WORD2_VA, 0x0A03EA23C8)
+        self.assertEqual(z52_ctl.PERSIST_WORD2_VA, 0x0A03EA23C8)
+
+        # Encode stock byte 0x5A + photo_lut=7 + log_lut=8 with magic 0xA000 and CRC-8
+        stock_byte = 0x5A
+        payload = 0xA000 | (7 << 0) | (8 << 4)
+        crc = z52_ctl._crc8_16(payload)
+        word = stock_byte | (payload << 8) | (crc << 24)
+        dec = z52_ctl.decode_persist_word(word)
+        self.assertTrue(dec["valid"])
+        self.assertEqual(dec["stock_byte"], hex(stock_byte))
+        self.assertEqual((dec["payload_int"] >> 0) & 0xF, 7)
+        self.assertEqual((dec["payload_int"] >> 4) & 0xF, 8)
+
+        # Factory empty (upper 24 bits zero) and bit-flipped CRC must be rejected
+        self.assertFalse(z52_ctl.decode_persist_word(stock_byte)["valid"])
+        self.assertFalse(z52_ctl.decode_persist_word(word ^ (1 << 24))["valid"])
 
     def test_multi_menu_slot_and_id_allocation_non_overlapping(self) -> None:
+        self.assertEqual(MENU_MAX_OPTIONS, 9)
+        self.assertEqual(MENU_SLOT_SUB_OPT_BASE + MENU_MAX_OPTIONS, MENU_SLOT_ITEM_BASE)
+
         specs = [
-            MenuItemSpec("photo_lut", "Photo 3D LUT", ("OFF", "A", "B"), "g1", "p1", after_stock_row=47, target="photo"),
+            MenuItemSpec("photo_lut", "Photo 3D LUT", ("OFF", *(f"{i}: P" for i in range(1, 9))), "g1", "p1", after_stock_row=47, target="photo"),
             MenuItemSpec("log", "Log type", ("N-Log", "LogC3", "S-Log3"), "g2", "p2", after_stock_row=9, target="video"),
-            MenuItemSpec("log_lut", "Video Log LUT", LOG_LUT_OPTIONS, "g3", "p3", after_stock_row=9, target="video"),
+            MenuItemSpec(
+                "log_lut",
+                "Video Log LUT",
+                LOG_LUT_OPTIONS,
+                "g3",
+                "p3",
+                after_stock_row=9,
+                target="video",
+                short_options=LOG_LUT_SHORT_OPTIONS,
+                on_open_fn="z52_log_lut_menu_open",
+                get_option_label_fn="z52_log_lut_menu_option_label",
+                get_short_label_fn="z52_log_lut_menu_short_label",
+            ),
             MenuItemSpec("false_color", "False color", ("OFF", "ARRI", "SmallHD"), "g4", "p4", after_stock_row=50, target="setup"),
             MenuItemSpec("shutter_sound", "Shutter sound", ("Stock", "Leica M"), "g5", "p5", after_stock_row=50, target="setup"),
         ]
@@ -121,21 +245,36 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
             alloc = generate_menu_tables_header(img, specs, gen_h)
             self.assertEqual(len(alloc), 5)
             hdr = gen_h.read_text(encoding="utf-8")
-            self.assertIn("#define Z52_MENU_HAS_PHOTO       1u", hdr)
-            self.assertIn("#define Z52_MENU_HAS_VIDEO       1u", hdr)
-            self.assertIn("#define Z52_MENU_HAS_SETUP       1u", hdr)
+            self.assertIn("#define Z52_MENU_HAS_PHOTO           1u", hdr)
+            self.assertIn("#define Z52_MENU_HAS_VIDEO           1u", hdr)
+            self.assertIn("#define Z52_MENU_HAS_CUSTOM          1u", hdr)
+            self.assertIn("#define Z52_MENU_HAS_CAM_SOUNDS      1u", hdr)
+            self.assertIn("#define Z52_MENU_HAS_SETUP           0u", hdr)
             self.assertIn(f"const uint32_t z52_menu_photo_rows[{FW_DATA.STOCK_PHOTO_COUNT + 1}][11]", hdr)
             self.assertIn(f"const uint32_t z52_menu_rows[{FW_DATA.STOCK_VIDEO_COUNT + 2}][11]", hdr)
-            self.assertIn(f"const uint32_t z52_menu_setup_rows[{FW_DATA.STOCK_SETUP_COUNT + 2}][11]", hdr)
+            # custom relocates unused stock hidden row 76 (0x344E), keeping exact stock row count (92)
+            self.assertIn(f"const uint32_t z52_menu_custom_rows[{FW_DATA.STOCK_CUSTOM_LIST_COUNT}][11]", hdr)
+            self.assertIn(f"const uint32_t z52_menu_cam_sounds_rows[{FW_DATA.STOCK_CAMERA_SOUNDS_COUNT + 1}][11]", hdr)
+
+            # 9-option dynamic menu codegen for log_lut (text slots 271..279 == 0x10f..0x117)
+            self.assertIn("z52_log_lut_menu_open", hdr)
+            self.assertIn("z52_log_lut_menu_option_label", hdr)
+            self.assertIn("z52_log_lut_menu_short_label", hdr)
+            self.assertIn(".option_count   = 9u,", hdr)
+            self.assertIn("0x117u", hdr)
 
             base_flags = [
                 clang,
                 "--target=aarch64-none-elf",
                 "-ffreestanding",
+                "-fno-pic",
+                "-fno-asynchronous-unwind-tables",
+                "-fno-unwind-tables",
                 "-O2",
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                "-DZ52_RAM_LOG_LUT_SIZE=512u",
                 "-I", str(ROOT / "firmware" / "z52_c120"),
                 "-I", str(ROOT / "runtime"),
                 "-I", str(td_path),
@@ -143,9 +282,10 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
                 "-c",
             ]
 
-            for src, obj in [
-                (ROOT / "runtime" / "z52_menu_kit.c", td_path / "z52_menu_kit.o"),
-                (LOG_LUT_DIR / "z52_log_lut.c", td_path / "z52_log_lut.o"),
+            for src, obj, check_ro in [
+                (ROOT / "runtime" / "z52_menu_kit.c", td_path / "z52_menu_kit.o", True),
+                (ROOT / "runtime" / "z52_lut_io.c", td_path / "z52_lut_io.o", True),
+                (LOG_LUT_DIR / "z52_log_lut.c", td_path / "z52_log_lut.o", True),
             ]:
                 res = subprocess.run(
                     [*base_flags, str(src), "-o", str(obj)],
@@ -157,6 +297,8 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
                     0,
                     f"clang failed for {src.name}:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
                 )
+                if check_ro:
+                    _assert_pure_ro_elf(self, obj.read_bytes(), src.name)
 
     def test_full_preset_dry_run_patches_all_three_menus(self) -> None:
         stock_pkg = ROOT / "origin_bin" / "Z5_2_0120.bin"
@@ -171,20 +313,41 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
             pb = PatchBuilder()
             report = pb.build_features(feats, Path(td), "test_full_multi_menu", dry_run=True)
             self.assertIn("log_lut", report["ram_slots"])
-            self.assertEqual(report["ram_slots"]["log_lut"]["size"], 128)
+            self.assertEqual(report["ram_slots"]["log_lut"]["size"], 512)
 
             targets_present = {m["target"] for m in report["menu_items"]}
-            self.assertEqual(targets_present, {"photo", "video", "setup"})
+            self.assertEqual(targets_present, {"photo", "video", "custom", "camera_sounds"})
 
             edit_offsets = {e["offset"] for e in pb.img.edits}
-            for target in ("photo", "video", "setup"):
+            for target in ("photo", "video", "custom", "camera_sounds"):
                 meta = MENU_TARGET_META[target]
                 self.assertIn(va_to_offset(meta["rows_ptr_va"]), edit_offsets)
                 self.assertIn(va_to_offset(meta["events_ptr_va"]), edit_offsets)
-                self.assertIn(va_to_offset(meta["count_va"]), edit_offsets)
+                if not meta.get("reuse_hidden_items"):
+                    self.assertIn(va_to_offset(meta["count_va"]), edit_offsets)
                 self.assertIn(va_to_offset(meta["entry_ptr_va"]), edit_offsets)
                 self.assertIn(va_to_offset(meta["refresh_ptr_va"]), edit_offsets)
-            self.assertIn(va_to_offset(FW_DATA.SUB_ENTRY_PTR_VA), edit_offsets)
+            # All 4 domain-isolated leaf sub-page entry handlers must be hooked
+            for sub_va in (
+                FW_DATA.SUB_PHOTO_ENTRY_PTR_VA,
+                FW_DATA.SUB_ENTRY_PTR_VA,
+                FW_DATA.SUB_CUSTOM_ENTRY_PTR_VA,
+                FW_DATA.SUB_SETUP_ENTRY_PTR_VA,
+            ):
+                self.assertIn(va_to_offset(sub_va), edit_offsets)
+            # Native 0x111 (Video file type) & 0x113 (Frame size/frame rate) hooks must be installed
+            for nat_va in (
+                FW_DATA.VFT_ROWS_PTR_VA,
+                FW_DATA.VFT_EVENTS_PTR_VA,
+                FW_DATA.VFT_ENTRY_PTR_VA,
+                FW_DATA.VFT_REFRESH_PTR_VA,
+                FW_DATA.FSFR_ROWS_PTR_VA,
+                FW_DATA.FSFR_EVENTS_PTR_VA,
+                FW_DATA.FSFR_ENTRY_PTR_VA,
+            ):
+                self.assertIn(va_to_offset(nat_va), edit_offsets)
+            # Top-level Setup menu (0x297) must remain 100% stock untouched!
+            self.assertNotIn(va_to_offset(FW_DATA.SETUP_COUNT_VA), edit_offsets)
 
 
 if __name__ == "__main__":

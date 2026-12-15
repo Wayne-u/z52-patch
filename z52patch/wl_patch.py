@@ -20,7 +20,9 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from .image import require
+from firmware.z52_c120.symbols import FW_HOOKS
+
+from .image import DATA_BYTES, DATA_VA, Image, require
 from .linker import (
     R_AARCH64_ABS32,
     R_AARCH64_ABS64,
@@ -57,8 +59,10 @@ LOADER_ABI_VERSION = 1
 
 WL_LOAD_VA = 0x40900000
 WL_CODE_MAX = 0x00280000       # 2.5 MB: 0x40900000..0x40B7FFFF
+WL_FILE_MAX = WL_CODE_MAX      # Max total WL.PATCH file size (64 + code + data)
 WL_DATA_VA = 0x0A16580000
-WL_DATA_MAX = 0x00060000       # 384 KB: 0x0A16580000..0x0A165DFFFF
+WL_DATA_MAX = 0x00060000       # 384 KB loader ABI upper limit
+WL_DATA_SAFE_LIMIT = 0x00020000  # 128 KB safe build cap (0x0A16580000..0x0A1659FFFF; preserves 256 KB LUT pool at 0x0A165A0000)
 WL_VA_TO_RW_OFFSET = 0x09D5A00000
 WL_FLAG_AUTO_ARM = 1 << 0
 
@@ -66,18 +70,28 @@ WL_FLAG_AUTO_ARM = 1 << 0
 WL_HEADER_STRUCT = struct.Struct("<4sIIIIIQIIIII12s")
 assert WL_HEADER_STRUCT.size == 64
 
-# Canonical 10 fixed resident trampoline slots (matching runtime/z52_loader_api.h)
-LOADER_HOOK_SLOTS: tuple[dict[str, object], ...] = (
-    {"id": 0, "name": "jpeg_kick_0", "call_va": 0x40C9C89C, "orig_callee": 0x40C0D800, "tramp_sym": "z52_tramp_jpeg_kick_0"},
-    {"id": 1, "name": "jpeg_kick_1", "call_va": 0x40C9C8E4, "orig_callee": 0x40C0D800, "tramp_sym": "z52_tramp_jpeg_kick_1"},
-    {"id": 2, "name": "nraw_rate_0", "call_va": 0x40D20224, "orig_callee": 0x40D218C0, "tramp_sym": "z52_tramp_nraw_rate_0"},
-    {"id": 3, "name": "nraw_rate_1", "call_va": 0x40D215EC, "orig_callee": 0x40D218C0, "tramp_sym": "z52_tramp_nraw_rate_1"},
-    {"id": 4, "name": "nraw_rate_2", "call_va": 0x40D21C74, "orig_callee": 0x40D218C0, "tramp_sym": "z52_tramp_nraw_rate_2"},
-    {"id": 5, "name": "nraw_rate_3", "call_va": 0x40D24468, "orig_callee": 0x40D218C0, "tramp_sym": "z52_tramp_nraw_rate_3"},
-    {"id": 6, "name": "og_active_0", "call_va": 0x41034D24, "orig_callee": 0x4103E994, "tramp_sym": "z52_tramp_og_active_0"},
-    {"id": 7, "name": "og_active_1", "call_va": 0x41034D4C, "orig_callee": 0x4103E994, "tramp_sym": "z52_tramp_og_active_1"},
-    {"id": 8, "name": "og_coded_0",  "call_va": 0x410354FC, "orig_callee": 0x4103E934, "tramp_sym": "z52_tramp_og_coded_0"},
-    {"id": 9, "name": "og_coded_1",  "call_va": 0x41035700, "orig_callee": 0x4103E934, "tramp_sym": "z52_tramp_og_coded_1"},
+# Canonical 10 fixed resident trampoline slots (sourced from firmware/z52_c120/symbols.py)
+_LOADER_SLOT_NAMES: tuple[str, ...] = (
+    "jpeg_kick_0",
+    "jpeg_kick_1",
+    "nraw_rate_0",
+    "nraw_rate_1",
+    "nraw_rate_2",
+    "nraw_rate_3",
+    "og_active_0",
+    "og_active_1",
+    "og_coded_0",
+    "og_coded_1",
+)
+LOADER_HOOK_SLOTS: tuple[dict[str, object], ...] = tuple(
+    {
+        "id": idx,
+        "name": sname,
+        "call_va": FW_HOOKS[sname][0],
+        "orig_callee": FW_HOOKS[sname][1],
+        "tramp_sym": f"z52_tramp_{sname}",
+    }
+    for idx, sname in enumerate(_LOADER_SLOT_NAMES)
 )
 
 
@@ -127,7 +141,15 @@ def pack_wl_patch(
     data_padded = _pad4(data_bytes)
     require(len(code_padded) > 0, "WL.PATCH code payload cannot be empty")
     require(len(code_padded) <= WL_CODE_MAX, f"WL.PATCH code ({len(code_padded)}B) exceeds {WL_CODE_MAX}B")
-    require(len(data_padded) + bss_size <= WL_DATA_MAX, "WL.PATCH data+bss exceeds 384 KB arena")
+    require(
+        len(data_padded) + bss_size <= WL_DATA_SAFE_LIMIT,
+        f"WL.PATCH data+bss ({len(data_padded) + bss_size}B) exceeds safe 128 KB limit "
+        f"({WL_DATA_SAFE_LIMIT}B; protects 256 KB LUT pool at 0x0A165A0000)",
+    )
+    require(
+        WL_HEADER_STRUCT.size + len(code_padded) + len(data_padded) <= WL_FILE_MAX,
+        f"WL.PATCH total file size exceeds {WL_FILE_MAX}B loader read window",
+    )
     require(
         load_va <= entry_va < load_va + len(code_padded) and (entry_va & 3) == 0,
         f"Invalid entry_va {entry_va:#x} for load_va {load_va:#x} (size {len(code_padded):#x})",
@@ -221,6 +243,8 @@ def validate_wl_patch(
     if not (hdr.load_va <= hdr.entry_va < hdr.load_va + hdr.code_size) or (hdr.entry_va & 3) != 0:
         raise ValueError(f"Invalid WL.PATCH entry_va: {hdr.entry_va:#x}")
     expected_total = WL_HEADER_STRUCT.size + hdr.code_size + hdr.data_size
+    if expected_total > WL_FILE_MAX:
+        raise ValueError(f"WL.PATCH total size ({expected_total}B) exceeds {WL_FILE_MAX}B loader read window")
     if len(raw) != expected_total:
         raise ValueError(f"WL.PATCH size mismatch: file={len(raw)}B, header expects={expected_total}B")
     actual_crc = binascii.crc32(code_bytes + data_bytes) & 0xFFFFFFFF
@@ -235,7 +259,7 @@ def link_wl_patch_elfs(
     load_va: int = WL_LOAD_VA,
     code_max: int = WL_CODE_MAX,
     data_va: int = WL_DATA_VA,
-    data_max: int = WL_DATA_MAX,
+    data_max: int = WL_DATA_SAFE_LIMIT,
     entry: str = "wl_patch_init",
     external_symbols: dict[str, int] | None = None,
 ) -> tuple[bytes, bytes, int, dict[str, int]]:
@@ -593,3 +617,108 @@ def check_loader_reflash_needed(
         "========================================================================"
     )
     return False, banner
+
+
+# ---------------------------------------------------------------------------
+# Generic Runtime .data Patch Recorder (for zero-coupling WL.PATCH init)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class SymRef:
+    """Symbolic reference to a C symbol inside WL.PATCH resolved at link time."""
+
+    name: str
+
+
+class SymbolicSymMap(dict):
+    """Mapping passed as ctx.symbols during WL.PATCH recording; returns SymRef(name)."""
+
+    def __getitem__(self, key: str) -> SymRef:
+        require(key.isidentifier(), f"Invalid C symbol name in WL.PATCH hook: {key!r}")
+        return SymRef(key)
+
+
+class RuntimeDataPatcher:
+    """Drop-in PatchBuilder proxy that verifies & records writable .data writes for wl_patch_init().
+
+    Allows `apply_menu_hooks()` and every `Feature.apply_hooks(ctx)` to work identically
+    for both static flash builds and dynamic `SD:/Z52/WL.PATCH` builds without any
+    feature-specific logic in `patch.py`.
+    """
+
+    def __init__(self, img: Image) -> None:
+        self.img = img
+        self.ops: list[tuple[int, int, int | SymRef, str]] = []  # (va, width_bits, val, purpose)
+
+    def _check_data_va(self, va: int, nbytes: int, purpose: str) -> None:
+        data_end = DATA_VA + DATA_BYTES
+        require(
+            DATA_VA <= va and va + nbytes <= data_end,
+            f"WL.PATCH runtime patch '{purpose}' at {va:#x} is outside writable .data "
+            f"({DATA_VA:#x}..{data_end:#x}); .text patches must use LOADER_HOOK_SLOTS",
+        )
+
+    def put_u64(
+        self, va: int, val: int | SymRef, purpose: str, *, expected: int | None = None
+    ) -> None:
+        self._check_data_va(va, 8, purpose)
+        if expected is not None:
+            actual = struct.unpack("<Q", self.img.read(va, 8))[0]
+            require(
+                actual == expected,
+                f"WL.PATCH .data expected mismatch at {va:#x} ({purpose}): "
+                f"got {actual:#x}, expected {expected:#x}",
+            )
+        self.ops.append((va, 64, val, purpose))
+
+    def put_u32(
+        self, va: int, val: int | SymRef, purpose: str, *, expected: int | None = None
+    ) -> None:
+        self._check_data_va(va, 4, purpose)
+        if expected is not None:
+            actual = struct.unpack("<I", self.img.read(va, 4))[0]
+            require(
+                actual == expected,
+                f"WL.PATCH .data expected mismatch at {va:#x} ({purpose}): "
+                f"got {actual:#x}, expected {expected:#x}",
+            )
+        self.ops.append((va, 32, val, purpose))
+
+    def put_u16(
+        self, va: int, val: int, purpose: str, *, expected: int | None = None
+    ) -> None:
+        self._check_data_va(va, 2, purpose)
+        if expected is not None:
+            actual = struct.unpack("<H", self.img.read(va, 2))[0]
+            require(
+                actual == expected,
+                f"WL.PATCH .data expected mismatch at {va:#x} ({purpose}): "
+                f"got {actual:#x}, expected {expected:#x}",
+            )
+        self.ops.append((va, 16, val, purpose))
+
+    def referenced_symbols(self) -> list[str]:
+        seen: list[str] = []
+        for _va, _bits, val, _purpose in self.ops:
+            if isinstance(val, SymRef) and val.name not in seen:
+                seen.append(val.name)
+        return seen
+
+    def emit_c_decls(self) -> list[str]:
+        return [f"extern const char {sym}[];" for sym in self.referenced_symbols()]
+
+    def emit_c_apply_stmts(self) -> list[str]:
+        if not self.ops:
+            return []
+        lines: list[str] = ["    /* Verified runtime .data hooks (menus, native sub-pages, NCTG) */"]
+        for va, bits, val, purpose in self.ops:
+            ctype = f"uint{bits}_t"
+            if isinstance(val, SymRef):
+                rhs = f"({ctype})(uintptr_t)(&{val.name})"
+            else:
+                suffix = "ULL" if bits == 64 else "u"
+                rhs = f"{val:#x}{suffix}"
+            clean_comment = purpose.replace("*/", "* /")
+            lines.append(f"    *(volatile {ctype} *)(uintptr_t){va:#x}ULL = {rhs}; /* {clean_comment} */")
+        lines.append('    __asm__ volatile("dmb ishst" ::: "memory");')
+        return lines

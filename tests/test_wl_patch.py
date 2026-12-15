@@ -7,14 +7,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from firmware.z52_c120.symbols import FW_FUNCS, LUT_POOL_VA
 from z52patch.linker import _parse_elf
 from z52patch.wl_patch import (
     LOADER_ABI_VERSION,
     LOADER_HOOK_SLOTS,
+    WL_CODE_MAX,
+    WL_DATA_SAFE_LIMIT,
     WL_DATA_VA,
+    WL_FILE_MAX,
     WL_HEADER_STRUCT,
     WL_LOAD_VA,
     WL_MAGIC,
+    RuntimeDataPatcher,
+    SymRef,
+    SymbolicSymMap,
     build_wl_patch,
     check_loader_reflash_needed,
     compute_loader_abi_hash,
@@ -27,6 +34,7 @@ from z52patch.wl_patch import (
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_DIR = ROOT / "runtime"
 FW_DIR = ROOT / "firmware" / "z52_c120"
+LOG_LUT_DIR = ROOT / "features" / "video" / "log_lut"
 
 
 class TestWlPatchFormat(unittest.TestCase):
@@ -58,6 +66,18 @@ class TestWlPatchFormat(unittest.TestCase):
         _, got_code, got_data = unpack_wl_patch(raw)
         self.assertEqual(got_code, code)
         self.assertEqual(got_data, data)
+
+    def test_data_safe_limit_protects_lut_pool(self) -> None:
+        # WL.PATCH .data+.bss lives at 0x0A16580000; 128 KB cap prevents touching LUT pool at 0x0A165A0000
+        self.assertEqual(WL_DATA_SAFE_LIMIT, 0x20000)
+        self.assertEqual(WL_DATA_VA + WL_DATA_SAFE_LIMIT, LUT_POOL_VA)
+        self.assertEqual(WL_FILE_MAX, WL_CODE_MAX)
+
+        # Boundary fit succeeds; exceeding 128 KB raises ValueError
+        raw_ok = pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, bss_size=WL_DATA_SAFE_LIMIT)
+        self.assertGreater(len(raw_ok), WL_HEADER_STRUCT.size)
+        with self.assertRaisesRegex(ValueError, "128 KB limit"):
+            pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, bss_size=WL_DATA_SAFE_LIMIT + 4)
 
     def test_crc_corruption_rejected(self) -> None:
         raw = bytearray(pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA))
@@ -129,13 +149,48 @@ class TestLoaderReflashDetection(unittest.TestCase):
         self.assertEqual(len(LOADER_HOOK_SLOTS), 10)
         self.assertEqual([s["id"] for s in LOADER_HOOK_SLOTS], list(range(10)))
 
+    def test_runtime_data_patcher_safety_and_codegen(self) -> None:
+        stock_eg = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
+        if not stock_eg.is_file():
+            self.skipTest(f"Stock EG missing: {stock_eg}")
+        from firmware.z52_c120.symbols import FW_DATA
+        from z52patch.image import Image
+
+        img = Image(stock_eg.read_bytes()[:-2])
+        rec = RuntimeDataPatcher(img)
+        syms = SymbolicSymMap()
+
+        # Valid .data write with expected check
+        rec.put_u64(FW_DATA.VIDEO_ENTRY_PTR_VA, syms["z52_menu_video_entry"], "video entry", expected=FW_FUNCS["fw_video_entry"])
+        rec.put_u16(FW_DATA.VIDEO_COUNT_VA, 49, "video count", expected=FW_DATA.STOCK_VIDEO_COUNT)
+        self.assertEqual(rec.referenced_symbols(), ["z52_menu_video_entry"])
+        stmts = "\n".join(rec.emit_c_apply_stmts())
+        self.assertIn("z52_menu_video_entry", stmts)
+        self.assertIn("dmb ishst", stmts)
+
+        # Reject .text writes (must use LOADER_HOOK_SLOTS)
+        with self.assertRaisesRegex(ValueError, "outside writable .data"):
+            rec.put_u32(0x40C9C89C, 0, "illegal text write")
+
+        # Reject mismatched expected value
+        with self.assertRaisesRegex(ValueError, "expected mismatch"):
+            rec.put_u16(FW_DATA.VIDEO_COUNT_VA, 49, "bad expected", expected=999)
+
 
 @unittest.skipUnless(shutil.which("clang"), "clang is required for AArch64 compile tests")
 class TestAArch64CompileAndBuild(unittest.TestCase):
-    def test_compile_z52_fs_and_z52_loader_clean_and_ro(self) -> None:
+    def test_compile_runtime_and_log_lut_clean_and_ro(self) -> None:
+        sources = [
+            RUNTIME_DIR / "z52_fs.c",
+            RUNTIME_DIR / "z52_loader.c",
+            RUNTIME_DIR / "z52_lut_io.c",
+            RUNTIME_DIR / "z52_persist.c",
+            RUNTIME_DIR / "z52_osd.c",
+            RUNTIME_DIR / "z52_gate.c",
+            LOG_LUT_DIR / "z52_log_lut.c",
+        ]
         with tempfile.TemporaryDirectory() as td:
-            for src_name in ("z52_fs.c", "z52_loader.c"):
-                src = RUNTIME_DIR / src_name
+            for src in sources:
                 obj = Path(td) / (src.stem + ".o")
                 cmd = [
                     "clang",
@@ -148,23 +203,25 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
                     "-Wall",
                     "-Wextra",
                     "-Werror",
+                    "-DZ52_RAM_LOG_LUT_SIZE=512u",
                     f"-I{RUNTIME_DIR}",
                     f"-I{FW_DIR}",
+                    f"-I{LOG_LUT_DIR}",
                     "-c",
                     str(src),
                     "-o",
                     str(obj),
                 ]
                 res = subprocess.run(cmd, capture_output=True, text=True)
-                self.assertEqual(res.returncode, 0, f"{src_name} failed to compile:\n{res.stderr}")
+                self.assertEqual(res.returncode, 0, f"{src.name} failed to compile:\n{res.stderr}")
 
                 # Confirm zero writable PROGBITS (.data) or NOBITS (.bss) sections
-                sections, strtab, _syms = _parse_elf(obj.read_bytes())
+                sections, _strtab, _syms = _parse_elf(obj.read_bytes())
                 for s in sections:
                     sh_type, sh_flags, sh_size = s[1], s[2], s[5]
                     if (sh_flags & 2) and sh_size > 0:
-                        self.assertEqual(sh_type, 1, f"{src_name} has non-PROGBITS alloc section")
-                        self.assertEqual(sh_flags & 1, 0, f"{src_name} has writable section (forbidden in cave)")
+                        self.assertEqual(sh_type, 1, f"{src.name} has non-PROGBITS alloc section")
+                        self.assertEqual(sh_flags & 1, 0, f"{src.name} has writable section (forbidden in cave)")
 
     def test_build_wl_patch_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -201,8 +258,52 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
             self.assertGreater(hdr.code_size, 0)
             self.assertGreaterEqual(hdr.data_size, 4)
             self.assertGreaterEqual(hdr.bss_size, 4)
+            self.assertLessEqual(hdr.data_size + hdr.bss_size, WL_DATA_SAFE_LIMIT)
             self.assertEqual(hdr.feature_mask, 0x5)
             self.assertEqual(hdr.build_tag, "test-v1")
+
+    def test_build_wl_patch_with_8slot_log_lut_and_lut_io_zero_data_bss(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            entry_c = Path(td) / "wl_log_lut_entry.c"
+            entry_c.write_text(
+                '#include "z52_loader_api.h"\n'
+                '#include "z52_log_lut.h"\n'
+                '__attribute__((section(".text.entry")))\n'
+                "int wl_patch_init(const z52_loader_api_t *api) {\n"
+                "    if (!api || api->abi_version != Z52_LOADER_ABI_VERSION) return -1;\n"
+                "    if (api->register_tick(z52_log_lut_tick) != 0) return -2;\n"
+                "    (void)z52_log_lut_menu_get();\n"
+                "    (void)z52_log_lut_menu_option_label(1u);\n"
+                "    (void)z52_log_lut_menu_short_label(1u);\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            ext_syms = dict(FW_FUNCS)
+            # Mock resident loader symbols for standalone WL.PATCH link check
+            ext_syms.update(
+                {
+                    "z52_fs_read_file": 0x408D5000,
+                    "z52_gate_arm_from_menu": 0x408D5100,
+                    "z52_is_armed": 0x408D5200,
+                }
+            )
+            patch_bytes, hdr, syms = build_wl_patch(
+                [entry_c, RUNTIME_DIR / "z52_lut_io.c", LOG_LUT_DIR / "z52_log_lut.c"],
+                include_dirs=[RUNTIME_DIR, FW_DIR, LOG_LUT_DIR],
+                external_symbols=ext_syms,
+                loader_id=0x11223344,
+                build_tag="log-lut-v2",
+            )
+            verified = validate_wl_patch(patch_bytes, expected_abi=LOADER_ABI_VERSION, expected_loader_id=0x11223344)
+            self.assertEqual(verified.code_size, hdr.code_size)
+            self.assertEqual(hdr.data_size, 0, "Pure-RO log_lut + lut_io WL.PATCH should have 0 B .data")
+            self.assertEqual(hdr.bss_size, 0, "Pure-RO log_lut + lut_io WL.PATCH should have 0 B .bss")
+            self.assertIn("z52_log_lut_tick", syms)
+            self.assertIn("z52_log_lut_menu_open", syms)
+            self.assertIn("z52_log_lut_menu_option_label", syms)
+            self.assertIn("z52_log_lut_menu_short_label", syms)
+            self.assertIn("z52_lut_load_slot", syms)
 
 
 if __name__ == "__main__":

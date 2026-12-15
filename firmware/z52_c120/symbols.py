@@ -15,16 +15,31 @@ PACKAGE_JSON = FIRMWARE_DIR / "package.json"
 # Code cave & RW state RAM layout
 # ---------------------------------------------------------------------------
 # cave_primary: 0x408D4000..0x40C00000 (3,325,952 B)
-#   - 0x408D4000..0x40BEFFFF : Read-only executable code & rodata (3.1 MB)
+#   - 0x408D4000..0x40B7FFFF : Read-only executable code & rodata (2.67 MB;
+#                              static builds stay below 0x40B80000 so the
+#                              0x0A165A0000..0x0A165DFFFF 256 KB LUT pool
+#                              never collides with code/rodata)
+#   - 0x40B80000..0x40BEFFFF : Zero-filled in static image (copied on cold boot
+#                              up to CAVE_COPY_END = 0x40BF0000 so the 256 KB
+#                              LUT DRAM pool + QSD1/QSD2 staging page start clean)
 #   - 0x40BF0000..0x40BFFFFF : Reserved zero tail (64 KB) whose linear DRAM alias
-#                              at 0x0A165F0000..0x0A165FFFFF is our RW state RAM.
+#                              at 0x0A165F0000..0x0A165FFFFF is our RW state RAM
+#                              (top 4 KB 0x0A165FF000..0x0A165FFFFF reserved for
+#                              resident loader z52_loader_ram_t).
 CAVE_CODE_START = 0x408D4000
-CAVE_CODE_LIMIT = 0x40BF0000
+CAVE_CODE_LIMIT = 0x40B80000
+CAVE_COPY_END = 0x40BF0000
 
 STATE_RAM_CODE_VA = 0x40BF0000
 STATE_RAM_VA = 0x0A165F0000
 STATE_RAM_SIZE = 0x10000
-CORE_RAM_SIZE = 0x0100  # 0x0000..0x00FF reserved for runtime core services
+CORE_RAM_SIZE = 0x0100    # 0x0000..0x00FF reserved for runtime core services
+LOADER_RAM_VA = 0x0A165FF000
+LOADER_RAM_SIZE = 0x1000  # Top 4 KB reserved for resident loader z52_loader_ram_t
+
+# Fixed zero-heap 256 KB DRAM LUT pool (linear RW alias of 0x40BA0000..0x40BDFFFF)
+LUT_POOL_VA = 0x0A165A0000
+LUT_POOL_SIZE = 0x00040000
 
 LOADER_BOUNDARY_VA = 0x41158498
 
@@ -42,36 +57,62 @@ FW_FUNCS: dict[str, int] = {
     "fw_nctg_tone_tag":   0x406DB6DC,  # NCTG desc[17]+0x18 tone tag writer
     "fw_nctg_pc_name":    0x406DC41C,  # NCTG desc[56]+0x18 picture-control name writer
 
-    # Native UI / Photo, Video, Setup, Custom Menus / Sub-page / Font engine
-    "fw_photo_entry":     0x405ED834,  # Photo Shooting Menu (0x01A) entry handler
-    "fw_photo_refresh":   0x405EDA64,  # Photo Shooting Menu (0x01A) refresh handler
-    "fw_video_entry":     0x4057DAFC,  # Video Recording Menu (0x105) entry handler
-    "fw_video_refresh":   0x4057DE04,  # Video Recording Menu (0x105) refresh handler
-    "fw_setup_entry":     0x405A8938,  # Setup Menu (0x297) entry handler
-    "fw_setup_refresh":   0x405A8BF8,  # Setup Menu (0x297) refresh handler
-    "fw_custom_entry":    0x4058C680,  # Custom Settings Menu (0x3ED) entry handler
-    "fw_custom_refresh":  0x4058C708,  # Custom Settings Menu (0x3ED) refresh handler
-    "fw_sub_entry":       0x40577910,  # Sub-page 0x114 entry handler
-    "fw_sub_ok":          0x4057797C,  # Sub-page 0x114 stock OK handler
-    "fw_row_value":       0x40515C7C,  # Lookup value widget for a menu row item
-    "fw_text_store":      0x403FF600,  # Store ASCII string into dynamic text slot
-    "fw_text_bind":       0x40403228,  # Bind dynamic text slot to widget
-    "fw_widget_find":     0x403A71AC,  # Find widget by ID in window widget list
-    "fw_widget_show":     0x40402FF0,  # Show/hide widget
-    "fw_row_enable":      0x403FE3DC,  # Enable/disable menu row widget
-    "fw_entry_guard":     0x403B89FC,  # Sub-page entry cursor guard
-    "fw_set_cursor":      0x403BA890,  # Set cursor position on menu item
-    "fw_set_mark":        0x403BA900,  # Set active checkmark on menu item
-    "fw_parent_guard":    0x403BC8F4,  # Stock parent transition guard
-    "fw_event_guard_2ae": 0x403BC8EC,  # Stock guard for event code 0x2AE
-    "fw_font_cache":      0x40339478,  # Return font cache base VA (0x0A03425358)
-    "fw_language":        0x40338F84,  # Return current UI language index (0..28)
-    "fw_font_face":       0x403395D0,  # Query native font face for (lang, label_id)
-    "fw_font_size":       0x403396D4,  # Query native font size for (lang, label_id)
-    "fw_font_align":      0x40339798,  # Query native font alignment for (lang, label_id)
+    # Native UI / Photo, Video, Custom (0x18A), Setup & Camera Sounds (0x2D5) / Sub-pages / Font engine
+    "fw_photo_entry":           0x405ED834,  # Photo Shooting Menu (0x01A) entry handler
+    "fw_photo_refresh":         0x405EDA64,  # Photo Shooting Menu (0x01A) refresh handler
+    "fw_sub_photo_entry":       0x4060A56C,  # Photo leaf sub-page 0x0BC entry handler
+    "fw_sub_photo_ok":          0x4060A580,  # Photo leaf sub-page 0x0BC stock OK handler
+    "fw_video_entry":           0x4057DAFC,  # Video Recording Menu (0x105) entry handler
+    "fw_video_refresh":         0x4057DE04,  # Video Recording Menu (0x105) refresh handler
+    "fw_vft_entry":             0x405779B8,  # Video file type (0x111) entry handler
+    "fw_vft_refresh":           0x40577DDC,  # Video file type (0x111) refresh handler
+    "fw_vft_ok":                0x40578308,  # Video file type (0x111) OK handler
+    "fw_fsfr_entry":            0x40576ECC,  # Frame size/frame rate (0x113) entry handler
+    "fw_fsfr_refresh":          0x40577874,  # Frame size/frame rate (0x113) refresh handler
+    "fw_fsfr_ok":               0x4057B400,  # Frame size/frame rate (0x113) OK handler
+    "fw_sub_entry":             0x40577910,  # Video leaf sub-page 0x114 entry handler
+    "fw_sub_ok":                0x4057797C,  # Video leaf sub-page 0x114 stock OK handler
+    "fw_custom_list_entry":     0x40523D70,  # Custom Settings unified list (0x18A, a..g) entry handler
+    "fw_custom_list_refresh":   0x40524688,  # Custom Settings unified list (0x18A, a..g) refresh handler
+    "fw_sub_custom_entry":      0x4054172C,  # Custom Settings leaf sub-page 0x23F entry handler
+    "fw_sub_custom_ok":         0x40522140,  # Custom Settings leaf sub-page 0x23F stock OK handler
+    "fw_setup_entry":           0x405A8938,  # Setup Menu (0x297) entry handler
+    "fw_setup_refresh":         0x405A8BF8,  # Setup Menu (0x297) refresh handler
+    "fw_camera_sounds_entry":   0x405B3B30,  # Setup -> Camera sounds (0x2D5) entry handler
+    "fw_camera_sounds_refresh": 0x405B3BB4,  # Setup -> Camera sounds (0x2D5) refresh handler
+    "fw_sub_setup_entry":       0x405B3E68,  # Setup -> Camera sounds -> Shutter type (0x2D7) entry handler
+    "fw_sub_setup_ok":          0x405B3EEC,  # Setup -> Camera sounds -> Shutter type (0x2D7) OK handler
+    "fw_custom_entry":          0x4058C680,  # My Menu Add-Items (0x3ED) entry handler
+    "fw_custom_refresh":        0x4058C708,  # My Menu Add-Items (0x3ED) refresh handler
+    "fw_row_index":             0x403BA0A8,  # int32_t (window, item_id) -> row index or -1
+    "fw_hide_row":              0x403BCB68,  # void (window, row_idx, hide: 1=hide, 0=show)
+    "fw_prop_get":              0x403F8D44,  # uint32_t (prop_id)
+    "fw_prop_set":              0x403F8D48,  # void (prop_id, val)
+    "fw_row_value":             0x40515C7C,  # Lookup value widget for a menu row item
+    "fw_text_store":            0x403FF600,  # Store ASCII string into dynamic text slot
+    "fw_widget_clear_text":     0x404030A4,  # Clear widget previous static/icon text state
+    "fw_widget_init_dyn_text":  0x403FE724,  # Initialize widget as dynamic text widget (mode=0)
+    "fw_widget_set_text_mode":  0x40402FC0,  # Set widget text mode (3=dynamic slot 0..299) & bind ID
+    "fw_text_bind":             0x40403228,  # Bind text/slot ID to widget (preserves widget text mode)
+    "fw_widget_find":           0x403A71AC,  # Find widget by ID in window widget list
+    "fw_widget_show":           0x40402FF0,  # Show/hide widget
+    "fw_row_enable":            0x403FE3DC,  # Enable/disable menu row widget
+    "fw_entry_guard":           0x403B89FC,  # Sub-page entry cursor guard
+    "fw_set_cursor":            0x403BA890,  # Set cursor position on menu item
+    "fw_set_mark":              0x403BA900,  # Set active checkmark on menu item
+    "fw_parent_guard":          0x403BC8F4,  # Stock parent transition guard
+    "fw_event_guard_2ae":       0x403BC8EC,  # Stock guard for event code 0x2AE
+    "fw_font_cache":            0x40339478,  # Return font cache base VA (0x0A03425358)
+    "fw_language":              0x40338F84,  # Return current UI language index (0..28)
+    "fw_font_face":             0x403395D0,  # Query native font face for (lang, label_id)
+    "fw_font_size":             0x403396D4,  # Query native font size for (lang, label_id)
+    "fw_font_align":            0x40339798,  # Query native font alignment for (lang, label_id)
 
-    # Hardware JPEG encoder kick
+    # Hardware JPEG encoder kick & N-RAW OpenGate geometry/bitrate hooks
     "fw_jpeg_kick":       0x40C0D800,  # EXPEED 7 HW JPEG encode kick
+    "fw_nraw_rate_row":   0x40D218C0,  # N-RAW bitrate/geometry table lookup
+    "fw_og_active_geom":  0x4103E994,  # Sensor active geometry lookup
+    "fw_og_coded_geom":   0x4103E934,  # Coded stream geometry lookup
 
     # SD Card File I/O API (A:\ Slot 1, B:\ Slot 2; IPC wrappers around 0x402E3CD4)
     "fw_fs_open":         0x402E3E94,  # int32_t (path, flags, attr) -> fd >= 0
@@ -92,8 +133,9 @@ FW_FUNCS: dict[str, int] = {
     "fw_dcache_inv":      0x40D30BC4,  # void (buf, len)
     "fw_heap_alloc":      0x40D3168C,  # void *(size, flags)
     "fw_heap_free":       0x40D316CC,  # void (ptr)
-    "fw_sd_active_slot":  0x40883B18,  # uint32_t () -> 0 (A:\) or 1 (B:\)
-    "fw_sd_is_mounted":   0x40883C50,  # uint32_t (flag, &mounted) -> 0x04320080 on OK
+    "fw_sd_active_slot":     0x40883B18,  # uint32_t () -> 0 (A:\) or 1 (B:\)
+    "fw_sd_is_mounted":      0x40883C50,  # uint32_t (flag, &mounted) -> 0x04320080 on OK
+    "fw_sd_slot_is_mounted": 0x40883CEC,  # uint32_t (slot 0|1, flag, &mounted) -> 0x04320080 on OK
 }
 
 # ---------------------------------------------------------------------------
@@ -104,16 +146,25 @@ FW_HOOKS: dict[str, tuple[int, int]] = {
     "boot_batt_temp": (0x40E86A04, FW_FUNCS["fw_set_batt_temp"]),
     "jpeg_kick_0":    (0x40C9C89C, FW_FUNCS["fw_jpeg_kick"]),
     "jpeg_kick_1":    (0x40C9C8E4, FW_FUNCS["fw_jpeg_kick"]),
+    "nraw_rate_0":    (0x40D20224, FW_FUNCS["fw_nraw_rate_row"]),
+    "nraw_rate_1":    (0x40D215EC, FW_FUNCS["fw_nraw_rate_row"]),
+    "nraw_rate_2":    (0x40D21C74, FW_FUNCS["fw_nraw_rate_row"]),
+    "nraw_rate_3":    (0x40D24468, FW_FUNCS["fw_nraw_rate_row"]),
+    "og_active_0":    (0x41034D24, FW_FUNCS["fw_og_active_geom"]),
+    "og_active_1":    (0x41034D4C, FW_FUNCS["fw_og_active_geom"]),
+    "og_coded_0":     (0x410354FC, FW_FUNCS["fw_og_coded_geom"]),
+    "og_coded_1":     (0x41035700, FW_FUNCS["fw_og_coded_geom"]),
 }
 
 # ---------------------------------------------------------------------------
 # Verified .data / .rodata / MMIO addresses grouped cleanly
 # ---------------------------------------------------------------------------
 FW_DATA = SimpleNamespace(
-    # SNOR-persisted RAM settings word (item 0x0F0B; bits 0..7 stock, 8..31 patch)
-    PERSIST_WORD_VA=0x0A03EA2374,
+    # SNOR-persisted RAM settings words (1-byte-in-4-byte; bits 0..7 stock, 8..31 patch)
+    PERSIST_WORD_VA=0x0A03EA2374,   # Item 0x0F0B
+    PERSIST_WORD2_VA=0x0A03EA23C8,  # Item 0x0F20 (Photo/Video 8-slot LUT persistence)
 
-    # Photo Shooting Menu (Page ID 0x01A) descriptors
+    # Photo Shooting Menu (Page ID 0x01A) & Photo Leaf Sub-page 0x0BC descriptors
     PHOTO_PAGE_VA=0x0A028D0780,
     PHOTO_ROWS_PTR_VA=0x0A028D0790,
     PHOTO_EVENTS_PTR_VA=0x0A028D0798,
@@ -124,7 +175,11 @@ FW_DATA = SimpleNamespace(
     PHOTO_ENTRY_PTR_VA=0x0A028EAA98,
     PHOTO_REFRESH_PTR_VA=0x0A028EAAB8,
 
-    # Video Recording Menu (Page ID 0x105) & Sub-page 0x114 descriptors
+    SUB_PHOTO_PAGE_ID=0x0BC,
+    SUB_PHOTO_PAGE_VA=0x0A028D3A20,
+    SUB_PHOTO_ENTRY_PTR_VA=0x0A028EC5F0,
+
+    # Video Recording Menu (Page ID 0x105) & Native Sub-pages 0x111 / 0x113 / 0x114
     VIDEO_PAGE_VA=0x0A028C35D0,
     VIDEO_ROWS_PTR_VA=0x0A028C35E0,
     VIDEO_EVENTS_PTR_VA=0x0A028C35E8,
@@ -136,7 +191,42 @@ FW_DATA = SimpleNamespace(
     VIDEO_ENTRY_PTR_VA=0x0A028ECF78,
     VIDEO_REFRESH_PTR_VA=0x0A028ECF98,
 
-    # Setup Menu (Page ID 0x297) descriptors
+    VFT_PAGE_VA=0x0A028C3990,
+    VFT_ROWS_PTR_VA=0x0A028C39A0,
+    VFT_EVENTS_PTR_VA=0x0A028C39A8,
+    VFT_COUNT_VA=0x0A028C39B0,
+    STOCK_VFT_ROWS=0x43A977F8,
+    STOCK_VFT_EVENTS=0x43A979B0,
+    STOCK_VFT_COUNT=10,
+    VFT_ENTRY_PTR_VA=0x0A028ED2E8,
+    VFT_REFRESH_PTR_VA=0x0A028ED308,
+
+    FSFR_PAGE_VA=0x0A028C3A30,
+    FSFR_ROWS_PTR_VA=0x0A028C3A40,
+    FSFR_EVENTS_PTR_VA=0x0A028C3A48,
+    FSFR_COUNT_VA=0x0A028C3A50,
+    STOCK_FSFR_ROWS=0x43A97F04,
+    STOCK_FSFR_EVENTS=0x43A994D8,
+    STOCK_FSFR_COUNT=127,
+    FSFR_ENTRY_PTR_VA=0x0A028ED298,
+    FSFR_REFRESH_PTR_VA=0x0A028ED2B8,
+
+    # Custom Settings Unified List (Page ID 0x18A, sections a..g) & Leaf Sub-page 0x23F
+    CUSTOM_LIST_PAGE_VA=0x0A028BAC50,
+    CUSTOM_LIST_ROWS_PTR_VA=0x0A028BAC60,
+    CUSTOM_LIST_EVENTS_PTR_VA=0x0A028BAC68,
+    CUSTOM_LIST_COUNT_VA=0x0A028BAC70,
+    STOCK_CUSTOM_LIST_ROWS=0x4392F040,
+    STOCK_CUSTOM_LIST_EVENTS=0x43930010,
+    STOCK_CUSTOM_LIST_COUNT=92,
+    CUSTOM_LIST_ENTRY_PTR_VA=0x0A028EE5A8,
+    CUSTOM_LIST_REFRESH_PTR_VA=0x0A028EE5C8,
+
+    SUB_CUSTOM_PAGE_ID=0x23F,
+    SUB_CUSTOM_PAGE_VA=0x0A028BE4E0,
+    SUB_CUSTOM_ENTRY_PTR_VA=0x0A028EF430,
+
+    # Setup Menu (Page ID 0x297) & Camera Sounds (0x2D5) & Setup Leaf Sub-page 0x2D7
     SETUP_PAGE_VA=0x0A028CDBC0,
     SETUP_ROWS_PTR_VA=0x0A028CDBD0,
     SETUP_EVENTS_PTR_VA=0x0A028CDBD8,
@@ -147,7 +237,21 @@ FW_DATA = SimpleNamespace(
     SETUP_ENTRY_PTR_VA=0x0A028F0E70,
     SETUP_REFRESH_PTR_VA=0x0A028F0E90,
 
-    # Custom Settings Menu (Page ID 0x3ED) descriptors
+    CAMERA_SOUNDS_PAGE_VA=0x0A028CEF20,
+    CAMERA_SOUNDS_ROWS_PTR_VA=0x0A028CEF30,
+    CAMERA_SOUNDS_EVENTS_PTR_VA=0x0A028CEF38,
+    CAMERA_SOUNDS_COUNT_VA=0x0A028CEF40,
+    STOCK_CAMERA_SOUNDS_ROWS=0x43C13568,
+    STOCK_CAMERA_SOUNDS_EVENTS=0x43C13670,
+    STOCK_CAMERA_SOUNDS_COUNT=6,
+    CAMERA_SOUNDS_ENTRY_PTR_VA=0x0A028F1668,
+    CAMERA_SOUNDS_REFRESH_PTR_VA=0x0A028F1688,
+
+    SUB_SETUP_PAGE_ID=0x2D7,
+    SUB_SETUP_PAGE_VA=0x0A028CEFC0,
+    SUB_SETUP_ENTRY_PTR_VA=0x0A028F16B8,
+
+    # Legacy My Menu Add-Items (Page ID 0x3ED)
     CUSTOM_PAGE_VA=0x0A028C6230,
     CUSTOM_ROWS_PTR_VA=0x0A028C6240,
     CUSTOM_EVENTS_PTR_VA=0x0A028C6248,

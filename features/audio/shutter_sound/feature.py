@@ -23,6 +23,7 @@ class ShutterSoundFeature(Feature):
     MENU_LABEL_EN = "Shutter sound"
     MENU_LABEL_ZH = "自定义快门音"
     MENU_OPTIONS = ("Stock", "Leica M", "Mech DSLR", "Film Click")
+    MENU_SHORT_OPTIONS = ("Stock", "Leica", "DSLR", "Film")
 
     def menu_items(self) -> list[MenuItemSpec]:
         return [
@@ -30,11 +31,12 @@ class ShutterSoundFeature(Feature):
                 id="shutter_sound",
                 title=self.MENU_LABEL_EN,
                 options=self.MENU_OPTIONS,
+                short_options=self.MENU_SHORT_OPTIONS,
                 get_fn="z52_shutter_sound_menu_get",
                 pick_fn="z52_shutter_sound_menu_pick",
-                after_stock_row=50,
+                after_stock_row=2,
                 kind="choice",
                 category="audio",
-                target="setup",
+                target="camera_sounds",
             )
         ]

@@ -1,57 +1,10 @@
 #include "z52_osd.h"
 
-/* Display Unit 1 (LCD / LiveView OSD) MMIO register offsets */
-#define DISP_R_CONTROL   0x1200u
-#define DISP_R_FORMAT    0x2200u
-#define DISP_R_ADDR0_LO  0x2440u
-#define DISP_R_ADDR0_HI  0x2444u
-#define DISP_R_ALPHA_LO  0x2500u
-#define DISP_R_ALPHA_HI  0x2504u
-#define DISP_R_STRIDE    0x2580u
-#define DISP_R_ASTRIDE   0x25C0u
-#define DISP_R_ROIEN     0x2640u
-
-static inline uint32_t disp_rd(uint32_t off) {
-    return *(volatile const uint32_t *)(uintptr_t)(FW_DISP1_BASE + off);
-}
-
-static uint64_t bus_to_dram(uint64_t bus, uint64_t len) {
-    if ((bus >> 34) == 3ULL) {
-        bus -= 0x400000000ULL;
-    }
-    if (bus < FW_DRAM_BASE || bus + len > FW_DRAM_LIMIT) {
-        return 0ULL;
-    }
-    return bus;
-}
-
 int z52_osd_acquire(z52_osd_surface_t *out, uint32_t min_w, uint32_t min_h) {
-    if ((disp_rd(DISP_R_CONTROL) & 3u) != 3u) return 0;
-    if ((disp_rd(DISP_R_FORMAT) & 7u) != 6u)  return 0;
-    if ((disp_rd(DISP_R_ROIEN) & 1u) == 0u)   return 0;
-
-    uint32_t stride  = disp_rd(DISP_R_STRIDE) & 0xFFFFu;
-    uint32_t astride = disp_rd(DISP_R_ASTRIDE) & 0xFFFFu;
-    if (stride < min_w * 2u || astride < min_w) {
-        return 0;
+    if (z52_osd_acquire_unit(FW_DISP1_BASE, out, min_w, min_h)) {
+        return 1;
     }
-
-    uint64_t cbus = (uint64_t)disp_rd(DISP_R_ADDR0_LO) |
-                    ((uint64_t)(disp_rd(DISP_R_ADDR0_HI) & 0xFu) << 32);
-    uint64_t abus = (uint64_t)disp_rd(DISP_R_ALPHA_LO) |
-                    ((uint64_t)(disp_rd(DISP_R_ALPHA_HI) & 0xFu) << 32);
-
-    uint64_t cpa = bus_to_dram(cbus, (uint64_t)stride * min_h);
-    uint64_t apa = bus_to_dram(abus, (uint64_t)astride * min_h);
-    if (!cpa || !apa) {
-        return 0;
-    }
-
-    out->color   = (volatile uint8_t *)(uintptr_t)cpa;
-    out->alpha   = (volatile uint8_t *)(uintptr_t)apa;
-    out->stride  = stride;
-    out->astride = astride;
-    return 1;
+    return z52_osd_acquire_unit(FW_DISP0_BASE, out, min_w, min_h);
 }
 
 static inline void put_px(const z52_osd_surface_t *s, uint32_t x, uint32_t y, z52_yuva_t c) {
@@ -69,6 +22,7 @@ void z52_osd_clear_rect(const z52_osd_surface_t *s, uint32_t x0, uint32_t y0, ui
             arow[x] = 0u;
         }
     }
+    z52_osd_flush_rect(s, x0, y0, w, h);
 }
 
 void z52_osd_fill_box(
@@ -84,6 +38,7 @@ void z52_osd_fill_box(
             put_px(s, x + 1, y, c);
         }
     }
+    z52_osd_flush_rect(s, x0, y0, w, h);
     z52_core_ram()->osd.draw_count++;
 }
 
@@ -161,5 +116,8 @@ void z52_osd_draw_text_2x(
             }
         }
         cx += 14u;
+    }
+    if (cx > x0) {
+        z52_osd_flush_rect(s, x0, y0, cx - x0, 14u);
     }
 }

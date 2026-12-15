@@ -2,11 +2,14 @@
 """Convert Adobe .cube 3D LUT files (17^3, 33^3, 65^3) into compact 17^3 YCbCr->YCbCr tables.
 
 Supports:
-  - Converting a .cube file to a .zlut binary or C header
+  - Converting a .cube file to a .ZLUT v2 binary (default, 64 B header + 14,739 B = 14,803 B),
+    legacy .ZLUT v1 binary (--v1, 16 B header + 14,739 B = 14,755 B), or C header (.h)
   - Generating the 3 built-in Z5 II Photo 3D LUTs into features/photo/photo_lut/photo_lut_tables.h
     via `--gen-builtin`
+  - Generating an automated QA test pack (8 Photo + 7 Video .ZLUT v2 files) via
+    `--gen-test-pack <dir>`
 
-Grid convention (matches fixed-point C trilinear lookup in photo_lut.c):
+Grid convention (matches fixed-point C trilinear lookup in runtime/z52_lut_io.c):
   - 17 nodes per axis (Y, Cb, Cr): index k in 0..16 maps to min(k * 16, 255)
     so neutral chroma (Cb=128, Cr=128) sits on an exact grid node (k=8, frac=0).
   - Table layout: flat uint8_t[17 * 17 * 17 * 3] = 14,739 bytes,
@@ -25,8 +28,23 @@ from typing import Callable
 GRID_SIZE = 17
 TABLE_BYTES = GRID_SIZE * GRID_SIZE * GRID_SIZE * 3  # 14,739 bytes
 ZLUT_MAGIC = b"ZLUT"
-ZLUT_VERSION = 1
+ZLUT_MAGIC_U32 = 0x54554C5A
+ZLUT_VERSION_V1 = 1
+ZLUT_VERSION_V2 = 2
+ZLUT_VERSION = ZLUT_VERSION_V2
+ZLUT_HDR_SIZE_V1 = 16
+ZLUT_HDR_SIZE_V2 = 64
+ZLUT_FILE_SIZE_V1 = ZLUT_HDR_SIZE_V1 + TABLE_BYTES  # 14,755 bytes
+ZLUT_FILE_SIZE_V2 = ZLUT_HDR_SIZE_V2 + TABLE_BYTES  # 14,803 bytes
 ZLUT_CS_YCBCR_BT601_FULL = 1
+
+ZLUT_FLAG_PHOTO = 1 << 0
+ZLUT_FLAG_VIDEO = 1 << 1
+
+ZLUT_NAME_FIELD_LEN = 32
+ZLUT_NAME_MAX_CHARS = 31
+ZLUT_SHORT_FIELD_LEN = 8
+ZLUT_SHORT_MAX_CHARS = 6
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BUILTIN_HEADER = ROOT / "features" / "photo" / "photo_lut" / "photo_lut_tables.h"
@@ -42,6 +60,22 @@ class CubeLut:
     domain_max: tuple[float, float, float]
     # Flat list of (r, g, b) floats in Adobe .cube order: idx = (b * size + g) * size + r
     data: tuple[tuple[float, float, float], ...]
+
+
+@dataclass(frozen=True)
+class ZlutFile:
+    """Parsed .ZLUT v1 or v2 binary container."""
+
+    version: int
+    grid: int
+    cs: int
+    hdr_size: int
+    crc32: int
+    name: str
+    short_name: str
+    flags: int
+    reserved: int
+    table: bytes
 
 
 def clamp01(x: float) -> float:
@@ -163,7 +197,12 @@ def parse_cube_text(text: str, default_title: str = "Untitled") -> CubeLut:
 
 def parse_cube_file(path: Path) -> CubeLut:
     """Parse an Adobe .cube 3D LUT file from disk."""
-    return parse_cube_text(path.read_text(encoding="utf-8", errors="replace"), default_title=path.stem)
+    p = Path(path)
+    return parse_cube_text(p.read_text(encoding="utf-8", errors="replace"), default_title=p.stem)
+
+
+# Backward-compatible alias
+parse_cube = parse_cube_file
 
 
 def eval_cube_rgb(cube: CubeLut, r: float, g: float, b: float) -> tuple[float, float, float]:
@@ -248,6 +287,10 @@ def cube_to_ycbcr17(cube: CubeLut) -> bytes:
     return bake_rgb_fn_to_ycbcr17(lambda r, g, b: eval_cube_rgb(cube, r, g, b))
 
 
+# Backward-compatible alias
+bake_ycbcr_lut17 = cube_to_ycbcr17
+
+
 def eval_ycbcr17_fixed(table: bytes, y: int, cb: int, cr: int) -> tuple[int, int, int]:
     """Reference Python mirror of the fixed-point C 17^3 trilinear YCbCr lookup."""
     yi = y >> 4
@@ -294,21 +337,149 @@ def eval_ycbcr17_fixed(table: bytes, y: int, cb: int, cr: int) -> tuple[int, int
     return (res[0], res[1], res[2])
 
 
+def _sanitize_ascii_str(text: str, max_chars: int) -> str:
+    """Filter to printable ASCII (0x20..0x7E), strip outer whitespace, and truncate."""
+    cleaned = "".join(ch if 0x20 <= ord(ch) <= 0x7E else " " for ch in text)
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:max_chars]
+
+
+def derive_short_name(title: str, max_chars: int = ZLUT_SHORT_MAX_CHARS) -> str:
+    """Derive a compact <=6-char ASCII short label from a display title."""
+    cleaned = _sanitize_ascii_str(title, ZLUT_NAME_MAX_CHARS)
+    if not cleaned:
+        return "Custom"[:max_chars]
+    if len(cleaned) <= max_chars:
+        return cleaned
+    compact = "".join(ch for ch in cleaned if ch.isalnum())
+    if compact:
+        return compact[:max_chars]
+    return cleaned[:max_chars]
+
+
+def _encode_fixed_ascii(text: str, field_len: int, max_chars: int) -> bytes:
+    encoded = _sanitize_ascii_str(text, max_chars).encode("ascii")
+    return encoded + bytes(field_len - len(encoded))
+
+
 def pack_zlut(table: bytes) -> bytes:
-    """Pack a 17^3 YCbCr table into the .zlut binary container."""
+    """Pack a 17^3 YCbCr table into the legacy .ZLUT v1 binary container (14,755 bytes)."""
     if len(table) != TABLE_BYTES:
         raise ValueError(f"Expected {TABLE_BYTES} bytes, got {len(table)}")
     crc = zlib.crc32(table) & 0xFFFFFFFF
     header = struct.pack(
         "<4sHHHHI",
         ZLUT_MAGIC,
-        ZLUT_VERSION,
+        ZLUT_VERSION_V1,
         GRID_SIZE,
         ZLUT_CS_YCBCR_BT601_FULL,
         0,
         crc,
     )
     return header + table
+
+
+pack_zlut_v1 = pack_zlut
+
+
+def pack_zlut_v2(
+    table: bytes,
+    name: str = "",
+    short_name: str = "",
+    flags: int = ZLUT_FLAG_PHOTO | ZLUT_FLAG_VIDEO,
+) -> bytes:
+    """Pack a 17^3 YCbCr table into the .ZLUT v2 binary container (64 B header + 14,739 B = 14,803 B).
+
+    Header layout (little-endian, 64 bytes):
+      +0x00 u32  magic       = 0x54554C5A ("ZLUT")
+      +0x04 u16  version     = 2
+      +0x06 u16  grid        = 17
+      +0x08 u16  cs          = 1 (BT.601 full-range YCbCr)
+      +0x0A u16  hdr_size    = 64
+      +0x0C u32  crc32       = IEEE 802.3 CRC-32 over 14,739 B payload
+      +0x10 char name[32]    = NUL-terminated ASCII display title
+      +0x30 char short_name[8] = <=6 char NUL-terminated ASCII parent label
+      +0x38 u32  flags       = bit0=photo, bit1=video
+      +0x3C u32  reserved    = 0
+    """
+    if len(table) != TABLE_BYTES:
+        raise ValueError(f"Expected {TABLE_BYTES} bytes, got {len(table)}")
+    crc = zlib.crc32(table) & 0xFFFFFFFF
+    clean_name = _sanitize_ascii_str(name, ZLUT_NAME_MAX_CHARS)
+    clean_short = (
+        _sanitize_ascii_str(short_name, ZLUT_SHORT_MAX_CHARS)
+        if short_name
+        else derive_short_name(clean_name, ZLUT_SHORT_MAX_CHARS)
+    )
+    name_field = _encode_fixed_ascii(clean_name, ZLUT_NAME_FIELD_LEN, ZLUT_NAME_MAX_CHARS)
+    short_field = _encode_fixed_ascii(clean_short, ZLUT_SHORT_FIELD_LEN, ZLUT_SHORT_MAX_CHARS)
+    header = struct.pack(
+        "<4sHHHHI32s8sII",
+        ZLUT_MAGIC,
+        ZLUT_VERSION_V2,
+        GRID_SIZE,
+        ZLUT_CS_YCBCR_BT601_FULL,
+        ZLUT_HDR_SIZE_V2,
+        crc,
+        name_field,
+        short_field,
+        flags & 0xFFFFFFFF,
+        0,
+    )
+    assert len(header) == ZLUT_HDR_SIZE_V2
+    return header + table
+
+
+def unpack_zlut(raw: bytes) -> ZlutFile:
+    """Parse and validate a .ZLUT v1 (14,755 B) or v2 (14,803 B) binary container."""
+    if len(raw) < ZLUT_HDR_SIZE_V1:
+        raise ValueError(f".ZLUT too small ({len(raw)} B)")
+    magic, version, grid, cs, hdr_size, crc = struct.unpack_from("<4sHHHHI", raw, 0)
+    if magic != ZLUT_MAGIC:
+        raise ValueError(f"Bad .ZLUT magic: {magic!r}")
+    if grid != GRID_SIZE:
+        raise ValueError(f"Unsupported .ZLUT grid size: {grid} (expected {GRID_SIZE})")
+    if cs != ZLUT_CS_YCBCR_BT601_FULL:
+        raise ValueError(f"Unsupported .ZLUT colorspace: {cs} (expected {ZLUT_CS_YCBCR_BT601_FULL})")
+
+    if version == ZLUT_VERSION_V1:
+        if hdr_size not in (0, ZLUT_HDR_SIZE_V1):
+            raise ValueError(f"Invalid v1 hdr_size: {hdr_size}")
+        if len(raw) != ZLUT_FILE_SIZE_V1:
+            raise ValueError(f"Invalid v1 .ZLUT size: {len(raw)} (expected {ZLUT_FILE_SIZE_V1})")
+        name = ""
+        short_name = ""
+        flags = 0
+        reserved = 0
+        table = raw[ZLUT_HDR_SIZE_V1:]
+    elif version == ZLUT_VERSION_V2:
+        if hdr_size != ZLUT_HDR_SIZE_V2:
+            raise ValueError(f"Invalid v2 hdr_size: {hdr_size} (expected {ZLUT_HDR_SIZE_V2})")
+        if len(raw) != ZLUT_FILE_SIZE_V2:
+            raise ValueError(f"Invalid v2 .ZLUT size: {len(raw)} (expected {ZLUT_FILE_SIZE_V2})")
+        name_raw, short_raw, flags, reserved = struct.unpack_from("<32s8sII", raw, ZLUT_HDR_SIZE_V1)
+        name = name_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        short_name = short_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        table = raw[ZLUT_HDR_SIZE_V2:]
+    else:
+        raise ValueError(f"Unsupported .ZLUT version: {version}")
+
+    actual_crc = zlib.crc32(table) & 0xFFFFFFFF
+    if actual_crc != crc:
+        raise ValueError(f".ZLUT CRC32 mismatch: header={crc:#010x} actual={actual_crc:#010x}")
+
+    return ZlutFile(
+        version=version,
+        grid=grid,
+        cs=cs,
+        hdr_size=hdr_size,
+        crc32=crc,
+        name=name,
+        short_name=short_name,
+        flags=flags,
+        reserved=reserved,
+        table=table,
+    )
 
 
 # ---- Built-in visually distinct film emulation LUTs ----
@@ -328,21 +499,17 @@ def _scurve(x: float, strength: float) -> float:
 def lut_cine_teal(r: float, g: float, b: float) -> tuple[float, float, float]:
     """Preset 1: Cine Teal — teal/cyan shadows + warm orange/amber skin highlights."""
     luma = 0.299 * r + 0.587 * g + 0.114 * b
-    # Cinematic S-curve contrast with slight black lift
     rc = 0.02 + 0.96 * _scurve(r, 0.35)
     gc = 0.02 + 0.96 * _scurve(g, 0.35)
     bc = 0.02 + 0.96 * _scurve(b, 0.35)
 
-    # Shadow weight (peaks in shadows) and highlight/skin weight (peaks in upper mids)
     sh = 1.0 - _smoothstep(0.05, 0.58, luma)
     hi = _smoothstep(0.32, 0.88, luma)
 
-    # Push shadows toward deep cyan/teal; push highlights toward warm amber-orange
     ro = rc - 0.14 * sh + 0.14 * hi
     go = gc + 0.05 * sh + 0.03 * hi
     bo = bc + 0.16 * sh - 0.13 * hi
 
-    # Subtle saturation boost on warm/cool split
     lo = 0.299 * ro + 0.587 * go + 0.114 * bo
     sat = 1.15
     ro = lo + (ro - lo) * sat
@@ -354,7 +521,6 @@ def lut_cine_teal(r: float, g: float, b: float) -> tuple[float, float, float]:
 def lut_kodak_warm(r: float, g: float, b: float) -> tuple[float, float, float]:
     """Preset 2: Kodak Warm — warm golden highlights, rich film contrast, vintage print look."""
     luma = 0.299 * r + 0.587 * g + 0.114 * b
-    # Warm film toe lift + rich midtone contrast + gentle highlight roll-off
     rc = 0.03 + 0.94 * _scurve(r, 0.28)
     gc = 0.025 + 0.94 * _scurve(g, 0.28)
     bc = 0.015 + 0.92 * _scurve(b, 0.28)
@@ -362,7 +528,6 @@ def lut_kodak_warm(r: float, g: float, b: float) -> tuple[float, float, float]:
     hi = _smoothstep(0.25, 0.92, luma)
     mid = 4.0 * luma * (1.0 - luma)
 
-    # Golden warmth in mids/highlights, subtle sepia warmth in shadows
     ro = rc + 0.11 * hi + 0.05 * mid
     go = gc + 0.05 * hi + 0.02 * mid
     bo = bc - 0.12 * hi - 0.05 * mid
@@ -377,10 +542,8 @@ def lut_kodak_warm(r: float, g: float, b: float) -> tuple[float, float, float]:
 
 def lut_bw_high(r: float, g: float, b: float) -> tuple[float, float, float]:
     """Preset 3: B&W High — high-contrast monochrome with subtle selenium split tint."""
-    # Red-weighted panchromatic luminance for dramatic skies & bright skin
     luma = clamp01(0.36 * r + 0.54 * g + 0.10 * b)
     c = _scurve(luma, 0.65)
-    # Slight cool-plum selenium tint in lower midtones, crisp neutral highlights
     sel = 4.0 * c * (1.0 - c) * (1.0 - 0.4 * c)
     ro = c + 0.022 * sel
     go = c - 0.008 * sel
@@ -393,6 +556,174 @@ BUILTIN_PRESETS: tuple[tuple[str, Callable[[float, float, float], tuple[float, f
     ("Kodak Warm", lut_kodak_warm),
     ("B&W High", lut_bw_high),
 )
+
+
+# ---- Automated QA Test-Pack Transforms (strong, unmistakably distinct) ----
+
+
+def _qa_swap_rb(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (clamp01(b), clamp01(g), clamp01(r))
+
+
+def _qa_warm_gold(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (
+        clamp01(r * 1.24 + 0.14),
+        clamp01(g * 1.04 + 0.04),
+        clamp01(b * 0.60 - 0.08),
+    )
+
+
+def _qa_cool_teal(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (
+        clamp01(r * 0.58 - 0.06),
+        clamp01(g * 1.08 + 0.06),
+        clamp01(b * 1.28 + 0.14),
+    )
+
+
+def _qa_green_tint(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (
+        clamp01(r * 0.62 - 0.04),
+        clamp01(g * 1.26 + 0.16),
+        clamp01(b * 0.62 - 0.04),
+    )
+
+
+def _qa_magenta(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (
+        clamp01(r * 1.24 + 0.14),
+        clamp01(g * 0.56 - 0.06),
+        clamp01(b * 1.24 + 0.14),
+    )
+
+
+def _qa_mono_hi(r: float, g: float, b: float) -> tuple[float, float, float]:
+    luma = clamp01(0.299 * r + 0.587 * g + 0.114 * b)
+    c = _scurve(luma, 0.85)
+    return (c, c, c)
+
+
+def _qa_sepia(r: float, g: float, b: float) -> tuple[float, float, float]:
+    luma = _scurve(clamp01(0.299 * r + 0.587 * g + 0.114 * b), 0.25)
+    return (
+        clamp01(luma * 1.22 + 0.10),
+        clamp01(luma * 0.94 + 0.02),
+        clamp01(luma * 0.60 - 0.05),
+    )
+
+
+def _qa_invert_ch(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (clamp01(1.0 - r), clamp01(1.0 - g), clamp01(1.0 - b))
+
+
+def _qa_vid_warm(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (
+        clamp01(_scurve(r, 0.45) * 1.26 + 0.14),
+        clamp01(_scurve(g, 0.45) * 1.02 + 0.03),
+        clamp01(_scurve(b, 0.45) * 0.58 - 0.06),
+    )
+
+
+def _qa_vid_teal(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (
+        clamp01(_scurve(r, 0.45) * 0.56 - 0.06),
+        clamp01(_scurve(g, 0.45) * 1.10 + 0.06),
+        clamp01(_scurve(b, 0.45) * 1.30 + 0.15),
+    )
+
+
+def _qa_vid_swap_rb(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (clamp01(_scurve(b, 0.30)), clamp01(_scurve(g, 0.30)), clamp01(_scurve(r, 0.30)))
+
+
+def _qa_vid_green(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (
+        clamp01(r * 0.58 - 0.04),
+        clamp01(g * 1.30 + 0.18),
+        clamp01(b * 0.58 - 0.04),
+    )
+
+
+def _qa_vid_magenta(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (
+        clamp01(r * 1.28 + 0.16),
+        clamp01(g * 0.52 - 0.06),
+        clamp01(b * 1.28 + 0.16),
+    )
+
+
+def _qa_vid_mono_hi(r: float, g: float, b: float) -> tuple[float, float, float]:
+    luma = clamp01(0.32 * r + 0.56 * g + 0.12 * b)
+    c = _scurve(luma, 0.90)
+    return (c, c, c)
+
+
+def _qa_vid_invert(r: float, g: float, b: float) -> tuple[float, float, float]:
+    return (
+        clamp01(1.0 - _scurve(r, 0.35)),
+        clamp01(1.0 - _scurve(g, 0.35)),
+        clamp01(1.0 - _scurve(b, 0.35)),
+    )
+
+
+# (slot, title, short_name, rgb_fn)
+TEST_PACK_PHOTO_PRESETS: tuple[
+    tuple[int, str, str, Callable[[float, float, float], tuple[float, float, float]]], ...
+] = (
+    (1, "SwapRB", "SwapRB", _qa_swap_rb),
+    (2, "WarmGold", "WarmGd", _qa_warm_gold),
+    (3, "CoolTeal", "CoolTl", _qa_cool_teal),
+    (4, "GreenTint", "Green", _qa_green_tint),
+    (5, "Magenta", "Magnta", _qa_magenta),
+    (6, "MonoHi", "MonoHi", _qa_mono_hi),
+    (7, "Sepia", "Sepia", _qa_sepia),
+    (8, "InvertCh", "Invert", _qa_invert_ch),
+)
+
+TEST_PACK_VIDEO_PRESETS: tuple[
+    tuple[int, str, str, Callable[[float, float, float], tuple[float, float, float]]], ...
+] = (
+    (2, "Cine Warm", "CWarm", _qa_vid_warm),
+    (3, "Cine Teal", "CTeal", _qa_vid_teal),
+    (4, "Vid SwapRB", "VSwap", _qa_vid_swap_rb),
+    (5, "Vid Green", "VGrn", _qa_vid_green),
+    (6, "Vid Magenta", "VMag", _qa_vid_magenta),
+    (7, "Vid MonoHi", "VMono", _qa_vid_mono_hi),
+    (8, "Vid Invert", "VInv", _qa_vid_invert),
+)
+
+
+def generate_test_pack(out_dir: Path) -> list[dict[str, object]]:
+    """Generate 8 Photo + 7 Video distinct .ZLUT v2 files under <out_dir>/Z52/LUTS/{PHOTO,VIDEO}/."""
+    root = Path(out_dir)
+    results: list[dict[str, object]] = []
+
+    for kind, flag, presets in (
+        ("photo", ZLUT_FLAG_PHOTO, TEST_PACK_PHOTO_PRESETS),
+        ("video", ZLUT_FLAG_VIDEO, TEST_PACK_VIDEO_PRESETS),
+    ):
+        subdir = "PHOTO" if kind == "photo" else "VIDEO"
+        for slot, title, short_name, fn in presets:
+            rel_path = f"Z52/LUTS/{subdir}/LUT{slot:02d}.ZLUT"
+            dst = root / rel_path
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            table = bake_rgb_fn_to_ycbcr17(fn)
+            blob = pack_zlut_v2(table, name=title, short_name=short_name, flags=flag)
+            dst.write_bytes(blob)
+            crc = zlib.crc32(table) & 0xFFFFFFFF
+            results.append(
+                {
+                    "kind": kind,
+                    "slot": slot,
+                    "rel_path": rel_path,
+                    "path": str(dst),
+                    "name": title,
+                    "short_name": short_name,
+                    "size": len(blob),
+                    "crc32": f"{crc:#010x}",
+                }
+            )
+    return results
 
 
 def _format_c_array_rows(data: bytes, indent: str = "        ", cols: int = 18) -> list[str]:
@@ -446,17 +777,90 @@ def emit_single_c_header(table: bytes, out_path: Path, symbol: str = "k_z52_cust
     out_path.write_text("\n".join(lines), encoding="utf-8")
 
 
+def _resolve_slot_output_path(output: Path | None, slot: int, kind: str) -> Path:
+    subdir = "VIDEO" if kind == "video" else "PHOTO"
+    rel = Path("Z52") / "LUTS" / subdir / f"LUT{slot:02d}.ZLUT"
+    if output is None:
+        return rel
+    if output.is_dir() or output.suffix == "":
+        return output / rel
+    return output
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Convert Adobe .cube 3D LUTs to Z5 II 17^3 YCbCr .zlut / C headers.")
+    parser = argparse.ArgumentParser(
+        description="Convert Adobe .cube 3D LUTs to Z5 II 17^3 YCbCr .ZLUT v2 (or v1 / C headers)."
+    )
     parser.add_argument("input", nargs="?", type=Path, help="Input .cube 3D LUT file")
-    parser.add_argument("-o", "--output", type=Path, help="Output file (.zlut binary or .h C header)")
+    parser.add_argument(
+        "-o",
+        "--output",
+        "--out-h",
+        dest="output",
+        type=Path,
+        help="Output file (.zlut/.h) or SD root directory when combined with --slot",
+    )
+    parser.add_argument(
+        "--v1",
+        action="store_true",
+        help="Emit legacy .ZLUT v1 (16 B header, 14,755 B) instead of default v2 (64 B header, 14,803 B)",
+    )
+    parser.add_argument(
+        "--title",
+        "--name",
+        dest="title",
+        default=None,
+        help="Display title stored in .ZLUT v2 header (up to 31 ASCII chars; defaults to .cube TITLE)",
+    )
+    parser.add_argument(
+        "--short-name",
+        dest="short_name",
+        default=None,
+        help="Short parent-menu label stored in .ZLUT v2 header (<=6 ASCII chars; auto-derived if omitted)",
+    )
+    parser.add_argument(
+        "--slot",
+        type=int,
+        choices=range(1, 9),
+        metavar="1..8",
+        default=None,
+        help="Target LUT slot (Photo: 1..8, Video: 2..8). Auto-resolves Z52/LUTS/{PHOTO,VIDEO}/LUT0k.ZLUT.",
+    )
+    parser.add_argument(
+        "--kind",
+        choices=("photo", "video"),
+        default=None,
+        help="Target LUT kind (sets v2 flags bit0=photo / bit1=video and directory for --slot)",
+    )
     parser.add_argument("--symbol", default="k_z52_custom_lut", help="C array symbol name when writing .h")
     parser.add_argument(
         "--gen-builtin",
         action="store_true",
         help=f"Generate built-in 3D LUT header (default: {DEFAULT_BUILTIN_HEADER})",
     )
+    parser.add_argument(
+        "--gen-test-pack",
+        type=Path,
+        metavar="DIR",
+        default=None,
+        help="Generate 8 Photo + 7 Video visually distinct .ZLUT v2 QA files under DIR/Z52/LUTS/{PHOTO,VIDEO}/",
+    )
+    parser.add_argument(
+        "--inspect",
+        type=Path,
+        metavar="ZLUT",
+        default=None,
+        help="Inspect and verify CRC32 of an existing .ZLUT v1/v2 file",
+    )
     args = parser.parse_args(argv)
+
+    if args.inspect is not None:
+        zf = unpack_zlut(args.inspect.read_bytes())
+        print(
+            f"{args.inspect}: v{zf.version} grid={zf.grid} cs={zf.cs} hdr={zf.hdr_size} "
+            f"crc32={zf.crc32:#010x} flags={zf.flags:#x} name={zf.name!r} short={zf.short_name!r}"
+        )
+        return 0
 
     if args.gen_builtin:
         target = args.output or DEFAULT_BUILTIN_HEADER
@@ -464,17 +868,56 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Generated {target} ({len(BUILTIN_PRESETS)} x {TABLE_BYTES} B)")
         return 0
 
-    if not args.input or not args.output:
-        parser.error("Provide <input.cube> and -o <output.zlut|output.h>, or use --gen-builtin")
+    if args.gen_test_pack is not None:
+        items = generate_test_pack(args.gen_test_pack)
+        for item in items:
+            print(
+                f"  [{item['kind']:5s} S{item['slot']}] {item['rel_path']} "
+                f"({item['size']} B, crc={item['crc32']}, name={item['name']!r}, short={item['short_name']!r})"
+            )
+        print(f"Generated {len(items)} .ZLUT v2 files under {args.gen_test_pack}")
+        return 0
+
+    if not args.input:
+        parser.error("Provide <input.cube> (with -o or --slot), or use --gen-builtin / --gen-test-pack / --inspect")
+
+    kind = args.kind
+    if args.slot is not None:
+        effective_kind = kind or "photo"
+        if effective_kind == "video" and args.slot == 1:
+            parser.error("--slot 1 is reserved for built-in Rec.709 when --kind video; use --slot 2..8")
+        out_path = _resolve_slot_output_path(args.output, args.slot, effective_kind)
+    else:
+        if args.output is None:
+            parser.error("Provide -o <output.zlut|output.h> or --slot <1..8>")
+        out_path = args.output
+        effective_kind = kind
 
     cube = parse_cube_file(args.input)
     table = cube_to_ycbcr17(cube)
-    if args.output.suffix.lower() == ".h":
-        emit_single_c_header(table, args.output, symbol=args.symbol, title=cube.title)
+    title = args.title if args.title is not None else cube.title
+    short_name = args.short_name if args.short_name is not None else derive_short_name(title)
+
+    if effective_kind == "photo":
+        flags = ZLUT_FLAG_PHOTO
+    elif effective_kind == "video":
+        flags = ZLUT_FLAG_VIDEO
     else:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_bytes(pack_zlut(table))
-    print(f"Converted {args.input} ({cube.size}^3 '{cube.title}') -> {args.output} ({len(table)} B table)")
+        flags = ZLUT_FLAG_PHOTO | ZLUT_FLAG_VIDEO
+
+    if out_path.suffix.lower() == ".h":
+        emit_single_c_header(table, out_path, symbol=args.symbol, title=title)
+        print(f"Converted {args.input} ({cube.size}^3 '{title}') -> {out_path} ({len(table)} B C header)")
+    else:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if args.v1:
+            blob = pack_zlut(table)
+            ver_tag = "v1"
+        else:
+            blob = pack_zlut_v2(table, name=title, short_name=short_name, flags=flags)
+            ver_tag = f"v2 name={_sanitize_ascii_str(title, ZLUT_NAME_MAX_CHARS)!r} short={_sanitize_ascii_str(short_name, ZLUT_SHORT_MAX_CHARS)!r}"
+        out_path.write_bytes(blob)
+        print(f"Converted {args.input} ({cube.size}^3 '{cube.title}') -> {out_path} ({len(blob)} B, {ver_tag})")
     return 0
 
 

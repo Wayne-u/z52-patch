@@ -15,15 +15,24 @@
 #define Z52_STATE_RAM_VA          0x0A165F0000ULL
 #define Z52_STATE_RAM_SIZE        0x10000u
 
-/* ---- SNOR-persisted RAM settings word (item 0x0F0B; bits 0..7 stock) ---- */
-#define FW_PERSIST_WORD_VA        0x0A03EA2374ULL
+/* ---- SNOR-persisted RAM settings words (1-byte-in-4-byte; bits 0..7 stock) ---- */
+#define FW_PERSIST_WORD_VA        0x0A03EA2374ULL /* item 0x0F0B */
+#define FW_PERSIST_WORD2_VA       0x0A03EA23C8ULL /* item 0x0F20 (8-slot LUT persistence) */
 
-/* ---- Native Top-Level Menus (Photo 0x01A, Video 0x105, Setup 0x297, Custom 0x3ED) & Sub-page 0x114 ---- */
+/* ---- Native Menus & Domain-Isolated Leaf Sub-pages ---- */
 #define FW_PHOTO_PAGE_VA          0x0A028D0780ULL
+#define FW_SUB_PHOTO_PAGE_VA      0x0A028D3A20ULL /* Photo leaf sub-page 0x0BC */
 #define FW_VIDEO_PAGE_VA          0x0A028C35D0ULL
+#define FW_VFT_PAGE_VA            0x0A028C3990ULL /* Video file type 0x111 */
+#define FW_FSFR_PAGE_VA           0x0A028C3A30ULL /* Frame size/frame rate 0x113 */
+#define FW_SUB_PAGE_VA            0x0A028C3A80ULL /* Video leaf sub-page 0x114 */
+#define FW_CUSTOM_LIST_PAGE_VA    0x0A028BAC50ULL /* Custom Settings a..g 0x18A */
+#define FW_SUB_CUSTOM_PAGE_VA     0x0A028BE4E0ULL /* Custom Settings leaf sub-page 0x23F */
 #define FW_SETUP_PAGE_VA          0x0A028CDBC0ULL
+#define FW_CAMERA_SOUNDS_PAGE_VA  0x0A028CEF20ULL /* Setup -> Camera sounds 0x2D5 */
+#define FW_SUB_SETUP_PAGE_VA      0x0A028CEFC0ULL /* Setup leaf sub-page 0x2D7 */
 #define FW_CUSTOM_PAGE_VA         0x0A028C6230ULL
-#define FW_SUB_PAGE_VA            0x0A028C3A80ULL
+
 #define FW_SUB_ELEMENTS_VA        (FW_SUB_PAGE_VA + 0x08ULL)
 #define FW_SUB_ITEMS_VA           (FW_SUB_PAGE_VA + 0x10ULL)
 #define FW_SUB_EVENTS_VA          (FW_SUB_PAGE_VA + 0x18ULL)
@@ -32,13 +41,30 @@
 #define FW_STOCK_SUB_ELEMENTS     0x43A998D0ULL
 #define FW_STOCK_SUB_ITEMS        0x43A999E0ULL
 #define FW_STOCK_SUB_EVENTS       0x43A99A38ULL
+#define FW_SUB_HDR_CLEAN_LIST     0x80001008ULL   /* Full-height sidebar list layout */
 
 #define FW_STYLE_WORDS_VA         0x0A03423738ULL /* 24 B per text slot, style idx at +16 */
 #define FW_FONT_CACHE_VA          0x0A03425358ULL /* 16 B per font record */
 
 #define FW_MENU_TITLE_WIDGET      0x07FBu
+#define FW_MENU_SUBTITLE_WIDGET   0x06A2u         /* Frame size/frame rate (0x113) subtitle */
 #define FW_MENU_VALUE_WIDGET      0x4B19u
+#define FW_MENU_CHEVRON_WIDGET    0x4B1Au         /* Standard menu row trailing '>' chevron widget */
+#define FW_MENU_BADGE_WIDGET      0x4B1Du         /* Custom Settings (0x18A) row left badge widget */
+#define FW_LANG_EN                1u              /* English language index in 29-lang table */
 #define FW_MENU_REF_LABEL_ID      1268u           /* "Video file type" native font reference */
+#define FW_TEXT_STYLE_TITLE       3u
+#define FW_TEXT_STYLE_LABEL       4u
+#define FW_TEXT_STYLE_VALUE       0x46u           /* Native compact right-aligned row value style */
+
+/* Clean list-page descriptor geometry copied from Video leaf sub-page 0x114
+ * (+0x20: count|x=76|y=58|w=708, +0x28: h=480|x2=76|y2=58|w2=708, +0x30: h2=480).
+ * Required because stock 0x0BC has 0x0 viewport rects and 0x23F/0x2D7 use shifted rects. */
+#define FW_SUB_GEOM_CLEAN_20      0x02C4003A004C0000ULL
+#define FW_SUB_GEOM_CLEAN_28      0x02C4003A004C01E0ULL
+#define FW_SUB_GEOM_CLEAN_30      0x00000000000001E0ULL
+#define FW_PROP_VIDEO_FILE_TYPE   0x06000F06u
+#define FW_PROP_NRAW_TONE_MODE    0x04000F4Cu
 
 /* ---- ISP N-Log colour pipeline (.data) ---- */
 #define FW_DATA_M1_NLOG_VA        0x0A029C68E2ULL /* 9 x int16_t (Q10), row 2 */
@@ -62,6 +88,8 @@
 #define FW_DISP1_BASE             0x15484000ULL
 #define FW_DRAM_BASE              0x0A00000000ULL
 #define FW_DRAM_LIMIT             0x0A80000000ULL
+#define FW_IMG_DRAM_BASE          0x0800000000ULL
+#define FW_IMG_DRAM_LIMIT         0x0A00000000ULL
 
 /* ---- Electronic Shutter Sound PCM (.rodata, DRAM buffers & runtime slots) ---- */
 #define FW_SHUTTER_RODATA_0       0x43E784C8ULL
@@ -106,15 +134,35 @@ extern uint64_t fw_nctg_pc_name(
 /* Native UI / Multi-Menu / Font engine */
 extern uint64_t fw_photo_entry(void *window);
 extern uint64_t fw_photo_refresh(void *window);
+extern uint64_t fw_sub_photo_entry(void *window);
 extern uint64_t fw_video_entry(void *window);
 extern uint64_t fw_video_refresh(void *window);
+extern uint64_t fw_vft_entry(void *window);
+extern uint64_t fw_vft_refresh(void *window);
+extern void     fw_vft_ok(void *nav);
+extern uint64_t fw_fsfr_entry(void *window);
+extern uint64_t fw_fsfr_refresh(void *window);
+extern void     fw_fsfr_ok(void *nav);
+extern uint64_t fw_sub_entry(void *window);
+extern uint64_t fw_custom_list_entry(void *window);
+extern uint64_t fw_custom_list_refresh(void *window);
+extern uint64_t fw_sub_custom_entry(void *window);
 extern uint64_t fw_setup_entry(void *window);
 extern uint64_t fw_setup_refresh(void *window);
+extern uint64_t fw_camera_sounds_entry(void *window);
+extern uint64_t fw_camera_sounds_refresh(void *window);
+extern uint64_t fw_sub_setup_entry(void *window);
 extern uint64_t fw_custom_entry(void *window);
 extern uint64_t fw_custom_refresh(void *window);
-extern uint64_t fw_sub_entry(void *window);
+extern int32_t  fw_row_index(void *window, uint32_t item_id);
+extern void     fw_hide_row(void *window, uint32_t row_idx, uint32_t hide);
+extern uint32_t fw_prop_get(uint32_t prop_id);
+extern void     fw_prop_set(uint32_t prop_id, uint32_t val);
 extern void    *fw_row_value(void *window, uint32_t item, uint32_t widget);
 extern void     fw_text_store(const char *text, uint32_t slot, uint32_t style);
+extern void     fw_widget_clear_text(void *widget);
+extern void     fw_widget_init_dyn_text(void *widget);
+extern void     fw_widget_set_text_mode(void *widget, uint32_t mode, uint32_t id);
 extern void     fw_text_bind(void *widget, uint32_t slot);
 extern void    *fw_widget_find(uint32_t id, void *list);
 extern void     fw_widget_show(void *widget, uint32_t on);
@@ -159,5 +207,12 @@ extern void    *fw_heap_alloc(uint32_t size, uint32_t flags);
 extern void     fw_heap_free(void *ptr);
 extern uint32_t fw_sd_active_slot(void);
 extern uint32_t fw_sd_is_mounted(uint32_t flag, uint8_t *out_mounted);
+extern uint32_t fw_sd_slot_is_mounted(uint32_t slot, uint32_t flag, uint8_t *out_mounted);
+
+/* Resident trampoline original callee symbols (resolved via FW_FUNCS) */
+extern void     fw_jpeg_kick(void);
+extern void     fw_nraw_rate_row(void);
+extern void     fw_og_active_geom(void);
+extern void     fw_og_coded_geom(void);
 
 #endif /* Z52_FW_API_H */

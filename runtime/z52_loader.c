@@ -14,10 +14,14 @@ int z52_menu_register_dynamic(uint32_t target, const void *item) {
     return 0;
 }
 
-/* Optional build-time loader_id symbol (0 = universal if not overridden) */
+/* Build-time patched .rodata loader_id (non-zero in eg2270_loader.bi; 0 = universal if unpatched).
+ * Placed in read-only .rodata and patched by patch.py --build-loader so validate_header() enforces
+ * Z52_LOADER_ST_BAD_ID whenever resident loader symbols shift. */
 #ifndef Z52_LOADER_ID_VALUE
 #define Z52_LOADER_ID_VALUE 0u
 #endif
+__attribute__((used, aligned(4)))
+const volatile uint32_t z52_loader_id_const = Z52_LOADER_ID_VALUE;
 
 /* Probe timing (z52_gate_poll runs at ~140 Hz in LiveView) */
 #define Z52_LOADER_START_TICKS   70u    /* ~0.5 s after boot */
@@ -79,7 +83,7 @@ static void loader_init_ram_if_needed(z52_loader_ram_t *ram) {
 
     ram->api.abi_version        = Z52_LOADER_ABI_VERSION;
     ram->api.struct_size        = (uint32_t)sizeof(z52_loader_api_t);
-    ram->api.loader_id          = Z52_LOADER_ID_VALUE;
+    ram->api.loader_id          = z52_loader_id_const;
     ram->api.hook_slot_count    = Z52_HOOK_SLOT_COUNT;
     ram->api.register_tick      = z52_loader_register_tick;
     ram->api.register_hook      = z52_loader_register_hook;
@@ -172,7 +176,7 @@ int z52_loader_register_hook(uint32_t slot_id, uint32_t stage, z52_hook_cb_t fn)
 int z52_loader_register_menu_item(uint32_t target, const void *item_ptr) {
     z52_loader_ram_t *ram = loader_ram();
     loader_init_ram_if_needed(ram);
-    if (!item_ptr || target > Z52_MENU_TARGET_SETUP) {
+    if (!item_ptr || target >= Z52_MENU_TARGET_COUNT) {
         return -1;
     }
     int rc = z52_menu_register_dynamic(target, item_ptr);
@@ -206,7 +210,8 @@ static uint32_t validate_header(const z52_wl_header_t *hdr, uint32_t total_file_
     if (hdr->abi_version != Z52_LOADER_ABI_VERSION) {
         return Z52_LOADER_ST_BAD_ABI;
     }
-    if (hdr->loader_id != 0u && Z52_LOADER_ID_VALUE != 0u && hdr->loader_id != Z52_LOADER_ID_VALUE) {
+    uint32_t expected_id = z52_loader_id_const;
+    if (hdr->loader_id != 0u && expected_id != 0u && hdr->loader_id != expected_id) {
         return Z52_LOADER_ST_BAD_ID;
     }
     if (hdr->load_va != Z52_WL_LOAD_VA || hdr->data_va != Z52_WL_DATA_VA) {
@@ -229,10 +234,25 @@ static uint32_t validate_header(const z52_wl_header_t *hdr, uint32_t total_file_
     uint64_t expected_sz = (uint64_t)sizeof(z52_wl_header_t)
                          + (uint64_t)hdr->code_size
                          + (uint64_t)hdr->data_size;
-    if ((uint64_t)total_file_size != expected_sz) {
+    if (expected_sz > (uint64_t)Z52_WL_FILE_MAX || (uint64_t)total_file_size != expected_sz) {
         return Z52_LOADER_ST_BAD_HDR;
     }
     return Z52_LOADER_ST_OK;
+}
+
+static int loader_skip_requested(void) {
+    if (z52_fs_exists("Z52\\WL.SKIP")) return 1;
+    if (z52_fs_exists("Z52\\WL~1.SKI")) return 1;
+    if (z52_fs_exists("Z52\\WL.SKI")) return 1;
+    return 0;
+}
+
+static const char *loader_find_patch_path(void) {
+    /* Try exFAT long filename first, then FAT32 8.3 short-filename fallbacks */
+    if (z52_fs_exists("Z52\\WL.PATCH")) return "Z52\\WL.PATCH";
+    if (z52_fs_exists("Z52\\WL~1.PAT")) return "Z52\\WL~1.PAT";
+    if (z52_fs_exists("Z52\\WL.PAT")) return "Z52\\WL.PAT";
+    return NULL;
 }
 
 uint32_t z52_loader_try_load(void) {
@@ -242,16 +262,17 @@ uint32_t z52_loader_try_load(void) {
         return ram->st.last_status;
     }
 
-    /* 1. Safe-mode skip check: A:\Z52\WL.SKIP or B:\Z52\WL.SKIP -> 100% clean stock */
-    if (z52_fs_exists("Z52\\WL.SKIP")) {
+    /* 1. Safe-mode skip check: Z52\WL.SKIP (or FAT32 8.3 fallback) -> 100% clean stock */
+    if (loader_skip_requested()) {
         ram->st.source      = Z52_LOADER_SRC_SKIPPED;
         ram->st.last_status = Z52_LOADER_ST_SKIPPED;
         ram->st.done        = 1u;
         return Z52_LOADER_ST_SKIPPED;
     }
 
-    /* 2. Check if Z52\WL.PATCH exists */
-    if (!z52_fs_exists("Z52\\WL.PATCH")) {
+    /* 2. Locate Z52\WL.PATCH (with FAT32 8.3 fallbacks WL~1.PAT / WL.PAT) */
+    const char *patch_path = loader_find_patch_path();
+    if (!patch_path) {
         ram->st.last_status = Z52_LOADER_ST_NO_FILE;
         ram->st.done        = 1u;
         return Z52_LOADER_ST_NO_FILE;
@@ -259,14 +280,14 @@ uint32_t z52_loader_try_load(void) {
 
     /*
      * 3. Read entire WL.PATCH into the RW alias of cave_primary (0x0A16300000).
-     *    Max combined file size = 64 + 2.5 MB + 384 KB, fits inside the 2.5 MB
-     *    RW alias window when code+data <= 2.5 MB - 64, or header+code in alias.
+     *    Bounded to Z52_WL_FILE_MAX (2.5 MB) so 64 + code_size + data_size never
+     *    reaches Z52_WL_DATA_VA (0x0A16580000) before step 6 copies .data cleanly.
      */
     uintptr_t code_rw = (uintptr_t)Z52_WL_LOAD_VA + (uintptr_t)Z52_WL_VA_TO_RW_OFFSET;
     uint32_t file_len = 0u;
     char drive = 0;
     int32_t rrc = z52_fs_read_file(
-        "Z52\\WL.PATCH", (void *)code_rw, Z52_WL_CODE_MAX, &file_len, &drive);
+        patch_path, (void *)code_rw, Z52_WL_FILE_MAX, &file_len, &drive);
     if (rrc != Z52_FS_OK || file_len < sizeof(z52_wl_header_t)) {
         ram->st.load_errors++;
         ram->st.last_status = (rrc == Z52_FS_ERR_TOO_LARGE)
@@ -395,7 +416,7 @@ void z52_loader_tick(void) {
  * calls the original stock callee, saves x0..x1, dispatches stage=1 (after),
  * reloads x0..x1, and returns cleanly.
  */
-#define Z52_DEFINE_TRAMPOLINE(fn_name, slot_id_str, orig_va_hi, orig_va_lo) \
+#define Z52_DEFINE_TRAMPOLINE(fn_name, slot_id_str, orig_sym)               \
     __attribute__((naked)) void fn_name(void) {                             \
         __asm__ volatile(                                                   \
             "sub sp, sp, #80\n"                                             \
@@ -413,9 +434,7 @@ void z52_loader_tick(void) {
             "ldp x2, x3, [sp, #32]\n"                                       \
             "ldp x4, x5, [sp, #48]\n"                                       \
             "ldp x6, x7, [sp, #64]\n"                                       \
-            "movz x16, #" orig_va_lo "\n"                                   \
-            "movk x16, #" orig_va_hi ", lsl #16\n"                          \
-            "blr x16\n"                                                     \
+            "bl " orig_sym "\n"                                             \
             "stp x0, x1, [sp, #16]\n"                                       \
             "mov w0, #" slot_id_str "\n"                                    \
             "mov w1, #1\n"                                                  \
@@ -428,13 +447,13 @@ void z52_loader_tick(void) {
         );                                                                  \
     }
 
-Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_0, "0", "0x40C0", "0xD800")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_1, "1", "0x40C0", "0xD800")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_0, "2", "0x40D2", "0x18C0")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_1, "3", "0x40D2", "0x18C0")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_2, "4", "0x40D2", "0x18C0")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_3, "5", "0x40D2", "0x18C0")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_0, "6", "0x4103", "0xE994")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_1, "7", "0x4103", "0xE994")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_0,  "8", "0x4103", "0xE934")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_1,  "9", "0x4103", "0xE934")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_0, "0", "fw_jpeg_kick")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_1, "1", "fw_jpeg_kick")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_0, "2", "fw_nraw_rate_row")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_1, "3", "fw_nraw_rate_row")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_2, "4", "fw_nraw_rate_row")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_3, "5", "fw_nraw_rate_row")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_0, "6", "fw_og_active_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_1, "7", "fw_og_active_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_0,  "8", "fw_og_coded_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_1,  "9", "fw_og_coded_geom")

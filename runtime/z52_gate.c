@@ -75,14 +75,6 @@ int z52_feature_enabled(uint32_t feat_bit) {
     return (st->feature_mask & feat_bit) != 0u ? 1 : 0;
 }
 
-int z52_update_should_refuse(void) {
-    volatile z52_gate_state_t *st = z52_gate_state();
-    if (st->magic != Z52_GATE_MAGIC) {
-        return 0;
-    }
-    return st->ever_armed != 0u ? 1 : 0;
-}
-
 /* Steady-state periodic RTOS trampoline (0x41013668 -> fw_periodic_log) */
 __attribute__((section(".text.entry")))
 uint64_t z52_gate_periodic_trampoline(

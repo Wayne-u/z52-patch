@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import struct
 import sys
 from pathlib import Path
 
@@ -31,10 +32,16 @@ from z52patch import PatchBuilder  # noqa: E402
 from z52patch.builder import BuildContext, CaveAllocator, RamAllocator  # noqa: E402
 from z52patch.image import movk, movz  # noqa: E402
 from z52patch.linker import compile_and_link  # noqa: E402
+from z52patch.menu_gen import (  # noqa: E402
+    apply_menu_hooks,
+    generate_menu_tables_header,
+)
 from z52patch.wl_patch import (  # noqa: E402
     LOADER_ABI_VERSION,
     LOADER_HOOK_SLOTS,
     WL_LOAD_VA,
+    RuntimeDataPatcher,
+    SymbolicSymMap,
     build_wl_patch,
     check_loader_reflash_needed,
     compute_loader_abi_hash,
@@ -45,8 +52,6 @@ RUNTIME_DIR = ROOT / "runtime"
 FW_DIR = ROOT / "firmware" / "z52_c120"
 DEFAULT_LOADER_DIR = ROOT / "build" / "loader"
 DEFAULT_SD_DIR = ROOT / "build" / "sd_card"
-
-TARGET_TO_ID = {"photo": 0, "video": 1, "setup": 2}
 
 
 def cmd_list() -> None:
@@ -60,30 +65,13 @@ def cmd_list() -> None:
         print(f"  - {pname:<12} {', '.join(feats)}")
 
 
-def _write_empty_menu_gen_h(path: Path) -> None:
-    path.write_text(
-        "/* Auto-generated empty menu table for minimal flash-once loader. */\n"
-        "#ifndef Z52_MENU_GEN_H\n"
-        "#define Z52_MENU_GEN_H\n\n"
-        "#define Z52_MENU_ITEM_COUNT 0u\n"
-        "#define Z52_MENU_SLOT_FONT_FIRST 280u\n"
-        "#define Z52_MENU_SLOT_FONT_LAST  299u\n"
-        "#define Z52_SLOT_SUB_TITLE       290u\n"
-        "#define Z52_SLOT_SUB_OPT_BASE    291u\n\n"
-        "static const uint32_t z52_menu_sub_elements[1][11] = {{0}};\n"
-        "static const z52_menu_item_desc_t k_z52_menu_items[1] = {{0}};\n\n"
-        "#endif /* Z52_MENU_GEN_H */\n",
-        encoding="utf-8",
-    )
-
-
 def cmd_build_loader(args: argparse.Namespace) -> None:
     out_dir = args.out_dir or DEFAULT_LOADER_DIR
     gen_dir = out_dir / "gen"
     gen_dir.mkdir(parents=True, exist_ok=True)
     eg_name = f"eg2270_0120{args.eg_tag}0.bi"
 
-    print(f"[*] Mode:     Flash-Once Resident Loader (ABI v{LOADER_ABI_VERSION})")
+    print(f"[*] Mode:     Flash-Once Resident Loader (ABI v{LOADER_ABI_VERSION}, 100% menu-agnostic)")
     print(f"[*] Target:   Nikon Z5 II C1.20 ({eg_name})")
     print(f"[*] Cave:     {CAVE_CODE_START:#x}..{WL_LOAD_VA:#x} ({(WL_LOAD_VA - CAVE_CODE_START) // 1024} KB)")
     print(f"[*] Output:   {out_dir}")
@@ -97,22 +85,22 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         "}\n",
         encoding="utf-8",
     )
-    _write_empty_menu_gen_h(gen_dir / "z52_menu_gen.h")
 
+    # Resident loader stays strictly minimal and menu-agnostic: when Z52/WL.PATCH is absent
+    # or Z52/WL.SKIP is present, zero .data tables or menu hooks are modified (100% stock UI).
     sources = [
         RUNTIME_DIR / "z52_gate.c",
         RUNTIME_DIR / "z52_persist.c",
         RUNTIME_DIR / "z52_fs.c",
         RUNTIME_DIR / "z52_loader.c",
         RUNTIME_DIR / "z52_osd.c",
-        RUNTIME_DIR / "z52_menu_kit.c",
         dispatch_c,
     ]
 
     builder = PatchBuilder()
     builder.cave = CaveAllocator(start_va=CAVE_CODE_START, limit_va=WL_LOAD_VA)
 
-    blob, syms, _relocs = compile_and_link(
+    blob_pre, syms, _relocs = compile_and_link(
         sources,
         CAVE_CODE_START,
         WL_LOAD_VA,
@@ -120,6 +108,22 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         external_symbols=FW_FUNCS,
         include_dirs=[gen_dir, RUNTIME_DIR, FW_DIR],
     )
+
+    # Compute deterministic non-zero loader_id from the linked loader binary & ABI, then
+    # patch z52_loader_id_const in .rodata so validate_header() enforces Z52_LOADER_ST_BAD_ID.
+    loader_hash, loader_id = compute_loader_abi_hash(blob_pre)
+    if loader_id == 0:
+        loader_id = 1
+    if "z52_loader_id_const" not in syms:
+        raise RuntimeError("Missing z52_loader_id_const symbol in resident loader")
+    id_off = syms["z52_loader_id_const"] - CAVE_CODE_START
+    if id_off < 0 or id_off + 4 > len(blob_pre):
+        raise RuntimeError(f"z52_loader_id_const offset out of range: {id_off:#x}")
+    if struct.unpack_from("<I", blob_pre, id_off)[0] != 0:
+        raise RuntimeError("Expected z52_loader_id_const to be 0 before build-time patch")
+    blob_ba = bytearray(blob_pre)
+    struct.pack_into("<I", blob_ba, id_off, loader_id)
+    blob = bytes(blob_ba)
 
     cave_va = builder.cave.reserve(len(blob), "resident loader runtime + 10 trampolines", align=64)
     if cave_va != CAVE_CODE_START:
@@ -141,20 +145,7 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
     b_va, b_orig = FW_HOOKS["boot_batt_temp"]
     builder.hook_bl(b_va, b_orig, syms["z52_gate_boot_trampoline"], "loader early boot init")
 
-    # Multi-menu entry/refresh/sub-entry hooks (pass through cleanly when WL.PATCH absent)
-    menu_hooks = [
-        (FW_DATA.PHOTO_ENTRY_PTR_VA,   "fw_photo_entry",   "z52_menu_photo_entry"),
-        (FW_DATA.PHOTO_REFRESH_PTR_VA, "fw_photo_refresh", "z52_menu_photo_refresh"),
-        (FW_DATA.VIDEO_ENTRY_PTR_VA,   "fw_video_entry",   "z52_menu_video_entry"),
-        (FW_DATA.VIDEO_REFRESH_PTR_VA, "fw_video_refresh", "z52_menu_video_refresh"),
-        (FW_DATA.SETUP_ENTRY_PTR_VA,   "fw_setup_entry",   "z52_menu_setup_entry"),
-        (FW_DATA.SETUP_REFRESH_PTR_VA, "fw_setup_refresh", "z52_menu_setup_refresh"),
-        (FW_DATA.SUB_ENTRY_PTR_VA,     "fw_sub_entry",     "z52_menu_sub_entry"),
-    ]
-    for ptr_va, fw_key, hook_sym in menu_hooks:
-        builder.put_u64(ptr_va, syms[hook_sym], f"loader menu hook {hook_sym}", expected=FW_FUNCS[fw_key])
-
-    # Install all 10 fixed resident trampolines
+    # Install all 10 fixed resident trampolines (100% pass-through when WL.PATCH not loaded)
     for slot in LOADER_HOOK_SLOTS:
         builder.hook_bl(
             int(slot["call_va"]),
@@ -163,7 +154,6 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
             f"loader trampoline slot {slot['id']} ({slot['name']})",
         )
 
-    loader_hash, loader_id = compute_loader_abi_hash(blob)
     exported_loader_syms = {
         k: hex(v) for k, v in sorted(syms.items()) if k.startswith("z52_")
     }
@@ -239,11 +229,18 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
     ram_lines = ["/* Auto-generated feature RAM slots for WL.PATCH. */", "#ifndef Z52_RAM_SLOTS_H", "#define Z52_RAM_SLOTS_H", ""]
     for fname, info in ram.slots.items():
         macro = f"Z52_RAM_{fname.upper()}_VA"
-        ram_lines.append(f"#define {macro:<32} {info['va']:#012x}ULL /* {info['size']} B */")
+        sz_macro = f"Z52_RAM_{fname.upper()}_SIZE"
+        ram_lines.append(f"#define {macro:<32} {info['va']:#012x}ULL")
+        ram_lines.append(f"#define {sz_macro:<32} {info['size']:#x}u")
     ram_lines.extend(["", "#endif /* Z52_RAM_SLOTS_H */", ""])
     (gen_dir / "z52_ram_slots.h").write_text("\n".join(ram_lines), encoding="utf-8")
 
-    # Generate feature headers (e.g. log LUT tables from stock firmware image)
+    # Collect declarative menu specs from selected dynamic features
+    menu_specs = []
+    for feat in dyn_features:
+        menu_specs.extend(feat.menu_items())
+
+    # Generate multi-domain menu tables & feature headers sharing ctx.text_slots
     builder = PatchBuilder()
     ctx = BuildContext(
         builder=builder,
@@ -251,13 +248,38 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
         enabled_features=tuple(f.name for f in dyn_features),
         ram_slots=dict(ram.slots),
     )
+    if menu_specs:
+        ctx.menu_items = generate_menu_tables_header(
+            builder.img,
+            menu_specs,
+            gen_dir / "z52_menu_gen.h",
+            slot_allocator=ctx.text_slots,
+        )
     for feat in dyn_features:
         feat.generate_headers(ctx)
 
-    # Map HookSpec call sites to resident LOADER_HOOK_SLOTS
+    # Record verified runtime .data hooks (menus + feature apply_hooks) via RuntimeDataPatcher
+    recorder = RuntimeDataPatcher(builder.img)
+    rec_ctx = BuildContext(
+        builder=recorder,  # type: ignore[arg-type]
+        gen_dir=gen_dir,
+        enabled_features=ctx.enabled_features,
+        ram_slots=ctx.ram_slots,
+        text_slots=ctx.text_slots,
+        menu_items=ctx.menu_items,
+        symbols=SymbolicSymMap(),
+    )
+    if menu_specs:
+        apply_menu_hooks(recorder, rec_ctx, menu_specs)  # type: ignore[arg-type]
+    for feat in dyn_features:
+        feat.apply_hooks(rec_ctx)
+
+    # Map HookSpec call sites to resident LOADER_HOOK_SLOTS (validating orig_callee & sorting by priority)
     slot_by_va = {int(s["call_va"]): s for s in LOADER_HOOK_SLOTS}
     used_slots: list[str] = []
-    hook_regs: list[tuple[int, int, str]] = []
+    hook_entries: list[tuple[int, int, int, int, str]] = []  # (slot_id, stage_id, priority, order_idx, fn)
+    slot_stage_counts: dict[tuple[int, int], int] = {}
+    order_idx = 0
     for feat in dyn_features:
         for hs in feat.hooks():
             if hs.target_va not in slot_by_va:
@@ -266,15 +288,32 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
                     "add a fixed trampoline to the resident loader and reflash."
                 )
             slot = slot_by_va[hs.target_va]
+            expected_callee = int(slot["orig_callee"])
+            if hs.orig_callee != expected_callee:
+                raise SystemExit(
+                    f"Feature '{feat.name}' HookSpec at {hs.target_va:#x} has orig_callee "
+                    f"{hs.orig_callee:#x}, but loader trampoline '{slot['name']}' expects {expected_callee:#x}."
+                )
             sname = str(slot["name"])
             if sname not in used_slots:
                 used_slots.append(sname)
+            sid = int(slot["id"])
             stage_id = 0 if hs.stage == "before" else 1
-            hook_regs.append((int(slot["id"]), stage_id, hs.fn))
+            key = (sid, stage_id)
+            slot_stage_counts[key] = slot_stage_counts.get(key, 0) + 1
+            if slot_stage_counts[key] > 4:
+                raise SystemExit(
+                    f"Loader trampoline slot '{sname}' stage={hs.stage} exceeded Z52_LOADER_MAX_SUBS (4)."
+                )
+            hook_entries.append((sid, stage_id, hs.priority, order_idx, hs.fn))
+            order_idx += 1
+
+    hook_entries.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+    hook_regs: list[tuple[int, int, str]] = [(sid, st, fn) for sid, st, _prio, _ord, fn in hook_entries]
 
     # Generate gen/z52_wl_entry.c with wl_patch_init(const z52_loader_api_t *api)
     entry_lines = [
-        "/* Auto-generated WL.PATCH entry point (registers ticks, hooks, menus dynamically). */",
+        "/* Auto-generated WL.PATCH entry point (registers ticks, hooks, and runtime .data tables). */",
         '#include "z52_loader_api.h"',
         '#include "z52_menu_kit.h"',
         "",
@@ -289,24 +328,7 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
         if hfn not in seen_hooks:
             seen_hooks.add(hfn)
             entry_lines.append(f"extern void {hfn}(uint64_t *regs);")
-
-    menu_specs = []
-    for feat in dyn_features:
-        for ms in feat.menu_items():
-            menu_specs.append(ms)
-            entry_lines.append(f"extern uint32_t {ms.get_fn}(void);")
-            entry_lines.append(f"extern void {ms.pick_fn}(uint32_t idx);")
-
-    entry_lines.append("")
-    for idx, ms in enumerate(menu_specs):
-        opts = ", ".join(json.dumps(o) for o in ms.options)
-        entry_lines.append(f"static const char *const k_wl_opts_{idx}[] = {{ {opts} }};")
-        kind_val = "Z52_MENU_KIND_TOGGLE" if ms.kind == "toggle" else "Z52_MENU_KIND_CHOICE"
-        entry_lines.append(
-            f"static const z52_menu_item_t k_wl_item_{idx} = {{ "
-            f"{json.dumps(ms.title)}, k_wl_opts_{idx}, {len(ms.options)}u, "
-            f"{kind_val}, {ms.get_fn}, {ms.pick_fn} }};"
-        )
+    entry_lines.extend(recorder.emit_c_decls())
 
     entry_lines.extend([
         "",
@@ -318,9 +340,10 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
         entry_lines.append(f"    if (api->register_tick({tfn}) != 0) return -2;")
     for sid, stage_id, hfn in hook_regs:
         entry_lines.append(f"    if (api->register_hook({sid}u, {stage_id}u, {hfn}) != 0) return -3;")
-    for idx, ms in enumerate(menu_specs):
-        tid = TARGET_TO_ID.get(ms.target, 1)
-        entry_lines.append(f"    (void)api->register_menu_item({tid}u, &k_wl_item_{idx});")
+    # Apply .data patches LAST so any earlier registration failure leaves stock .data untouched
+    entry_lines.extend(recorder.emit_c_apply_stmts())
+    if menu_specs:
+        entry_lines.append("    z52_menu_refresh_all_texts();")
     entry_lines.extend([
         "    return 0;",
         "}",
@@ -329,9 +352,11 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
     entry_c = gen_dir / "z52_wl_entry.c"
     entry_c.write_text("\n".join(entry_lines), encoding="utf-8")
 
-    # Collect unique C sources (exclude runtime files already resident in loader)
-    resident_names = {"z52_gate.c", "z52_persist.c", "z52_fs.c", "z52_loader.c", "z52_osd.c", "z52_menu_kit.c"}
+    # Collect unique C sources (z52_menu_kit.c lives inside WL.PATCH so loader stays menu-agnostic!)
+    resident_names = {"z52_gate.c", "z52_persist.c", "z52_fs.c", "z52_loader.c", "z52_osd.c"}
     c_sources: list[Path] = [entry_c]
+    if menu_specs:
+        c_sources.append(RUNTIME_DIR / "z52_menu_kit.c")
     inc_dirs: list[Path] = [gen_dir, RUNTIME_DIR, FW_DIR]
     for feat in dyn_features:
         for src in feat.c_sources:
@@ -370,7 +395,10 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
     print(f"    Header:   magic={hdr.magic.decode()} abi=v{hdr.abi_version} loader_id={hdr.loader_id:#010x}")
     print(f"    Layout:   load_va={hdr.load_va:#x} entry_va={hdr.entry_va:#x} data_va={hdr.data_va:#x}")
     print(f"    Sizes:    code={hdr.code_size}B data={hdr.data_size}B bss={hdr.bss_size}B crc32={hdr.crc32:#010x}")
-    print(f"    Dynamic:  {len(tick_fns)} ticks, {len(hook_regs)} hooks, {min(len(menu_specs), 4)}/{len(menu_specs)} menus")
+    print(
+        f"    Dynamic:  {len(tick_fns)} ticks, {len(hook_regs)} hooks, "
+        f"{len(menu_specs)} menus, {len(recorder.ops)} runtime .data patches"
+    )
     print(f"\n{banner}")
     if reflash_needed and not loader_manifest_path.exists():
         print("    Tip: run `python3 patch.py --build-loader` first to generate build/loader/loader_manifest.json.")

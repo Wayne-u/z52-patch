@@ -1,38 +1,5 @@
 #include "z52_persist.h"
 
-static uint32_t z52_crc8_16(uint32_t payload) {
-    uint32_t crc = 0u;
-    for (uint32_t i = 0u; i < 2u; i++) {
-        crc ^= (payload >> (i * 8u)) & 0xFFu;
-        for (uint32_t b = 0u; b < 8u; b++) {
-            crc = ((crc << 1u) ^ ((crc & 0x80u) ? 0x07u : 0u)) & 0xFFu;
-        }
-    }
-    return crc;
-}
-
-static int z52_persist_decode_word(uint32_t word, uint16_t *out_payload) {
-    if ((word >> 8u) == 0u) {
-        return 0; /* Factory empty */
-    }
-    uint32_t payload = (word >> 8u) & 0xFFFFu;
-    uint32_t chk     = (word >> 24u) & 0xFFu;
-    if ((payload & Z52_PERSIST_MAGIC_MASK) != Z52_PERSIST_MAGIC_VAL) {
-        return 0;
-    }
-    if (z52_crc8_16(payload) != chk) {
-        return 0;
-    }
-    *out_payload = (uint16_t)payload;
-    return 1;
-}
-
-static uint32_t z52_persist_encode_word(uint32_t old_word, uint16_t payload) {
-    uint32_t p   = ((uint32_t)payload & ~Z52_PERSIST_MAGIC_MASK) | Z52_PERSIST_MAGIC_VAL;
-    uint32_t chk = z52_crc8_16(p);
-    return (old_word & 0xFFu) | (p << 8u) | (chk << 24u);
-}
-
 int z52_persist_read_raw(uint16_t *out_payload) {
     uint32_t word = *(volatile const uint32_t *)(uintptr_t)FW_PERSIST_WORD_VA;
     uint16_t payload = 0u;

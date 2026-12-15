@@ -49,9 +49,10 @@
 #define Z52_DATA_NRAW_FX_COUNT     3u  /* 30p, 25p, 24p */
 
 /* Verified NCTG .data function pointer slots */
-#define Z52_NCTG_HEIGHT_PTR_VA     0x0A02987CF0ULL  /* stock 0x406DB594 */
-#define Z52_NCTG_PROXY_PTR_VA      0x0A02988070ULL  /* stock 0x406DB9D4 */
-#define Z52_NCTG_CROP_PTR_VA       0x0A02988670ULL  /* stock 0x406DC2AC */
+#define Z52_NCTG_WIDTH_PTR_VA      0x0A02987CB0ULL  /* stock 0x406DB514 -> writes [a1 + 0xA4] */
+#define Z52_NCTG_HEIGHT_PTR_VA     0x0A02987CF0ULL  /* stock 0x406DB594 -> writes [a1 + 0xA6] */
+#define Z52_NCTG_PROXY_PTR_VA      0x0A02988070ULL  /* stock 0x406DB9D4 -> writes [a1 + 0x102..0x104] */
+#define Z52_NCTG_CROP_PTR_VA       0x0A02988670ULL  /* stock 0x406DC2AC -> writes [a1 + 0x336..0x344] */
 
 /* 24-byte N-RAW rate row in .rodata (0x42984980..0x42984AD0) */
 typedef struct z52_nraw_rate_row {
@@ -90,10 +91,17 @@ typedef struct z52_nraw_opengate_state {
     uint64_t stock_nctg_proxy_fn;  /* +0x58: saved 0x406DB9D4 */
     uint64_t stock_nctg_crop_fn;   /* +0x60: saved 0x406DC2AC */
     uint16_t stock_mode_dims[6];   /* +0x68: saved 3x (h, w) from 0x0A02996190..0x0A029961A0 */
-    uint32_t _reserved[3];         /* +0x74..+0x7F */
+    uint32_t cached_nraw_tone;     /* +0x74: synced tone mode between 0x04000F4C and 0x04000F4D */
+    uint32_t vft_entry_cnt;        /* +0x78: Video file type (0x111) entry counter */
+    uint32_t fsfr_entry_cnt;       /* +0x7C: Frame size/frame rate (0x113) entry counter */
+    uint64_t stock_nctg_width_fn;  /* +0x80: saved 0x406DB514 */
+    uint64_t saved_rate_row_ptr;   /* +0x88: pre-call x1 (out_row) captured by rate_row before-hook */
+    uint64_t saved_active_geom_ptr;/* +0x90: pre-call x1 (out_wh[2]) captured by active_geom before-hook */
+    uint64_t saved_coded_geom_ptr; /* +0x98: pre-call x1 (out_wh[2]) captured by coded_geom before-hook */
+    uint64_t _reserved[4];         /* +0xA0..+0xBF: padded to 192 bytes (64-byte aligned) */
 } z52_nraw_opengate_state_t;
 
-_Static_assert(sizeof(z52_nraw_opengate_state_t) == 128u, "z52_nraw_opengate_state_t must be 128 bytes");
+_Static_assert(sizeof(z52_nraw_opengate_state_t) == 192u, "z52_nraw_opengate_state_t must be 192 bytes");
 #ifdef Z52_RAM_NRAW_OPENGATE_SIZE
 _Static_assert(sizeof(z52_nraw_opengate_state_t) <= Z52_RAM_NRAW_OPENGATE_SIZE,
                "z52_nraw_opengate_state_t exceeds allocated RAM slot");
@@ -113,9 +121,20 @@ void     z52_nraw_quality_menu_pick(uint32_t mode);
 uint32_t z52_nraw_format_menu_get(void);
 void     z52_nraw_format_menu_pick(uint32_t mode);
 
-/* Shared HookSpec callbacks (stage="after") */
+/* Native Video file type (0x111) & Frame size/frame rate (0x113) integration */
+uint64_t z52_vft_entry(void *window);
+uint64_t z52_vft_refresh(void *window);
+void     z52_vft_pick_nraw_16_9(void *nav);
+void     z52_vft_pick_nraw_3_2(void *nav);
+uint64_t z52_fsfr_entry(void *window);
+void     z52_fsfr_pick_nraw(void *nav);
+
+/* Shared HookSpec callbacks (stage="before" captures x1 out-ptr; stage="after" patches output) */
+void     z52_nraw_rate_row_before(uint64_t *regs);
 void     z52_nraw_rate_row_after(uint64_t *regs);
+void     z52_og_active_geom_before(uint64_t *regs);
 void     z52_og_active_geom_after(uint64_t *regs);
+void     z52_og_coded_geom_before(uint64_t *regs);
 void     z52_og_coded_geom_after(uint64_t *regs);
 
 #endif /* Z52_FEAT_NRAW_OPENGATE_H */

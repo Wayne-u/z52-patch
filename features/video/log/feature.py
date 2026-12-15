@@ -25,11 +25,17 @@ class LogFeature(Feature):
         return [
             MenuItemSpec(
                 id="log",
-                title="Log type",
-                options=("N-Log", "S-Log3", "Log3G10"),
+                title="Log settings",
+                options=(
+                    "N-Log / BT.2020",
+                    "S-Log3 / S-Gamut3.Cine",
+                    "Log3G10 / REDWideGamutRGB",
+                ),
+                short_options=("N-Log", "S-Log3", "Log3G"),
                 get_fn="z52_log_menu_get",
                 pick_fn="z52_log_menu_pick",
-                after_stock_row=9,
+                after_stock_row=7,
+                target="video",
             )
         ]
 

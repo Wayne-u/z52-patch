@@ -23,12 +23,13 @@ class FalseColorFeature(Feature):
             MenuItemSpec(
                 id="false_color",
                 title="False color",
-                options=("OFF", "ARRI IRE", "SmallHD"),
+                options=("OFF", "ARRI IRE", "SmallHD IRE"),
+                short_options=("OFF", "ARRI", "SmHD"),
                 get_fn="z52_false_color_menu_get",
                 pick_fn="z52_false_color_menu_pick",
-                after_stock_row=50,
+                after_stock_row=84,
                 kind="choice",
                 category="display",
-                target="setup",
+                target="custom",
             )
         ]

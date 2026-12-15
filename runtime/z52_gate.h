@@ -43,6 +43,5 @@ void z52_gate_poll(void);
 void z52_gate_arm_from_menu(void);
 int  z52_is_armed(void);
 int  z52_feature_enabled(uint32_t feat_bit);
-int  z52_update_should_refuse(void);
 
 #endif /* Z52_GATE_H */

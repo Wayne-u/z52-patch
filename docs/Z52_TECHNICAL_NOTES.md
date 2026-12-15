@@ -9,7 +9,7 @@
 官方固件 `Z5_2_0120.bin`（`108,716,229` 字节，SHA-256 `96fa8c2d735864c4c612dee498818f2e3b6911458b13ad55befcfe9ffdf35af9`）采用两层保护：
 
 1. **外层头（`0x000..0x25F`，608 字节）**：
-   - `0x240`（offset `576`）起 20 字节为 **加盐 SHA-1**：`SHA1(salt_8b + body)`（`body` 为 `0x260` 起全部密文）。
+   - `0x240`（offset `576`）起 20 字节为 **加盐 SHA-1**：`SHA1(body + salt_8b)`（`body` 为 `0x260` 起全部密文，见 `z52patch/package.py`）。
    - `keys_backup/z52_sha1_salt_8b.bin` 存放从实机提取的 8 字节外层盐。
 2. **密文体（`0x260..EOF`，`108,715,621` 字节）**：
    - 使用 **AES-256-CTR** 加密（48 字节密钥材料：`32B key + 16B IV`，存放在 `keys_backup/z52_aes_48b.bin`）。
@@ -31,7 +31,7 @@
 | `cave_primary` | `0x774000` | `0x408D4000..0x40C00000` | `3,325,952` B (~3.17 MB) | 首选全零代码洞 |
 | `cave_secondary` | `0x1117000` | `0x41277000..0x41601000` | `3,710,976` B (~3.54 MB) | 备用全零代码洞 |
 | `.rodata` | `0x14E7000` | `0x41647000` | `0x33432E0` | 常量、LUT、29 语言 UTF-16LE 字符串表 |
-| `.data` | `0x482B000` | `0x0A02808000` | `0x40B975` | 初始化全局数据段（VA-文件偏移差 `0x9FDFFD000`） |
+| `.data` | `0x482B000` | `0x0A02808000` | `0x40B975` | 初始化全局数据段（VA-文件偏移差 `0x9FDFDD000`） |
 
 ### 关键注意：`.text` 加载器拷贝边界
 - 位置：`VA 0x41158498`（文件偏移 `0xFF8498`），原指令为：
@@ -39,7 +39,9 @@
   movz x8, #0x3458           ; 08 8b 86 d2
   movk x8, #0x408d, lsl #16  ; a8 11 a8 f2  -> 0x408D3458
   ```
-- **凡是向 `cave_primary` (`0x408D4000..0x40C00000`) 注入代码，必须同步把此处扩展到 `0x40C00000`**（`movz(8, 0x0000) + movk(8, 0x40C0, 16)`），否则实机冷启动拷贝 `.text` 时不会复制代码洞。
+- **凡是向 `cave_primary` 注入代码，必须同步扩展此处拷贝边界**（否则实机冷启动不会复制代码洞）：
+  - **一体化静态构建（`--preset` / `--features`）**：代码上限 `CAVE_CODE_LIMIT = 0x40B80000`，拷贝边界设为 **`CAVE_COPY_END = 0x40BF0000`**（`movz(8, 0x0000) + movk(8, 0x40BF, 16)`），既完整覆盖补丁代码并对尾部 `0x0A165A0000..0x0A165DFFFF` 256 KB 共享 LUT 池做冷启动清零，又绝不覆写末尾 64 KB RW 状态页（`0x40BF0000..0x40BFFFFF` ↔ `0x0A165F0000..0x0A165FFFFF`）。
+  - **刷一次加载器（`--build-loader`）**：常驻加载器位于 `0x408D4000..0x408FFFFF`（176 KB），拷贝边界设为 **`0x40900000`**，将 `0x40900000..0x40B7FFFF`（2.5 MB）留给 `WL.PATCH` 运行期通过 Dual-View W^X 别名加载。
 
 ---
 
@@ -95,16 +97,25 @@
 
 ## 5. Z5 II 相对 Z6 III 的 QEMU 硬件差异（`nikon-z52` 分支）
 
-所有改动已保存在 `qemu/z52_qemu_overlay.patch`（基于上游 `0c19869` 的 4 个提交）：
+所有改动已保存在 `qemu/z52_qemu_overlay.patch`（基于上游 `0c19869` 的 5 个提交）：
 
 1. **EXPEED 初始页表 DRAM 映射 (`nikon-z63.c`)**：Z5 II 固件启动前要求在物理地址预置三段映射：`0x40200000+0xa00000 -> 0xa15c00000`、`0x40c00000+0xa00000 -> 0xa16600000`、`0x40168000+0x26000 -> 0xa17000000`。
 2. **双 SD 卡槽 (`nikon-z63.c`)**：Z5 II 两个卡槽均为 SD（无 CFexpress），额外映射 `z52_sd2_region` / `z52_sd2_phy`，`Z63_TOP_SIZE = 0x400`。
 3. **EXPEED `GENADC` (`nikon-z63.c`)**：`0x0e002010..0x0e00201c` 返回中值 `0x200`（约 `24.9°C`）。
-4. **真实 MCU (`ex2270_010000.bi`) 握手、快门与采集同步引脚**：
+4. **真实 MCU (`ex2270_010000.bi`) 握手、快门、电池/USB-PD 引脚与校准扇区**：
    - Z5 II 的 `TX_READY` (`EXPEED port 3 bit 2`) 是 **`PB14`**（Z6 III 为 `PB12`）！
    - 标准连线参数：`mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+G8=a3:12+D7=a3:7`（其中 `PG8=a3:12` / `PD7=a3:7` 为快门/采集同步线，消除照相↔视频切换时的 `Err`；**切勿**连接 `F4=a3:12`，因为 `GPIOF` 是按键矩阵）。
+   - **电池与 USB-PD 输入引脚差异**（标准参数 `mcu-pins=D13=1:G7=1:E9=1:C2=0`，已写入 `qemu/run_z52.sh`）：
+     - 电池单总线数据脚：Z6 III 为 `PD13`，Z5 II 为 **`PG7`**（`0x08025950` 轮询，空闲上拉为 `1`，需 `G7=1`）。
+     - USB-C VBUS 检测脚：**`PE9`**（`0x08026088` -> `0x08026a5c`，低有效：`0`=插入线缆、`1`=未插线；默认悬空读 `0` 会误判插线，需 `E9=1`）。
+     - USB-PD 检测脚：**`PC2`**（`0x0802e0c0` -> `0x080255fe`，因 `GPIOC PUPDR` 片内上拉默认读 `1`，未插线需拉低 `C2=0`）。
+     - 另测得 `PC5`（`0x0802605c`，低有效，初始化阶段读取一次）。
    - 快门马达使能引脚 (`nikon-z63-stm32.h`)：Z6 III 为 `PA11`，Z5 II 为 **`PD0`**，仿真同时兼容两者。
-   - STM32 `I2C1` 新增设备地址 `0x18`（`nikon-z63-stm32.h`）。
+   - STM32 `I2C1` 设备地址（`nikon-z63-stm32.h`）：新增 `0x18`（8-bit `0x30`，实为 Z5 II **USB-PD 控制器**，`0x0802ef7a` 读取 `reg 0xa8/0xa9` 协商电压/电流），`0x69` 为充电管理芯片，`0x32` 为 RTC。
+   - **STM32 Flash Sector 2 工厂校准防抖默认填充 (`z63_stm32_flash_cal_fixup`)**：
+     - 官方升级包中的 `ex2270_010000.bi` 将工厂校准扇区 `0x08004000..0x0801FFFF` 填为全 `0x00`（实机升级不会擦写该区，保留产线校准值）。
+     - 校准解析函数 `0x08024258` 对多数参数做了 `> MAX` 回退默认值的检查（按擦除态 `0xFF` 设计），但 `PE9 / PC2` 轮询间隔与防抖次数（Sector 2 偏移 `0x8120 / 0x8124 / 0x8178 / 0x817C`，拷入 `0x20019f0c+68..71`）无上限回退，全 `0x00` 会使 `count < 0` 恒假，导致 `BatPd` 每毫秒翻转状态、以 ~800 Hz 狂读 `I2C1 0x18` / 写 `0x69` 并刷屏 `family 4 route 2 kind 10`（淹没 SPI4 与 `BatSvMMB` 邮箱，偶发丢弃 `family 4 kind 3`）。
+     - QEMU 在 MCU 首次写 `RCC` 时检测 Z5 II 特征（`0x08024346`）且 `0x08008000..0x080081FF` 全零时，自动在内存 Flash 填入 `10 ms / 3 ticks`，**无需修改原固件文件**。
 5. **机身按键矩阵与照相/视频拨杆 (`nikon-z63-mcukeys.h`)**：
    - Z6 III 使用 `FMPI2C1` (`0x22`/`0x23`) IO 扩展器；Z5 II 使用 **`GPIOF` 5×6 按键矩阵**（`PF2..PF6` 5 列低有效扫描，`PF7..PF12` 行上拉输入）。
    - **照相/视频拨杆**位于矩阵 `(row 3, col 0)`（映射至 `family 2 kind 1` 报告字节 `0x57`：`0=Photo`、`1=Video`）；交互窗口按 **`V`** 键切换，QMP 通过 `qom-set /machine mcu-keys "lever=video|photo"` 控制，并导出 `z52_lever_video`。
@@ -121,6 +132,10 @@
 8. **`SENSOR-IF` 与日志插件**：
    - `nikon-z63-sensorif.h` 补充 Z5 II 的 `0x004c / 0x0058 / 0x005c` ACK 偏移。
    - `z63-tools/plugins/z63log.c` 默认日志钩子更新为 Z5 II 的 `0x40c069b0`、`0x40c06cfc` 和 `0x40e9e8c0`。
+9. **MTTCG 启动稳定性与 GUI 按键响应优化**：
+   - **SPI4 原子帧快照 (`nikon-z63.c`, `nikon-z63-stm32.h`)**：`z63_mcu_link_pump()` 对 8-bit 256B MCU->EXPEED TX 帧在 word 0 原子快照并校验 `arm_seq`，要求 MCU DMA 就绪后才打时钟，同时在 `SPI_CR2` 开启 DMA 时主动踢发，消除 MTTCG 下半帧撕裂（`sum BAD`）和看门狗触发的 `SYSRESETREQ`。
+   - **GUI 短按防漏检 (`nikon-z63-mcukeys.h`)**：为交互窗口键盘事件增加 `130 ms` 虚拟时间最小保持定时器与自动重复防抖，匹配 GPIOF 5×6 矩阵 ~70–90 ms 消抖窗口（20–50 ms 快按 100% 识别；QMP `mcu-keys` 脚本接口不受影响）。
+   - **降噪与渲染减负 (`nikon-z63-z9lab.c`, `nikon-z63-scanout.h`, `stm32f2xx_timer.c`)**：15 处每帧高频 `z9lab` stderr 日志默认关闭（设 `Z52_Z9LAB_VERBOSE=1` 可按需恢复）；`scanout` 静态画面跳过重复 `dpy_gfx_update_full()`；`tim10` 缓存对象指针避免每次重装堆分配。
 
 ---
 
@@ -134,16 +149,23 @@
 
 ## 7. `z52_gate` 运行时安全门控基础设施
 
-- **代码洞划分 (`z52patch/builder.py`)**：
-  - `0x408D4000..0x40BEFFFF`（3.1 MB）：只读可执行代码与常量区，由 `CaveAllocator` 顺序对齐分配。
-  - `0x40BF0000..0x40BFFFFF`（64 KB）：保留零区，其在 EXPEED 7 线性 DRAM 恒等映射中的可读写别名 **`0x0A165F0000..0x0A165FFFFF`** 作为补丁运行时共享状态 RAM。
-  - `0x41158498` `.text` 加载器拷贝边界扩展到 **`0x40BF0000`**（而非 `0x40C00000`），确保冷启动拷贝覆盖全部补丁代码但绝不覆写末尾 64 KB RW 状态页。
+- **代码洞与 RW 别名划分 (`z52patch/builder.py`, `firmware/z52_c120/symbols.py`)**：
+  - `0x408D4000..0x40B7FFFF`（2.67 MB，上限 `CAVE_CODE_LIMIT = 0x40B80000`）：只读可执行代码与常量区，由 `CaveAllocator` 顺序对齐分配（加载器模式下前 176 KB 为常驻加载器，后 2.5 MB `0x40900000..0x40B7FFFF` 为 `WL.PATCH` 双视图 ROX 映射）。
+  - `0x0A16580000..0x0A1659FFFF`（128 KB）：`WL.PATCH` `.data`/`.bss` 安全区（`WL_DATA_SAFE_LIMIT = 0x20000`）。
+  - `0x0A165A0000..0x0A165DFFFF`（256 KB）：零堆共享 DRAM LUT 池（Photo Slots 1..8 + Video Slots 2..8 + 16 KB 读缓存与原子锁 `0x0A165DFFFC`）。
+  - `0x0A165E0000..0x0A165EFFFF`（64 KB）：QEMU 虚拟 SD 邮箱区（`0x0A165E0000` `QSD1` 单文件邮箱；顶端 4 KB `0x0A165EF000` `QSD2` 多文件 VFS 目录）。
+  - `0x40BF0000..0x40BFFFFF`（64 KB）：保留零区，其可读写别名 **`0x0A165F0000..0x0A165FFFFF`** 作为共享状态 RAM（其中前 60 KB 由 `z52_core_ram_t` + `RamAllocator` 分配，**顶端 4 KB `0x0A165FF000..0x0A165FFFFF` 强制保留给 `LOADER_RAM_VA`**）。
+  - `0x41158498` `.text` 加载器拷贝边界：静态构建扩展到 **`0x40BF0000`**（加载器构建扩展到 **`0x40900000`**），确保冷启动拷贝覆盖全部代码但绝不覆写末尾 64 KB RW 状态页。
+- **双字 SNOR 持久化 (`runtime/z52_persist.h`)**：
+  - Word 1 (`item 0x0F0B`, `0x0A03EA2374`)：存储 `false_color`、`shutter_sound`、`nraw_opengate`、`log` 与旧版 LUT 迁移位；
+  - Word 2 (`item 0x0F20`, `0x0A03EA23C8`)：以 `static inline` 实现（无需重刷加载器），存储 4-bit `photo_lut` (`0..8`) 与 4-bit `log_lut` (`0..8`)，均保留原厂低 8 位并带 `0xA000` 魔数与 CRC-8 校验。
 - **状态机与挂载点 (`runtime/z52_gate.h`, `runtime/z52_gate.c`)**：
   - `0x41013668`（`BL 0x40F11720`）：稳态周期 RTOS 心跳轮询点（Live View 期间 ~140 Hz 稳定运行）。
   - `0x40E86A04`（`BL 0x40C8F574`）：早期启动初始化点。
-  - 默认处于 `Z52_STATE_INERT (0)`（100% 等同原厂行为）；通过 `z52_is_armed()` / `z52_feature_enabled(bit)` 门控所有后续功能模块；`ever_armed` 锁存位用于激活后拒绝固件升级。
-  - 构建与 QEMU 实测：`python3 patch.py --preset base` / `python3 patch.py --preset default` 与 `python3 tools/z52_ctl.py [status|arm|disarm|persist-status|menu-status|log-status]`。
+  - 默认处于 `Z52_STATE_INERT (0)`（100% 等同原厂行为）；通过 `z52_is_armed()` / `z52_feature_enabled(bit)` 门控所有后续功能模块；`ever_armed` 为运行时已激活诊断锁存位（注：固件升级拒否钩子未接入实机更新器，切勿在补丁激活态直接执行官方升级，应先移除 `WL.PATCH` 或放置 `WL.SKIP`）。
+  - 构建与 QEMU 实测：`python3 patch.py --preset full` / `--build-loader` + `--build-patch` 与 `python3 tools/z52_ctl.py [status|arm|disarm|persist-status|menu-status|vfs-stage|lut-status|log-lut-status|nraw-status|loader-status]`。
 - **排障速查**：
-  - **QEMU 偶发未出画面**：真实 MCU 握手存在轻微时序抖动（偶发跳过 `family 4 kind 3`），重新运行 `./qemu/run_z52.sh` 即可；查看 `~/z52-qemu-build/run_z52/z52_run.log` 中是否出现 `Z63_SCANOUT: direct input (live view)`。
+  - **QEMU 运行 ~60 秒后自动退出（日志见 `family 1 route 3 kind 6` 第 5 字节 `01` 及 `Z63_POWER`）**：这是相机**自动待机定时器**超时休眠触发的正常关机；在相机菜单 **自定义设定 → c3 电源关闭延迟 → 待机定时器** 设为 **无限制** 即可（会持久化到 `snor_run.bin`）。
+  - **QEMU 稳定性与显示后端**：已通过上述 Sector 2 防抖填充 + `mcu-pins=D13=1:G7=1:E9=1:C2=0` + SPI4 原子帧快照解决启动抖动（默认 MTTCG 实测 10/10 稳定启动；**切勿**改用单线程 TCG `-accel tcg,thread=single`）。WSLg 下如觉得 GTK 窗口响应偏慢，可在 `./qemu/run_z52.sh` 后附加 `-display sdl`。
   - **实时取景只有彩条没有 HUD 图标**：启动后默认处于无 HUD 视图或未唤醒状态，使用 `--wake-hud` 或通过 QMP 脉冲 `F8/F9/F10` 即可点亮完整拍摄 HUD。
   - **`clang` 找不到**：在 WSL 中安装 `sudo apt-get install -y clang`；`z52patch/linker.py` 自动调用 `clang --target=aarch64-none-elf`。

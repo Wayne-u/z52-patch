@@ -91,6 +91,7 @@ rm -f "$RUN_DIR/frame.ppm" "$RUN_DIR/qmp.sock" "$RUN_DIR/z52_run.log" "$RUN_DIR/
 
 MACHINE="nikon-z63,snor-user=$RUN_DIR/snor_run.bin,nand=$RUN_DIR/nand_run.img"
 MACHINE+=",mcu-image=$MCU,mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+G8=a3:12+D7=a3:7"
+MACHINE+=",mcu-pins=D13=1:G7=1:E9=1:C2=0"
 MACHINE+=",z9-capture=on,z9-capture-raw=$RAW_FILE"
 MACHINE+=",gfx-skip-unmodelled=on,sio-sink=9:8:7:5"
 

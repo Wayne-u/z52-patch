@@ -73,6 +73,48 @@ static inline volatile z52_qemu_sd_mailbox_t *z52_qemu_sd_mailbox(void) {
     return (volatile z52_qemu_sd_mailbox_t *)(uintptr_t)Z52_QEMU_STAGING_VA;
 }
 
+/*
+ * Companion QEMU Multi-File Virtual FS ("QSD2") at the top 4 KB of the staging page
+ * (0x0A165EF000..0x0A165EFFFF), keeping "QSD1" at 0x0A165E0000 100% unchanged.
+ *
+ * Host tools stage up to 32 files (e.g., 8 Photo + 7 Video .ZLUT v2 files) in DRAM
+ * (0x0A18200000+) and populate this 2,112-byte directory, bumping `generation` on update.
+ */
+#define Z52_QEMU_VFS_VA             0x0A165EF000ULL
+#define Z52_QEMU_VFS_MAGIC          0x51534432u  /* "QSD2" */
+#define Z52_QEMU_VFS_MAX_FILES      32u
+#define Z52_QEMU_VFS_PATH_MAX       48u
+#define Z52_QEMU_VFS_FLAG_VALID     (1u << 0)
+#define Z52_QEMU_VFS_FLAG_DISABLED  (1u << 1)
+
+typedef struct z52_qemu_vfs_entry {
+    uint64_t payload_va;                      /* +0x00: DRAM VA of staged file bytes */
+    uint32_t payload_size;                    /* +0x08: exact byte length */
+    uint32_t flags;                           /* +0x0C: Z52_QEMU_VFS_FLAG_* */
+    char     rel_path[Z52_QEMU_VFS_PATH_MAX]; /* +0x10: NUL-terminated relative path */
+} z52_qemu_vfs_entry_t;
+
+_Static_assert(sizeof(z52_qemu_vfs_entry_t) == 64u, "QSD2 entry must be 64 bytes");
+
+typedef struct z52_qemu_vfs {
+    uint32_t             magic;                            /* +0x00: Z52_QEMU_VFS_MAGIC ("QSD2") */
+    uint32_t             count;                            /* +0x04: active entry count (0..32) */
+    uint32_t             generation;                       /* +0x08: incremented by host on update */
+    uint32_t             reserved[13];                     /* +0x0C..+0x3F: 0 */
+    z52_qemu_vfs_entry_t entries[Z52_QEMU_VFS_MAX_FILES];  /* +0x40..+0x83F (2048 B) */
+} z52_qemu_vfs_t;
+
+_Static_assert(sizeof(z52_qemu_vfs_t) == 2112u, "QSD2 VFS directory must be 2112 bytes");
+
+static inline volatile z52_qemu_vfs_t *z52_qemu_vfs(void) {
+    return (volatile z52_qemu_vfs_t *)(uintptr_t)Z52_QEMU_VFS_VA;
+}
+
+static inline uint32_t z52_qemu_vfs_generation(void) {
+    volatile z52_qemu_vfs_t *vfs = z52_qemu_vfs();
+    return (vfs->magic == Z52_QEMU_VFS_MAGIC) ? vfs->generation : 0u;
+}
+
 /* Native cache maintenance wrappers (verified EXPEED 7 ROM/RTOS symbols). */
 void     z52_fs_dcache_clean(const void *buf, uint32_t len);
 void     z52_fs_dcache_inv(void *buf, uint32_t len);

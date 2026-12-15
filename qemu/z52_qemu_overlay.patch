@@ -1,7 +1,7 @@
 From cedd065e10510de876f0d98e1502e9424e42318e Mon Sep 17 00:00:00 2001
 From: Z52 Dev <z52@local>
 Date: Mon, 14 Dec 2026 18:02:17 +0800
-Subject: [PATCH 1/4] Nikon Z5 II C1.20 QEMU bring-up: DRAM map, SD2, GENADC,
+Subject: [PATCH 1/5] Nikon Z5 II C1.20 QEMU bring-up: DRAM map, SD2, GENADC,
  I2C1 0x18, MCU replies, Z5 II log hooks
 
 ---
@@ -234,7 +234,7 @@ index c9e8c80..cdf5cbe 100644
 From 4fd3d85a36ca4b91564e278581b7caecc551c554 Mon Sep 17 00:00:00 2001
 From: Z52 Dev <z52@local>
 Date: Tue, 15 Dec 2026 01:00:18 +0800
-Subject: [PATCH 2/4] Nikon Z5 II QEMU: GPIOF 5x6 key matrix, SNOR writeback
+Subject: [PATCH 2/5] Nikon Z5 II QEMU: GPIOF 5x6 key matrix, SNOR writeback
  persistence, pointer touch fallback
 
 ---
@@ -539,7 +539,7 @@ index ce2185c..7d4c11b 100644
 From 74ca6f7f00a3d63ec5b612f8db9248f2fe80f371 Mon Sep 17 00:00:00 2001
 From: Z52 Dev <z52@local>
 Date: Tue, 15 Dec 2026 01:00:18 +0800
-Subject: [PATCH 3/4] Nikon Z5 II QEMU: cached live EXPEED 7 ISP & View Assist
+Subject: [PATCH 3/5] Nikon Z5 II QEMU: cached live EXPEED 7 ISP & View Assist
  color pipeline (Z52_COLOR_PIPE)
 
 ---
@@ -961,7 +961,7 @@ index 3b27e5b..3faee3f 100644
 From d1e369f42f2d14ec4edcb7e123a3cc1c0864c882 Mon Sep 17 00:00:00 2001
 From: Z52 Dev <z52@local>
 Date: Tue, 15 Dec 2026 04:10:23 +0800
-Subject: [PATCH 4/4] z52: add Photo/Video lever, shutter sync, live Video
+Subject: [PATCH 4/5] z52: add Photo/Video lever, shutter sync, live Video
  View, and mode-gated auto colorpipe
 
 ---
@@ -1210,6 +1210,715 @@ index 022cdea..e2c2feb 100644
 +    "raw-pipeline-151c-completion-model=on;"
      /* Playback: the JPEG cores' decode mode (attachment section). */
      "z63-jpeg-decode=on";
+ 
+-- 
+2.53.0
+
+
+From cb2fffada74b28166e888b2e79b9654a042b4fc1 Mon Sep 17 00:00:00 2001
+From: Z52 Dev <z52@local>
+Date: Tue, 15 Dec 2026 16:04:43 +0800
+Subject: [PATCH 5/5] z52: fix MTTCG boot stability, 800Hz USB-PD storm, and
+ GUI key tap responsiveness
+
+---
+ hw/arm/nikon-z63-mcukeys.h | 109 +++++++++++++++++++++++++++++++--
+ hw/arm/nikon-z63-scanout.h |  13 +++-
+ hw/arm/nikon-z63-stm32.h   |  93 ++++++++++++++++++++++++++++
+ hw/arm/nikon-z63-z9lab.c   | 122 ++++++++++++++++++++++++-------------
+ hw/arm/nikon-z63.c         |  52 ++++++++++++----
+ hw/timer/stm32f2xx_timer.c |  12 +++-
+ 6 files changed, 338 insertions(+), 63 deletions(-)
+
+diff --git a/hw/arm/nikon-z63-mcukeys.h b/hw/arm/nikon-z63-mcukeys.h
+index 259effb..ace91fb 100644
+--- a/hw/arm/nikon-z63-mcukeys.h
++++ b/hw/arm/nikon-z63-mcukeys.h
+@@ -370,6 +370,20 @@ static bool z63_mcuin_token(Z63Stm32 *m, const char *token, bool apply,
+     return false;
+ }
+ 
++/* Minimum virtual-time key hold for GUI keyboard taps so quick taps
++ * (40-80 ms) always clear the MCU's ~70-90 ms GPIOF matrix debounce. */
++#define Z63_KBD_MIN_HOLD_NS     (130 * SCALE_MS)
++
++static struct {
++    QEMUTimer *timer;
++    Z63Stm32 *mcu;
++    void (*on_release)(void *opaque);
++    void *on_release_opaque;
++    bool held[ARRAY_SIZE(z63_mcu_key_map)];
++    int64_t press_ns[ARRAY_SIZE(z63_mcu_key_map)];
++    int64_t release_due[ARRAY_SIZE(z63_mcu_key_map)];
++} z63_kbd_state;
++
+ /* Hold exactly the named keys (':'-separated; empty releases all), and set
+  * the controls named as NAME=VALUE. */
+ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
+@@ -410,6 +424,8 @@ static bool z63_mcukeys_set(Z63Stm32 *m, const char *list, Error **errp)
+         error_report("Z63_MCUKEYS: controls: %s", list);
+         return true;
+     }
++    memset(z63_kbd_state.held, 0, sizeof(z63_kbd_state.held));
++    memset(z63_kbd_state.release_due, 0, sizeof(z63_kbd_state.release_due));
+     for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
+         z63_mcukey_drive(m, &z63_mcu_key_map[i], held[i]);
+     }
+@@ -450,8 +466,62 @@ static uint16_t z63_mcukeys_contacts(Z63Stm32 *m)
+            (((closed >> 13) & 1) << Z63_RELEASE_FULL_BIT);
+ }
+ 
++static void z63_kbd_rearm_release(void)
++{
++    int64_t earliest = 0;
++
++    for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
++        int64_t due = z63_kbd_state.release_due[i];
++        if (due && (!earliest || due < earliest)) {
++            earliest = due;
++        }
++    }
++    if (earliest && z63_kbd_state.timer) {
++        timer_mod(z63_kbd_state.timer, earliest);
++    }
++}
++
++static void z63_kbd_release_key(Z63Stm32 *m, size_t idx)
++{
++    const Z63McuKey *k = &z63_mcu_key_map[idx];
++
++    z63_mcukey_drive(m, k, false);
++    if (k->also) {
++        const Z63McuKey *also = z63_mcukey_find(k->also);
++        if (also) {
++            size_t aidx = also - z63_mcu_key_map;
++            if (!z63_kbd_state.held[aidx] && !z63_kbd_state.release_due[aidx]) {
++                z63_mcukey_drive(m, also, false);
++            }
++        }
++    }
++}
++
++static void z63_kbd_release_tick(void *opaque)
++{
++    Z63Stm32 *m = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    bool released = false;
++
++    for (size_t i = 0; i < ARRAY_SIZE(z63_mcu_key_map); i++) {
++        if (z63_kbd_state.release_due[i] && z63_kbd_state.release_due[i] <= now) {
++            z63_kbd_state.release_due[i] = 0;
++            if (!z63_kbd_state.held[i]) {
++                z63_kbd_release_key(m, i);
++                released = true;
++            }
++        }
++    }
++    if (released && z63_kbd_state.on_release) {
++        z63_kbd_state.on_release(z63_kbd_state.on_release_opaque);
++    }
++    z63_kbd_rearm_release();
++}
++
+ /* The display window's keyboard. */
+-static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
++static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down,
++                            void (*on_release)(void *opaque),
++                            void *on_release_opaque)
+ {
+     static const struct { int qcode; const char *name; } map[] = {
+         { Q_KEY_CODE_UP, "up" }, { Q_KEY_CODE_DOWN, "down" },
+@@ -468,6 +538,10 @@ static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
+         { Q_KEY_CODE_Q, "ss-left" }, { Q_KEY_CODE_E, "ss-right" },
+     };
+ 
++    z63_kbd_state.mcu = m;
++    z63_kbd_state.on_release = on_release;
++    z63_kbd_state.on_release_opaque = on_release_opaque;
++
+     if (qcode == Q_KEY_CODE_V) {
+         if (down) {
+             m->key_matrix[Z52_MCU_LEVER_ROW] ^= (1u << Z52_MCU_LEVER_COL);
+@@ -481,10 +555,35 @@ static void z63_mcukeys_kbd(Z63Stm32 *m, int qcode, bool down)
+     for (size_t i = 0; i < ARRAY_SIZE(map); i++) {
+         if (map[i].qcode == qcode) {
+             const Z63McuKey *k = z63_mcukey_find(map[i].name);
+-
+-            z63_mcukey_drive(m, k, down);
+-            if (k->also) {
+-                z63_mcukey_drive(m, z63_mcukey_find(k->also), down);
++            size_t idx = k - z63_mcu_key_map;
++            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++            if (down) {
++                if (!z63_kbd_state.held[idx]) {
++                    z63_kbd_state.held[idx] = true;
++                    z63_kbd_state.press_ns[idx] = now;
++                    z63_kbd_state.release_due[idx] = 0;
++                    z63_mcukey_drive(m, k, true);
++                    if (k->also) {
++                        z63_mcukey_drive(m, z63_mcukey_find(k->also), true);
++                    }
++                }
++            } else {
++                int64_t elapsed = now - z63_kbd_state.press_ns[idx];
++                z63_kbd_state.held[idx] = false;
++                if (elapsed >= Z63_KBD_MIN_HOLD_NS) {
++                    z63_kbd_state.release_due[idx] = 0;
++                    z63_kbd_release_key(m, idx);
++                } else {
++                    if (!z63_kbd_state.timer) {
++                        z63_kbd_state.timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                                           z63_kbd_release_tick,
++                                                           m);
++                    }
++                    z63_kbd_state.release_due[idx] =
++                        z63_kbd_state.press_ns[idx] + Z63_KBD_MIN_HOLD_NS;
++                    z63_kbd_rearm_release();
++                }
+             }
+             return;
+         }
+diff --git a/hw/arm/nikon-z63-scanout.h b/hw/arm/nikon-z63-scanout.h
+index d153f17..7537485 100644
+--- a/hw/arm/nikon-z63-scanout.h
++++ b/hw/arm/nikon-z63-scanout.h
+@@ -727,11 +727,18 @@ static void z63_scanout_update(void *opaque)
+         }
+         g_free(s->refused);
+         s->refused = NULL;
+-        s->frames_fetched++;
+-        memcpy(surface_data(surf), dst, (size_t)w * h * 4);
++        {
++            size_t bytes = (size_t)w * h * 4;
++            bool changed = (s->frames_fetched == 0) ||
++                           memcmp(surface_data(surf), dst, bytes) != 0;
++            s->frames_fetched++;
++            if (changed) {
++                memcpy(surface_data(surf), dst, bytes);
++                dpy_gfx_update_full(s->con);
++            }
++        }
+         z63_scanout_dump(s, dst, w, h);
+         z63_scanout_live(s, dst, w, h);
+-        dpy_gfx_update_full(s->con);
+     }
+ }
+ 
+diff --git a/hw/arm/nikon-z63-stm32.h b/hw/arm/nikon-z63-stm32.h
+index 89cb0cf..fbd7750 100644
+--- a/hw/arm/nikon-z63-stm32.h
++++ b/hw/arm/nikon-z63-stm32.h
+@@ -158,6 +158,7 @@ struct Z63Stm32 {
+     uint32_t flash_acr, flash_cr, flash_sr, flash_optcr, flash_optcr1;
+     unsigned flash_key;
+     bool flash_ignored_named;           /* the not-programming-mode write */
++    bool flash_cal_checked;             /* Z5 II Sector 2 debounce fixup */
+ 
+     Z63Stm32Gpio gpio[Z63_STM32_GPIO_PORTS];
+     uint8_t key_matrix[5];              /* Z5 II 5x6 GPIOF key matrix (rows PF2..PF6, cols PF7..PF12) */
+@@ -227,6 +228,7 @@ struct Z63Stm32 {
+         struct {
+             uint32_t cr, ndtr, par, m0ar, m1ar, fcr;
+             uint32_t cur_m, cur_p, ndtr_init;   /* latched at enable */
++            uint64_t arm_seq;                   /* incremented each CR.EN 0->1 */
+             qemu_irq irq;
+             bool named;
+         } s[8];
+@@ -418,11 +420,45 @@ static uint64_t z63_stm32_rcc_read(void *opaque, hwaddr off, unsigned size)
+     return v;
+ }
+ 
++static void z63_stm32_flash_cal_fixup(Z63Stm32 *m)
++{
++    uint8_t *fl = memory_region_get_ram_ptr(&m->flash);
++    /* Z5 II ex2270_010000.bi: ldrb.w r1,[r0,#200]; strb.w r1,[r2,#38] at 0x08024346 */
++    static const uint8_t z52_sig[8] = {
++        0x90, 0xf8, 0xc8, 0x10, 0x82, 0xf8, 0x26, 0x10
++    };
++
++    if (!fl || memcmp(fl + 0x24346, z52_sig, sizeof(z52_sig)) != 0) {
++        return;
++    }
++    /* Update packages zero-pad factory calibration Sector 2 (0x08008000).
++     * When the USB-PD/VBUS debounce counts at +0x120/+0x124/+0x178/+0x17c
++     * are 0, BatPd's debounce check (count < 0) is always false and floods
++     * I2C1 0x18/0x69 and SPI4 family 4 kind 10 at ~800 Hz. Seed reasonable
++     * defaults (10 ms poll, 3 ticks) if the entire block is zeroed. */
++    for (unsigned off = 0x8000; off < 0x8200; off++) {
++        if (fl[off] != 0) {
++            return;
++        }
++    }
++    fl[0x8120] = 10; /* PE9 VBUS poll interval (ms) */
++    fl[0x8124] = 3;  /* PE9 VBUS debounce count */
++    fl[0x8178] = 10; /* PC2 PD-attach poll interval (ms) */
++    fl[0x817c] = 3;  /* PC2 PD-attach debounce count */
++    error_report("Z63_STM32: seeded Z5 II Sector 2 USB-PD/VBUS debounce "
++                 "defaults (10 ms, 3 ticks) over zero-padded flash");
++}
++
+ static void z63_stm32_rcc_write(void *opaque, hwaddr off, uint64_t value,
+                               unsigned size)
+ {
+     Z63Stm32 *m = opaque;
+ 
++    if (!m->flash_cal_checked) {
++        m->flash_cal_checked = true;
++        z63_stm32_flash_cal_fixup(m);
++    }
++
+     if (size != 4 || !z63_stm32_rcc_valid(off)) {
+         z63_stm32_stop("RCC", Z63_STM32_RCC_BASE + off, size, true, value);
+         return;
+@@ -2005,6 +2041,9 @@ static void z63_stm32_spi_write(void *opaque, hwaddr off, uint64_t value,
+                              "named)" : "");
+             }
+             z63_stm32_dma_kick(sp->mcu);
++        } else if (off == Z63_SPI_CR2 && (value & 0x03) &&
++                   (sp->r[Z63_SPI_CR1 / 4] & 0x40)) {
++            z63_stm32_dma_kick(sp->mcu);
+         }
+         z63_stm32_spi_tx_dma(sp);
+         z63_stm32_spi_irq_update(sp);
+@@ -2215,6 +2254,59 @@ static bool z63_stm32_dma_rx(Z63Stm32 *m, uint32_t par, uint32_t value)
+     return z63_stm32_dma_serve(m, par, false, &value);
+ }
+ 
++/* Snapshot `len` bytes from an armed 8-bit TX DMA stream without advancing
++ * ndtr yet; returns its arm_seq so z63_stm32_dma_finish_tx() only completes
++ * the same transfer (never clobbering a stream the M4 re-armed mid-frame). */
++static bool z63_stm32_dma_peek_tx(Z63Stm32 *m, uint32_t par, uint8_t *buf,
++                                  uint32_t len, uint64_t *seq_out)
++{
++    AddressSpace *as = cpu_get_address_space(CPU(m->armv7m.cpu), 0);
++
++    for (unsigned c = 0; c < 2; c++) {
++        for (unsigned n = 0; n < 8; n++) {
++            uint32_t cr = m->dma[c].s[n].cr;
++
++            if ((cr & 1) && m->dma[c].s[n].par == par &&
++                ((cr >> 6) & 3) == 1 && m->dma[c].s[n].ndtr == len &&
++                ((cr >> 11) & 3) == 0 && ((cr >> 13) & 3) == 0) {
++                address_space_read(as, m->dma[c].s[n].cur_m,
++                                   MEMTXATTRS_UNSPECIFIED, buf, len);
++                *seq_out = m->dma[c].s[n].arm_seq;
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++static void z63_stm32_dma_finish_tx(Z63Stm32 *m, uint32_t par, uint64_t seq)
++{
++    for (unsigned c = 0; c < 2; c++) {
++        for (unsigned n = 0; n < 8; n++) {
++            Z63Stm32Dma *d = &m->dma[c];
++            uint32_t cr = d->s[n].cr;
++
++            if ((cr & 1) && d->s[n].par == par && ((cr >> 6) & 3) == 1 &&
++                d->s[n].arm_seq == seq) {
++                if (cr & (1u << 10)) {
++                    d->s[n].cur_m += d->s[n].ndtr;
++                }
++                d->s[n].ndtr = 0;
++                d->isr[n >> 2] |= (1u << 5 | 1u << 4) << z63_stm32_dma_shift(n);
++                if (cr & (1u << 8)) {
++                    d->s[n].ndtr = d->s[n].ndtr_init;
++                    d->s[n].cur_m = d->s[n].m0ar;
++                    d->s[n].cur_p = d->s[n].par;
++                } else {
++                    d->s[n].cr &= ~1u;
++                }
++                z63_stm32_dma_irq(d, n);
++                return;
++            }
++        }
++    }
++}
++
+ /* Items still to move on the stream armed on this register (0 = none). */
+ static uint32_t z63_stm32_dma_left(Z63Stm32 *m, uint32_t par, bool to_periph)
+ {
+@@ -2313,6 +2405,7 @@ static void z63_stm32_dma_write(void *opaque, hwaddr off, uint64_t value,
+             d->s[n].cur_m = (value & (1u << 19)) ? d->s[n].m1ar : d->s[n].m0ar;
+             d->s[n].cur_p = d->s[n].par;
+             d->s[n].ndtr_init = d->s[n].ndtr;
++            d->s[n].arm_seq++;
+             if (dir == 2) {
+                 z63_stm32_dma_m2m(d, n);
+             } else if (!d->s[n].named) {
+diff --git a/hw/arm/nikon-z63-z9lab.c b/hw/arm/nikon-z63-z9lab.c
+index c238e51..0b616b9 100644
+--- a/hw/arm/nikon-z63-z9lab.c
++++ b/hw/arm/nikon-z63-z9lab.c
+@@ -48,6 +48,16 @@
+ #include "target/arm/arm-powerctl.h"
+ #include "nikon-raw-pixels.h"
+ 
++static bool z52_z9lab_verbose(void)
++{
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("Z52_Z9LAB_VERBOSE");
++        v = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
++    }
++    return v != 0;
++}
++
+ #define TYPE_NIKON_Z9_LAB "nikon-z63-z9lab"
+ #define Z9_NAND_MAIN 2048u
+ #define Z9_NAND_SPARE 64u
+@@ -6642,11 +6652,13 @@ static bool event_commit_1508(NikonZ9State *s, hwaddr addr, uint64_t value,
+                 s->event_secondary_commit_requests++;
+                 event_secondary_timing_update(s);
+             }
+-            fprintf(stderr, "Z9_1508_CONFIG ch=%u words=", ch);
+-            for (unsigned word = 0; word < (ch == 2 ? 13 : 8); word++) {
+-                fprintf(stderr, "%s%08x", word ? "," : "", s->event_active_1508[ch][word]);
++            if (z52_z9lab_verbose()) {
++                fprintf(stderr, "Z9_1508_CONFIG ch=%u words=", ch);
++                for (unsigned word = 0; word < (ch == 2 ? 13 : 8); word++) {
++                    fprintf(stderr, "%s%08x", word ? "," : "", s->event_active_1508[ch][word]);
++                }
++                fprintf(stderr, " (configuration strobe; no output/event producer)\n");
+             }
+-            fprintf(stderr, " (configuration strobe; no output/event producer)\n");
+             return true;
+         }
+     }
+@@ -10281,11 +10293,13 @@ static bool engine1524_mvd_process(NikonZ9State *s)
+     s->engine1524_result_bytes += result_view_bytes;
+     s->engine1524_status |= 1;
+     s->engine1524_completion_events++;
+-    fprintf(stderr, "Z9_1524_MVD frame=%" PRIu64 " source=%" PRIx64
+-            " bytes=%zu destination=%" PRIx64 " records=%zu vectors=%u"
+-            " mean_abs_error=%" PRIu64 " status=1; functional Bayer luma model\n",
+-            s->engine1524_processed_jobs, source, luma_bytes, destination,
+-            result_view_bytes / 16, vectors, absolute_error / (columns * rows));
++    if (z52_z9lab_verbose()) {
++        fprintf(stderr, "Z9_1524_MVD frame=%" PRIu64 " source=%" PRIx64
++                " bytes=%zu destination=%" PRIx64 " records=%zu vectors=%u"
++                " mean_abs_error=%" PRIu64 " status=1; functional Bayer luma model\n",
++                s->engine1524_processed_jobs, source, luma_bytes, destination,
++                result_view_bytes / 16, vectors, absolute_error / (columns * rows));
++    }
+     engine1524_irq_update(s);
+     return true;
+ }
+@@ -11755,12 +11769,14 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
+     } else {
+         return false;
+     }
+-    fprintf(stderr, "Z9_150C_STOP cpu=%d pc=%" PRIx64 " addr=%" HWADDR_PRIx " value=%" PRIx64
+-            " requested=%x stopped=%x pending=%x active=%x; no pixel work\n",
+-            current_cpu ? current_cpu->cpu_index : -1,
+-            current_cpu ? ARM_CPU(current_cpu)->env.pc : 0,
+-            addr, value, s->engine150c_stop_requested, s->engine150c_stop_done,
+-            s->engine150c_stop_pending, s->engine150c_active);
++    if (z52_z9lab_verbose()) {
++        fprintf(stderr, "Z9_150C_STOP cpu=%d pc=%" PRIx64 " addr=%" HWADDR_PRIx " value=%" PRIx64
++                " requested=%x stopped=%x pending=%x active=%x; no pixel work\n",
++                current_cpu ? current_cpu->cpu_index : -1,
++                current_cpu ? ARM_CPU(current_cpu)->env.pc : 0,
++                addr, value, s->engine150c_stop_requested, s->engine150c_stop_done,
++                s->engine150c_stop_pending, s->engine150c_active);
++    }
+     return true;
+ invalid:
+     if (addr==0x150c000c && s->video_forced_stop_model && (value&0xc000)) {
+@@ -11882,10 +11898,12 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
+      * engines is a functional no-op: retain configuration, active/stop state,
+      * counters and IRQs. Zero standalone commits at +64 remain unsupported. */
+     if (size == 4 && addr == 0x150c0008 && value == 0) {
+-        fprintf(stderr, "Z9_150C_EMPTY_ENABLE cpu=%d pc=%" PRIx64
+-                " addr=%" HWADDR_PRIx "; no state/data/event change\n",
+-                current_cpu ? current_cpu->cpu_index : -1,
+-                current_cpu ? ARM_CPU(current_cpu)->env.pc : 0, addr);
++        if (z52_z9lab_verbose()) {
++            fprintf(stderr, "Z9_150C_EMPTY_ENABLE cpu=%d pc=%" PRIx64
++                    " addr=%" HWADDR_PRIx "; no state/data/event change\n",
++                    current_cpu ? current_cpu->cpu_index : -1,
++                    current_cpu ? ARM_CPU(current_cpu)->env.pc : 0, addr);
++        }
+         return true;
+     }
+     uint32_t retired=primary_masked_capture_end_restart(s,value);
+@@ -19780,7 +19798,9 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+         s->primary194_submits++;
+         s->engine150c_configured |= 0x40;
+         s->engine_150c_init[0x60 / 4] = value;
+-        fprintf(stderr, "Z9_PRIMARY194_SUBMIT count=%" PRIu64 "; no start/pixels/IRQ\n", s->primary194_submits);
++        if (z52_z9lab_verbose()) {
++            fprintf(stderr, "Z9_PRIMARY194_SUBMIT count=%" PRIu64 "; no start/pixels/IRQ\n", s->primary194_submits);
++        }
+         return;
+     }
+     /* Original40cad8fc maps selector10 to19b,20 to19c and tail-calls
+@@ -19816,8 +19836,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+         s->primary19d_submits++;
+         s->engine150c_configured |= 1;
+         s->engine_150c_init[0x60 / 4] = 1;
+-        fprintf(stderr, "Z9_PRIMARY19D_SUBMIT count=%" PRIu64 "; no start/pixels/IRQ\n",
+-                s->primary19d_submits);
++        if (z52_z9lab_verbose()) {
++            fprintf(stderr, "Z9_PRIMARY19D_SUBMIT count=%" PRIu64 "; no start/pixels/IRQ\n",
++                    s->primary19d_submits);
++        }
+         return;
+     }
+     uint32_t *engine_init = engine_init_word(s, addr, size);
+@@ -19929,7 +19951,9 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+         } else {
+             s->setup1524_control48 = value;
+         }
+-        fprintf(stderr, "Z9_1524_INIT addr=%" HWADDR_PRIx " value=%x\n", addr, (uint32_t)value);
++        if (z52_z9lab_verbose()) {
++            fprintf(stderr, "Z9_1524_INIT addr=%" HWADDR_PRIx " value=%x\n", addr, (uint32_t)value);
++        }
+         return;
+     }
+     if (s->bootstrap_fixtures && addr == 0x15240000) {
+@@ -19947,8 +19971,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+         if (!value) {
+             s->setup1524_control_pulses++;
+         }
+-        fprintf(stderr, "Z9_1524_CONTROL value=%x pairs=%" PRIu64 "; no pixels/IRQ\n",
+-                (uint32_t)value, s->setup1524_control_pulses);
++        if (z52_z9lab_verbose()) {
++            fprintf(stderr, "Z9_1524_CONTROL value=%x pairs=%" PRIu64 "; no pixels/IRQ\n",
++                    (uint32_t)value, s->setup1524_control_pulses);
++        }
+         return;
+     }
+     if (s->bootstrap_fixtures && s->engine1524_control_model && addr == 0x15240004) {
+@@ -19974,10 +20000,12 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+             unknown_access(s, addr, value, size, true);
+             return;
+         }
+-        fprintf(stderr, "Z9_1524_ENABLE value=%u starts=%" PRIu64
+-                "; %s\n", (unsigned)value, s->engine1524_starts,
+-                s->engine1524_mvd_model ? "functional MVD input/result model" :
+-                "no input/pixels/IRQ");
++        if (z52_z9lab_verbose()) {
++            fprintf(stderr, "Z9_1524_ENABLE value=%u starts=%" PRIu64
++                    "; %s\n", (unsigned)value, s->engine1524_starts,
++                    s->engine1524_mvd_model ? "functional MVD input/result model" :
++                    "no input/pixels/IRQ");
++        }
+         return;
+     }
+     if (s->bootstrap_fixtures && s->primary194_config_model &&
+@@ -19992,8 +20020,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+         s->primary194_valid[off / 4] = true;
+         s->primary194_writes++;
+         s->engine150c_configured &= ~0x40u;
+-        fprintf(stderr, "Z9_PRIMARY194_PARAMETER addr=%" HWADDR_PRIx " value=%x; retained only\n",
+-                addr, (uint32_t)value);
++        if (z52_z9lab_verbose()) {
++            fprintf(stderr, "Z9_PRIMARY194_PARAMETER addr=%" HWADDR_PRIx " value=%x; retained only\n",
++                    addr, (uint32_t)value);
++        }
+         return;
+     }
+     if (s->bootstrap_fixtures && s->primary19bc_config_model) {
+@@ -20036,8 +20066,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+             s->primary19d_config_valid |= UINT64_C(1) << i;
+             s->engine150c_configured &= ~1u;
+             s->primary19d_config_writes++;
+-            fprintf(stderr, "Z9_PRIMARY19D_PARAMETER addr=%" HWADDR_PRIx
+-                    " value=%x; retained only\n", addr, (uint32_t)value);
++            if (z52_z9lab_verbose()) {
++                fprintf(stderr, "Z9_PRIMARY19D_PARAMETER addr=%" HWADDR_PRIx
++                        " value=%x; retained only\n", addr, (uint32_t)value);
++            }
+             return;
+         }
+         unknown_access(s, addr, value, size, true);
+@@ -20064,8 +20096,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+             if (s->engine1524_mvd_model && addr == 0x15240020) {
+                 engine1524_irq_update(s);
+             }
+-            fprintf(stderr, "Z9_1524_PARAMETER addr=%" HWADDR_PRIx " value=%x; retained only\n",
+-                    addr, (uint32_t)value);
++            if (z52_z9lab_verbose()) {
++                fprintf(stderr, "Z9_1524_PARAMETER addr=%" HWADDR_PRIx " value=%x; retained only\n",
++                        addr, (uint32_t)value);
++            }
+             return;
+         }
+         unknown_access(s, addr, value, size, true);
+@@ -20267,8 +20301,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+             s->event_front_boundary_pending = true;
+             event_front_boundary_update(s);
+         }
+-        fprintf(stderr, "Z9_1508_FRONT request=%" PRIu64
+-                " bank=%u configuration snapshot (no frame/pixel event)\n", count, bank);
++        if (z52_z9lab_verbose()) {
++            fprintf(stderr, "Z9_1508_FRONT request=%" PRIu64
++                    " bank=%u configuration snapshot (no frame/pixel event)\n", count, bank);
++        }
+         return;
+     }
+     if (s->bootstrap_fixtures && s->event1508_command_model &&
+@@ -20308,8 +20344,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+                 event_front_boundary_update(s);
+             }
+         }
+-        fprintf(stderr, "Z9_1508_GROUP group=%u bitmap=%x (unmodeled output)\n",
+-                group, s->event_group_1508[group]);
++        if (z52_z9lab_verbose()) {
++            fprintf(stderr, "Z9_1508_GROUP group=%u bitmap=%x (unmodeled output)\n",
++                    group, s->event_group_1508[group]);
++        }
+         return; /* observed 40c2c764/784 group strobe; not a completion */
+     }
+     /* 40c2b734 / 40c2b778: paired requests with readable state. Bit-map
+@@ -20339,8 +20377,10 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
+                     s->z63_still_source200_seen = true;
+                 }
+             }
+-            fprintf(stderr, "Z9_1508_CONTROL group=%u state=%x (no output producer)\n",
+-                    group, s->event_control_1508[group]);
++            if (z52_z9lab_verbose()) {
++                fprintf(stderr, "Z9_1508_CONTROL group=%u state=%x (no output producer)\n",
++                        group, s->event_control_1508[group]);
++            }
+             event_timing_update(s);
+             event_secondary_timing_update(s);
+             if (s->event_front_boundary_pending &&
+diff --git a/hw/arm/nikon-z63.c b/hw/arm/nikon-z63.c
+index 7d4c11b..f8aec21 100644
+--- a/hw/arm/nikon-z63.c
++++ b/hw/arm/nikon-z63.c
+@@ -4005,6 +4005,11 @@ static void z63_machine_reset(MachineState *machine, ResetType type)
+ /* Machine init                                                        */
+ /* ------------------------------------------------------------------ */
+ 
++static void z63_kbd_release_cb(void *opaque)
++{
++    z63_release_contacts(opaque);
++}
++
+ /* The display window's keyboard, as camera buttons (nikon-z63-mcu.h). */
+ static void z63_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
+ {
+@@ -4017,7 +4022,7 @@ static void z63_kbd_event(DeviceState *dev, QemuConsole *src, InputEvent *evt)
+     key = evt->u.key.data;
+     if (s->real_mcu_built) {
+         z63_mcukeys_kbd(&s->real_mcu, qemu_input_key_value_to_qcode(key->key),
+-                        key->down);
++                        key->down, z63_kbd_release_cb, s);
+         z63_release_contacts(s);
+         return;
+     }
+@@ -4065,6 +4070,12 @@ typedef struct Z63McuSpiLink {
+     /* The current 128-word frame each way, for z63_mcu_link_frame(). */
+     uint8_t frame[2][256];
+     unsigned at;                    /* words of the current frame so far */
++    /* Atomic TX frame snapshot (SPI4 -> serial 1): prevents an MTTCG timeout
++     * re-arm on the M4 mid-frame (while EXPEED refills its 64-word SIO FIFO)
++     * from tearing a 256-byte frame in half and leaving DMA ndtr desynced. */
++    uint8_t tx_snap[256];
++    bool tx_snap_valid;
++    uint64_t tx_snap_seq;
+     GHashTable *kinds;              /* (dir, family, route, kind) -> count */
+     bool f1r3_seen;                 /* the real 0x0A frame has been seen */
+ } Z63McuSpiLink;
+@@ -4231,23 +4242,36 @@ static void z63_mcu_link_pump(Z63McuSpiLink *l)
+         Z63McuSpiXfer x = { .tx = 0, .rx = 0 };
+         uint32_t v = 0;
+ 
+-        unsigned items = z63_stm32_dma_item_bytes(l->mcu, par, true);
++        unsigned tx_items = z63_stm32_dma_item_bytes(l->mcu, par, true);
++        unsigned rx_items = z63_stm32_dma_item_bytes(l->mcu, par, false);
+ 
+         /* The EXPEED's instance is the side whose queued words clock the
+          * wire (z63_sio_clock moves nothing without one), so ask it first.
+-         * Taking the MCU's bytes from its stream before that dropped them
+-         * whenever the instance's 64-word FIFO ran dry mid-frame -- the
+-         * EXPEED then read the MCU's 128-word frame from wherever the
+-         * stream had got to, misaligned, and threw it away. */
++         * Also require an active TX snapshot or at least one armed MCU DMA
++         * stream so MTTCG never clocks an idle/re-arming SPI peripheral. */
+         if (!pio->active || !pio->tx_queued ||
+-            pio->rx_queued >= Z63_SIO_FIFO) {
++            pio->rx_queued >= Z63_SIO_FIFO ||
++            (!l->tx_snap_valid && !tx_items && !rx_items)) {
+             break;
+         }
+-        if (items) {
++        /* For 8-bit 256-byte MCU->EXPEED TX frames (SPI4), snapshot the whole
++         * frame atomically at word 0 so an M4 timeout abort/re-arm between
++         * EXPEED's 64-word FIFO refills cannot tear the frame in half. */
++        if (!l->tx_snap_valid && l->at == 0 && tx_items == 1 &&
++            z63_stm32_dma_left(l->mcu, par, true) == 256) {
++            if (z63_stm32_dma_peek_tx(l->mcu, par, l->tx_snap, 256,
++                                      &l->tx_snap_seq)) {
++                l->tx_snap_valid = true;
++            }
++        }
++        if (l->tx_snap_valid) {
++            x.tx = l->tx_snap[2 * l->at] |
++                   ((uint16_t)l->tx_snap[2 * l->at + 1] << 8);
++        } else if (tx_items) {
+             if (!z63_stm32_dma_tx(l->mcu, par, &v)) {
+                 break;
+             }
+-            if (items == 1) {
++            if (tx_items == 1) {
+                 /* An 8-bit stream: this side's word is two frames, low
+                  * byte first (SPI1 runs LSBFIRST). */
+                 uint32_t hi = 0;
+@@ -4262,16 +4286,20 @@ static void z63_mcu_link_pump(Z63McuSpiLink *l)
+         if (!z63_sio_clock(l->sio, l->sio_inst, 1, z63_mcu_spi_shift, &x)) {
+             break;                  /* checked above; cannot happen */
+         }
++        bool snap_done = l->tx_snap_valid && (l->at + 1 == 128);
+         z63_mcu_link_note(l, x.tx, x.rx);
+-        items = z63_stm32_dma_item_bytes(l->mcu, par, false);
+-        if (items == 1) {
++        if (snap_done) {
++            l->tx_snap_valid = false;
++            z63_stm32_dma_finish_tx(l->mcu, par, l->tx_snap_seq);
++        }
++        if (rx_items == 1) {
+             /* One 16-bit word is two byte-sized frames on the way in; the
+              * firmware armed 256 items for a 128-word frame, which is how
+              * that shows. Feeding it one item per word halved every frame
+              * and left the MCU unable to validate anything. */
+             z63_stm32_dma_rx(l->mcu, par, x.rx & 0xff);
+             z63_stm32_dma_rx(l->mcu, par, (x.rx >> 8) & 0xff);
+-        } else if (items) {
++        } else if (rx_items) {
+             z63_stm32_dma_rx(l->mcu, par, x.rx);
+         }
+     }
+diff --git a/hw/timer/stm32f2xx_timer.c b/hw/timer/stm32f2xx_timer.c
+index 813029b..757e1bc 100644
+--- a/hw/timer/stm32f2xx_timer.c
++++ b/hw/timer/stm32f2xx_timer.c
+@@ -198,10 +198,18 @@ static int64_t stm32f2xx_timer_cc_min_ns(STM32F2XXTimerState *s)
+         tim10_min_ns = v >= STM32F2XX_CC_MIN_NS ? (int64_t)v
+                                                 : Z63_TIM10_DEFAULT_CC_MIN_NS;
+     }
+-    g_autofree char *path = object_get_canonical_path(OBJECT(s));
+-    if (path && g_str_has_suffix(path, "/z63-mcu-tim10")) {
++    static STM32F2XXTimerState *tim10_obj;
++
++    if (s == tim10_obj) {
+         return tim10_min_ns;
+     }
++    if (!tim10_obj) {
++        g_autofree char *path = object_get_canonical_path(OBJECT(s));
++        if (path && g_str_has_suffix(path, "/z63-mcu-tim10")) {
++            tim10_obj = s;
++            return tim10_min_ns;
++        }
++    }
+     return global_min_ns;
+ }
  
 -- 
 2.53.0

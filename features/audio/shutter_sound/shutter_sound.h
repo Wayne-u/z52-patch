@@ -28,9 +28,20 @@
 #define Z52_PERSIST_SHUTTER_MASK  0x3u
 #endif
 
-/* Verified Nikon Z5 II (C1.20) Audio Manager (AudApEv6 / SHTSND) addresses */
+/*
+ * Verified Nikon Z5 II (C1.20) Audio Manager (AudApEv6 / SHTSND) layout:
+ *   - Dynamic slots 0..7 at FW_AUDIO_SLOTS_VA (0x0A03A587B0..0x0A03A5882F):
+ *     populated asynchronously by 0x40E31958 from SNOR_USER resource 0x54.
+ *     Disassembly of 0x40E2E130 (bitmask 0x03FFFCFF) confirms ALL 8 slots 0..7
+ *     use Shutter Sound Volume (0x40E2F798, levels 1..5), NOT Beep Volume
+ *     (0x40E2F780, levels 1..3 used by sound_id 8 & 9). Note: 0x40E31BA4 maps
+ *     sound_id 6 -> slot index 7 (+0x70) and sound_id 7 -> slot index 6 (+0x60).
+ *   - sound_id 26 (0x0A1C31B680, 0x4280 = 17,024 B from 0x43E7C128) is a flat
+ *     89 ms warning/test tone routed via a separate non-shutter path (0x40E2FCC8)
+ *     and is intentionally left untouched.
+ */
 #ifndef FW_AUDIO_SLOTS_VA
-#define FW_AUDIO_SLOTS_VA         0x0A03A587B0ULL /* 8 x 16B dynamic slot descriptors */
+#define FW_AUDIO_SLOTS_VA         0x0A03A587B0ULL /* 8 x 16B dynamic shutter slot descriptors */
 #endif
 #ifndef FW_AUDIO_SLOT_COUNT
 #define FW_AUDIO_SLOT_COUNT       8u
@@ -54,6 +65,9 @@
 #define FW_SHUTTER2_BYTES         0x1E40u         /* 7,744 B (1,936 stereo frames @ 48 kHz) */
 #endif
 
+/* Periodic re-verify divider (~8-9 Hz at ~140 Hz tick) to survive late Audio Manager init */
+#define Z52_SHUTTER_VERIFY_DIV    16u
+
 /* Dynamic audio slot descriptor (stride 0x10 at FW_AUDIO_SLOTS_VA) */
 typedef struct z52_shutter_slot_desc {
     uint64_t ptr;       /* +0x00: PCM buffer pointer */
@@ -74,9 +88,9 @@ typedef struct z52_shutter_sound_state {
     uint32_t active_pcm_crc32; /* +0x18: IEEE CRC32 of Slot 8 DRAM PCM buffer (7,712 B) */
     uint32_t persist_loaded;   /* +0x1C: 1 once SNOR-persisted setting has been synced */
     uint32_t persist_saves;    /* +0x20: number of SNOR save requests issued */
-    uint32_t slots_backed_up;  /* +0x24: 1 once dynamic slots 0..7 have been backed up */
+    uint32_t slots_backed_up;  /* +0x24: per-slot backup bitmask (bits 0..7; nonzero if >=1 backed up) */
     uint32_t slots_redirected; /* +0x28: bitmask (bits 0..7) of redirected dynamic slots */
-    uint32_t reserved;         /* +0x2C: reserved / 8-byte alignment padding */
+    uint32_t verify_div;       /* +0x2C: periodic integrity check divider counter */
 } z52_shutter_sound_state_t;
 
 /* Complete feature state RAM block (176 B <= 256 B slot) */

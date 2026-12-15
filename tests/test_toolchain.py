@@ -1,20 +1,38 @@
 """Host unit tests for feature resolution, allocators, shared hook bus, and menu_gen."""
 from __future__ import annotations
 
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from features import FEATURE_ORDER, PRESETS, REGISTRY, resolve_features
+from firmware.z52_c120.symbols import (
+    CAVE_CODE_LIMIT,
+    CAVE_CODE_START,
+    CAVE_COPY_END,
+    CORE_RAM_SIZE,
+    LOADER_RAM_SIZE,
+    LOADER_RAM_VA,
+    LUT_POOL_SIZE,
+    LUT_POOL_VA,
+    STATE_RAM_SIZE,
+    STATE_RAM_VA,
+)
 from z52patch.builder import CaveAllocator, Feature, RamAllocator
 from z52patch.hooks import HookSpec, generate_hooks_source
 from z52patch.linker import compile_and_link
 from z52patch.menu_gen import (
     MENU_ITEM_ID_BASE,
+    MENU_MAX_OPTIONS,
     MENU_SLOT_ITEM_BASE,
+    MENU_SLOT_SUB_OPT_BASE,
     MenuItemSpec,
     allocate_menu_items,
 )
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class TestFeatureRegistry(unittest.TestCase):
@@ -89,7 +107,20 @@ class TestAllocators(unittest.TestCase):
         with self.assertRaises(ValueError):
             cave.reserve(16, "bad_align", align=48)
 
-    def test_ram_allocator_duplicates_and_bounds(self) -> None:
+    def test_cave_code_limit_protects_lut_pool(self) -> None:
+        # CAVE_CODE_LIMIT (0x40B80000) keeps static code/rodata strictly below
+        # the 256 KB LUT pool alias (0x40BA0000..0x40BDFFFF -> 0x0A165A0000..0x0A165DFFFF)
+        self.assertEqual(CAVE_CODE_LIMIT, 0x40B80000)
+        self.assertEqual(CAVE_COPY_END, 0x40BF0000)
+        self.assertEqual(LUT_POOL_VA, 0x0A165A0000)
+        self.assertEqual(LUT_POOL_SIZE, 0x40000)
+        self.assertLess(CAVE_CODE_START, CAVE_CODE_LIMIT)
+        self.assertLess(CAVE_CODE_LIMIT, CAVE_COPY_END)
+
+        cave = CaveAllocator()
+        self.assertEqual(cave.limit_va, CAVE_CODE_LIMIT)
+
+    def test_ram_allocator_duplicates_bounds_and_top_4kb_loader_reservation(self) -> None:
         ram = RamAllocator(start_va=0x0A165F0100, limit_va=0x0A165F0300)
         va1 = ram.reserve("feat1", 100, align=64)
         self.assertEqual(va1, 0x0A165F0100)
@@ -98,6 +129,49 @@ class TestAllocators(unittest.TestCase):
             ram.reserve("feat1", 64)
         with self.assertRaises(ValueError):
             ram.reserve("feat2", 0x300)
+
+        # Default RamAllocator MUST reserve the top 4 KB (0x0A165FF000..0x0A165FFFFF)
+        # for resident loader z52_loader_ram_t so feature state never collides with it
+        self.assertEqual(LOADER_RAM_VA, STATE_RAM_VA + STATE_RAM_SIZE - LOADER_RAM_SIZE)
+        self.assertEqual(LOADER_RAM_VA, 0x0A165FF000)
+        self.assertEqual(LOADER_RAM_SIZE, 0x1000)
+        default_ram = RamAllocator()
+        self.assertEqual(default_ram.start_va, STATE_RAM_VA + CORE_RAM_SIZE)
+        self.assertEqual(default_ram.limit_va, LOADER_RAM_VA)
+        avail = LOADER_RAM_VA - (STATE_RAM_VA + CORE_RAM_SIZE)
+        default_ram.reserve("max_fit", avail, align=64)
+        with self.assertRaises(ValueError):
+            default_ram.reserve("spills_into_loader_ram", 64, align=64)
+
+    @unittest.skipUnless(shutil.which("clang"), "clang is required for loader_id compile check")
+    def test_loader_id_const_in_rodata_and_overridable(self) -> None:
+        loader_c = ROOT / "runtime" / "z52_loader.c"
+        src = loader_c.read_text(encoding="utf-8")
+        self.assertIn("Z52_LOADER_ID_VALUE", src)
+        self.assertIn("z52_loader_id_const", src)
+
+        with tempfile.TemporaryDirectory() as td:
+            obj = Path(td) / "z52_loader_id.o"
+            cmd = [
+                "clang",
+                "--target=aarch64-none-elf",
+                "-O2",
+                "-ffreestanding",
+                "-fno-pic",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DZ52_LOADER_ID_VALUE=0xCAFEBABEu",
+                f"-I{ROOT / 'runtime'}",
+                f"-I{ROOT / 'firmware' / 'z52_c120'}",
+                "-c",
+                str(loader_c),
+                "-o",
+                str(obj),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"clang failed with Z52_LOADER_ID_VALUE:\n{res.stderr}")
+            self.assertIn(b"\xBE\xBA\xFE\xCA", obj.read_bytes())
 
 
 class TestHookBus(unittest.TestCase):
@@ -154,12 +228,36 @@ class TestHookBus(unittest.TestCase):
 
 class TestMenuGen(unittest.TestCase):
     def test_spec_validation(self) -> None:
+        self.assertEqual(MENU_MAX_OPTIONS, 9)
+        self.assertEqual(MENU_SLOT_SUB_OPT_BASE + MENU_MAX_OPTIONS, MENU_SLOT_ITEM_BASE)
+
         with self.assertRaises(ValueError):
             MenuItemSpec("fc", "False color", ("OFF", "ON", "AUTO"), "g", "p", kind="toggle")
+
+        # 9 options (OFF + Slots 1..8) must succeed; 10 options must raise ValueError
+        nine_opts = MenuItemSpec(
+            "lut9",
+            "8-Slot LUT",
+            tuple(str(i) for i in range(9)),
+            "g",
+            "p",
+            on_open_fn="on_open_cb",
+            get_option_label_fn="opt_lbl_cb",
+            get_short_label_fn="short_lbl_cb",
+        )
+        self.assertEqual(len(nine_opts.options), 9)
+        self.assertEqual(nine_opts.on_open_fn, "on_open_cb")
+
         with self.assertRaises(ValueError):
-            MenuItemSpec("bad", "Too many", tuple(str(i) for i in range(9)), "g", "p")
+            MenuItemSpec("bad", "Too many", tuple(str(i) for i in range(10)), "g", "p")
         with self.assertRaises(ValueError):
             MenuItemSpec("bad_kind", "Title", ("A", "B"), "g", "p", kind="slider")
+        with self.assertRaises(ValueError):
+            MenuItemSpec("bad_cb", "Title", ("A", "B"), "g", "p", on_open_fn="bad-ident")
+        with self.assertRaises(ValueError):
+            MenuItemSpec("bad_cb2", "Title", ("A", "B"), "g", "p", get_option_label_fn="1bad")
+        with self.assertRaises(ValueError):
+            MenuItemSpec("bad_cb3", "Title", ("A", "B"), "g", "p", get_short_label_fn="a b")
 
     def test_multi_item_allocation_and_duplicate_rejection(self) -> None:
         specs = [
