@@ -41,7 +41,7 @@ Stored in the upper 24 bits of Nikon settings item `0x0F0B` (`0x0A03EA2374`, bit
 
 ### 3.1 Multi-Log (`features/video/log/`) & ZR-Style Video Log Multi-Slot LUT Monitor (`features/video/log_lut/`)
 - **Multi-Log**: Swaps writable `.data` ISP N-Log pipeline (`M1`, `RGB15`, `NLG12`, `M2`, `CPXS`), LCD/EVF View Assist matrices/curves + cache invalidation byte (`0x0A02F8DFA1`), and NCTG metadata tags (`0x0A02987DB0` / `0x0A02988770`) for **N-Log / S-Log3 / Log3G10**.
-- **Video Log Multi-Slot LUT Monitor (`log_lut`)**: Placed in Video Recording Menu (`OFF`, `Slot1 Rec709`, `Slot2 Film`, `Slot3 HiCon`, `Slot4 Custom`). Strictly **monitoring-only**: reads LiveView NV12 `Y+UV` from `DISP1`/`DISP0`, evaluates 17³ trilinear YCbCr→YCbCr viewing LUTs (3 built-in + Slot 4 loaded at runtime from `A:\Z52\LUTS\LOG_LUT.ZLUT` / `B:\...`), paints YUVA422 OSD with sentinel alpha `0xD2` + 4×4 center menu-open guard (never alters recorded video or HUD `0xFF`).
+- **Video Log Multi-Slot LUT Monitor (`log_lut`)**: Placed in Video Recording Menu (`OFF`, `Rec709`, `Film`, `HiCon`, `Custom`). Strictly **monitoring-only**: reads LiveView NV12 `Y+UV` from `DISP1`/`DISP0`, evaluates 17³ trilinear YCbCr→YCbCr viewing LUTs (3 built-in + `Custom` slot loaded at runtime from `A:\Z52\LUTS\LOG_LUT.ZLUT` / `B:\...`), paints YUVA422 OSD with sentinel alpha `0xD2` + 4×4 center menu-open guard (never alters recorded video or HUD `0xFF`).
 
 ### 3.2 4K/6K OpenGate & Low-Bitrate N-RAW (`features/video/nraw_opengate/`)
 - **TENC Factor Tables**: Modifies index `7` (stock Normal `15` = 1.5 bpp) in writable `.data` tables `0x0A02AF52C0` & `0x0A02AF5310` (`[10,20,30,40,50,60,70,15,25]`), gated on `FW_VIDEO_FILE_TYPE_VA (0x0A03EA2360) == 6` (N-RAW, leaving still HE-RAW untouched).

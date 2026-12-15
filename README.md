@@ -10,7 +10,7 @@
 
 ```text
 Z52_CUSTOM_FIRMWARE/
-├── patch.py                       # 统一构建入口（按 --features / --preset 组合编译+校验）
+├── patch.py                       # 统一构建入口（--preset / --features / --build-loader / --build-patch）
 ├── z52patch/                      # 底层补丁框架
 │   ├── crypto.py / package.py / verify.py   # AES-256-CTR、加盐 SHA-1、CRC16 与独立双包校验
 │   ├── image.py / linker.py       # 零洞检查、expected 校验、AArch64 ELF 链接重定位
@@ -56,13 +56,35 @@ Z52_CUSTOM_FIRMWARE/
 | `default` | `gate`, `log`, `ui_zh` | 稳定主力预设（Multi-Log + 默认简体中文） |
 | `full` | `gate`, `log`, `log_lut`, `ui_zh`, `false_color`, `shutter_sound`, `photo_lut`, `nraw_opengate` | 完整功能预设（全部 8 个模块，按 Photo / Video / Setup 三大原生菜单合理分区） |
 
-### 2.1 三大原生菜单合理分区 & 刷一次加载器 (`SD:/Z52/WL.PATCH`)
-- **照片拍摄菜单 (`0x01A`)**：`Photo 3D LUT`
-- **视频录制菜单 (`0x105`)**：`Log type`、`Video Log LUT`（3 组内置监看 LUT + 槽位 4 读取 `SD:/Z52/LUTS/LOG_LUT.ZLUT`）、`N-RAW quality`、`N-RAW format`
-- **设定菜单 (`0x297`)**：`False Color`、`Shutter Sound`（保持 `固件版本` 原位不受影响）
-- **刷一次加载器 (`--build-loader` + `--build-patch`)**：只刷一次 `eg2270_loader.bi`（176 KB 常驻加载器）；后续增删/更新功能仅需替换 SD 卡 `Z52/WL.PATCH`（移除文件或放置 `Z52/WL.SKIP` 即恢复 100% 原厂行为）。仅当加载器 ABI/跳板变化时，构建工具会明确提示重刷。
+### 2.1 三大原生菜单分区（已实测零乱码、零裁切）
+- **照片拍摄菜单 (`0x01A`)**：
+  - `Photo 3D LUT`：`OFF / Cine Teal / Kodak Warm / B&W High`（LiveView 实时 17³ 3D LUT 预览 + 静态 JPEG 编码前原位烘焙）
+- **视频录制菜单 (`0x105`)**：
+  - `Log type`：`N-Log / S-Log3 / Log3G10`
+  - `Video Log LUT`：`OFF / Rec709 / Film / HiCon / Custom`（仅视频 Log 监看预览，不烘焙进视频；`Custom` 槽位支持读取 `SD:/Z52/LUTS/LOG_LUT.ZLUT`）
+  - `N-RAW bitrate`：`Normal / Basic / Low / Fine`（对应 1.5 / 1.0 / 0.8 / 2.0 bpp，保 V60 60 MB/s 写入）
+  - `N-RAW format`：`4K / 4K OG / 6K / 6K OG`（4K/6K 16:9 与 3:2 OpenGate）
+- **设定菜单 (`0x297`)**：
+  - `False color`：`OFF / ARRI IRE / SmallHD`（自动避让原生 HUD 与菜单）
+  - `Shutter sound`：`Stock / Leica M / Mech DSLR / Film Click`（保持原厂 `固件版本` 原位不受影响）
+
+### 2.2 刷一次加载器与 SD 卡目录约定 (`SD:/Z52/WL.PATCH`)
+只需刷一次 `build/loader/eg2270_loader.bi`（176 KB 常驻加载器）；之后增删或更新功能，仅需替换 SD 卡上的 `Z52/WL.PATCH`（无需反复刷机；仅当加载器 ABI/跳板变动时，打包工具才会明确提示重刷加载器）：
+
+```text
+SD 卡根目录 (A:\ 或 B:\)
+└── Z52/
+    ├── WL.PATCH                   # 动态加载的功能补丁包（删掉即恢复 100% 原厂行为）
+    ├── WL.SKIP                    # [可选] 存在此空文件时跳过加载 WL.PATCH（紧急安全模式）
+    └── LUTS/
+        └── LOG_LUT.ZLUT           # [可选] Video Log LUT「Custom」槽位自定义 17³ LUT（cube2zlut.py 生成）
+```
 
 > **关于 Custom-DISP**：Nikon Z5 II (EXPEED 7) 原厂已内置完整的自定义显示屏循环（菜单 `d16`/`d17`/`g15`/`g16`：Display 1–5、波形图、直方图、虚拟水平仪、网格），因此本项目不重复实现。
+
+### 2.3 验证状态说明
+- **已在 QEMU 完整实测通过**：单次加载器 + `WL.PATCH` 双视图 W^X 动态加载执行、三菜单真按键浏览与勾选、False Color 实时预览与菜单遮挡保护、Photo 3D LUT 实时预览、Video Log LUT 菜单与门控、Custom Shutter Sound DRAM PCM 切换、N-RAW 码率/片门 TENC 表与 NCTG 替换、SNOR 断电重启持久性，以及 51/51 宿主机单元测试。
+- **需实机插卡最终确认**：由于当前 `qemu-z63` 虚拟 SD 槽为空槽桩（`[-E-]`），实体 SD 卡文件读写与照片模式硬件 JPEG 编码前烘焙（`0x40C9C89C`/`0x40C9C8E4`）已通过反汇编、单元测试与 QEMU 内存投递验证，实拍成片需在真机上确认。
 
 ---
 
