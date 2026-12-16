@@ -344,6 +344,15 @@ uint32_t z52_loader_try_load(void) {
     /* 8. SMP D-cache clean + broadcast I-cache invalidate across all 4 Cortex-A53 cores */
     z52_sync_icache_alias(code_rw, hdr.code_size);
 
+    /* 8b. Defense-in-depth: confirm 0x40200000..0x40C00000 has already been remapped from
+     *     NOR Flash to DRAM (0x40D6DE48) before branching to hdr.entry_va. If still mapped
+     *     to Flash, load_va reads 0x00000000 != first instruction at code_rw -> retry later. */
+    uint32_t rw_word   = *(volatile const uint32_t *)code_rw;
+    uint32_t exec_word = *(volatile const uint32_t *)(uintptr_t)hdr.load_va;
+    if (exec_word != rw_word) {
+        return Z52_LOADER_ST_IDLE;
+    }
+
     /* 9. Record metadata & invoke wl_patch_init(&ram->api) at VA_EXEC */
     ram->st.source       = (drive == 'Q') ? Z52_LOADER_SRC_QEMU_MB
                          : (drive == 'A') ? Z52_LOADER_SRC_SD_A

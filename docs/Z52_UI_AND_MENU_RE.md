@@ -1,6 +1,8 @@
-# Nikon Z5 II (C1.20) Native UI & Menu Engine Reverse-Engineering Reference
+# Nikon Z5 II (C1.20) 原生 UI 与菜单引擎逆向参考
 
-> 本文档持久化记录 Z5 II C1.20 (`eg2270_0120i0.bi`) 菜单系统、页表、行表、事件表、动态文本槽以及视频/声音原生子页的逆向结果，供后续菜单与 UI 开发直接复用，避免重复反编译。
+> 本文档持久化记录 Z5 II C1.20 (`eg2270_0120i0.bi`) 菜单系统、页表、行表、事件表、动态文本槽以及视频/声音/固件版本原生子页的逆向结果，供后续菜单与 UI 开发直接复用，避免重复反编译。
+>
+> 相关参考：[docs/README.md](README.md) · [Z52_TECHNICAL_NOTES.md](Z52_TECHNICAL_NOTES.md) · [DEV_TESTING_AND_PITFALLS.md](DEV_TESTING_AND_PITFALLS.md) · [FEATURES_AND_ARCH.md](FEATURES_AND_ARCH.md)
 
 ---
 
@@ -30,7 +32,7 @@
 | **Custom (`a–g`)** | 铅笔 | `0x18A` (92 行) | `0x0A028BAC50` / `0x0A028EE5A8` | **`0x23F`** | `0x0A028BE4E0` / `0x0A028EF430` / `0x4054172C` / `0x40522140` |
 | **Setup (`照相机声音`)** | 橙色扳手 | `0x2D5` (6 行) | `0x0A028CEF20` / `0x0A028F1668` | **`0x2D7`** | `0x0A028CEFC0` / `0x0A028F16B8` / `0x405B3E68` / `0x405B3EEC` |
 
-> 注：Setup 顶层菜单为 `0x297`（51 行，`0x0A028CDBC0` / `0x0A028F0E70`），其中 row `[30]` 为 `照相机声音` (`item=0x37ba`，跳转 `0x2D5`)，row `[48]` 为 `固件版本` (`item=0x37a5`)。Custom Settings 分类页 `a–g` 为 `0x185`（`0x0A028BAAC0` / `0x0A028EE3A0`），统一展开列表页为 `0x18A`（`entry=0x40523D70`, `refresh=0x40524688`）。
+> 注：Setup 顶层菜单为 `0x297`（51 行，`0x0A028CDBC0` / `0x0A028F0E70`），其中 row `[30]` 为 `照相机声音` (`item=0x37ba`，跳转 `0x2D5`)，row `[48]` 为 `固件版本` (`item=0x37a5`，跳转 `0x2ED`)。Custom Settings 分类页 `a–g` 为 `0x185`（`0x0A028BAAC0` / `0x0A028EE3A0`），统一展开列表页为 `0x18A`（`entry=0x40523D70`, `refresh=0x40524688`）。
 
 ---
 
@@ -54,11 +56,17 @@
   - Custom `0x18A`：`0x40539248` / `0x40539254` / `0x40539260`
 
 ### 2.3 动态文本槽与样式引擎 (`FW_STYLE_WORDS_VA = 0x0A03423738`)
-- 槽位总数：**300 个（`0..299`）**，每槽 `24 B`（`0x0A03423738..0x0A03425358`），单槽文本长度上限 `50` 字节（`0x32`，见 `fw_text_store @ 0x403FF600`）。补丁菜单占用 `270..299`：`270` 为子页标题、`271..279` 为叶级子页选项（支持最多 **`MENU_MAX_OPTIONS = 9`** 项，如 `OFF` + 8 LUT 槽位）、`280..299` 由 `TextSlotAllocator` 动态分配。
+- 槽位总数：**300 个（`0..299`）**，每槽 `24 B`（`0x0A03423738..0x0A03425358`），单槽文本长度上限 `50` 字节（`0x32`，见 `fw_text_store @ 0x403FF600`）。当前严格分区分配（见 `z52patch/menu_gen.py` 与 `runtime/z52_fwver.c`）：
+  - **`0..24`**：尼康原厂动态槽（含 `0x2ED` 固件版本原厂条目等，补丁绝不触碰）
+  - **`268..269`**：`runtime/z52_fwver.c` 专用（`Z52_FWVER_SLOT_BADGE = 268`, `Z52_FWVER_SLOT_TEXT = 269`）
+  - **`270`**：`MENU_SLOT_SUB_TITLE`（四域共用叶级子页顶部标题）
+  - **`271..279`**：`MENU_SLOT_SUB_OPT_BASE`（叶级子页选项槽，支持最多 **`MENU_MAX_OPTIONS = 9`** 项，如 `OFF` + 8 LUT 槽位；`z52_menu_apply_font_slot` 覆盖 `271..299`）
+  - **`280..299`**：`TextSlotAllocator` 动态分配池（20 槽，分配给自定义父菜单项标签/右值及 `nraw_opengate` `0x111`/`0x113` 动态标签）
+- `runtime/z52_menu_kit.c` 同时导出 `z52_menu_register_dynamic()`（最多 `Z52_MENU_MAX_DYNAMIC` 项），供 `WL.PATCH` 运行期注册菜单项。
 - `fw_text_store(const char *ascii, uint32_t slot, uint32_t style)` (`0x403FF600`)：
-  - **左列行标题 / 子页选项**：`style = 4`（需配合 `z52_menu_apply_font` 匹配原厂主菜单字体大小）
+  - **左列行标题 / 子页选项**：`style = 4`（配合 `z52_menu_apply_font_slot` 匹配原厂主菜单字体大小）
   - **子页顶部标题**：`style = 3`
-  - **父菜单右列取值**（实测见 `0x405B3C90`、`0x40577E50`）：尼康原厂使用 **`style = 0x46` (70)**（右对齐紧凑小字），并配合 3–5 字符短码（如 `HIGH`、`N-Log`、`SDR`、`ARRI`、`Leica`），避免压住右侧 `>` 箭头。
+  - **父菜单右列取值**（实测见 `0x405B3C90`、`0x40577E50`）：尼康原厂使用 **`style = 0x46` (70)**（右对齐紧凑小字），并配合 3–6 字符短码（如 `HIGH`、`N-Log`、`SDR`、`ARRI`、`SmHD`），避免压住右侧 `>` 箭头。
 
 ### 2.4 核心 UI 固件函数（已反汇编验证）
 | 符号名 | VA | 签名 / 行为 |
@@ -70,11 +78,12 @@
 | `fw_text_bind` | `0x40403228` | `void (void *widget, uint32_t slot_or_strid)` — 绑定动态槽或静态文本到控件 |
 | `fw_widget_find` | `0x403A71AC` | `void *(uint32_t widget_id, void *list_at_win_plus_0x18)` — 查找窗口子控件 |
 | `fw_widget_show` | `0x40402FF0` | `void (void *widget, uint32_t visible)` — 显隐控件 |
+| `fw_widget_set_fg` / `_bg` | `0x40403028` / `0x40403030` | `void (void *widget, uint32_t idx, uint32_t color)` — 设置前/背景色（如 `0x00` 黑 / `0x3A` 白） |
 | `fw_row_enable` | `0x403FE3DC` | `void (void *row_widget, uint32_t disabled)` — `0` 启用、`1` 灰显 |
 | `fw_set_cursor` | `0x403BA890` | `void (void *window, uint32_t item_id)` — 定位高亮光标 |
 | `fw_set_mark` | `0x403BA900` | `uint64_t (void *window, uint32_t item_id, uint32_t on)` — 设置右侧勾选/选中框 |
-| `fw_prop_get` | `0x403F8D44` | `uint32_t (uint32_t prop_id)` — 读取固件属性（如 `0x06000F06` = 视频文件类型 `vft`） |
-| `fw_prop_set` | `0x403F8D48` | `void (uint32_t prop_id, uint32_t val)` — 写入固件属性 |
+| `fw_prop_get` / `_set` | `0x403F8D44` / `0x403F8D48` | 读写 32 位固件属性（如 `0x06000F06` = 视频文件类型 `vft`） |
+| `fw_fwver_is_update` | `0x403F8D2C` | `uint32_t (uint32_t flag_id)` — 查询 16 位 UI 标志（`0x111` 在 SD 升级确认页返回非零） |
 
 ---
 
@@ -89,10 +98,12 @@
 - **`0x113` (`Frame size/frame rate`)**：`p=0x0A028C3A30`, `entry=0x40576ECC`, `refresh=0x40577874`, `OK=0x4057B400`, `cnt=127`
   - 顶部副标题控件 ID = **`0x6A2`**（由 `0x40576F24` 查找并绑定文件类型名，可在 3:2 模式下绑定为 `"N-RAW 12-bit 3:2 (NEV)"`）。
   - 元数据表 `0x429F6750`（每项 `24 B = 6 × uint32_t`：`{item_id, vft, fps_code, res_code, extra, icon}`），`vft == 6`（N-RAW）关键行：
-    - `[75..77]` `item=0x305e / 0x305f / 0x3060`：**6K FX 30p/25p/24p**（原厂禁用占位，自带原生 `6K 30p/25p/24p` 图标 `val=6177/6179/6181`！）
-    - `[87..89]` `item=0x3063 / 0x3064 / 0x3065`：**4K FX 30p/25p/24p**（原厂可见 `[FX] 4032×2268; 30p/25p/24p`，图标 `val=6199/6201/6203`）
+    - `[75..77]` `item=0x305e / 0x305f / 0x3060`：**原生 6K FX 30p/25p/24p**（原厂禁用占位，自带原生 `6K 30p/25p/24p` 图标 `val=6177/6179/6181`！）
+    - `[87..89]` `item=0x3063 / 0x3064 / 0x3065`：**原生 4K FX 30p/25p/24p**（原厂可见 `[FX] 4032×2268; 30p/25p/24p`，图标 `val=6199/6201/6203`）
     - `[99..101]` `item=0x306a / 0x306b / 0x306c`：**4K DX 30p/25p/24p**（原厂可见 `[DX] 3984×2240; 30p/25p/24p`）
-  - **复用方式**：放行 `[75..77]`，为 `[75..77]` 与 `[87..89]` 绑定动态文本槽（16:9 显示 `6048x3402` / `4032x2268`，3:2 显示 `6048x4032` / `4032x2688` 并隐藏 DX 行）；选中 6K/4K 行时同步更新 `nraw_opengate` 的 `format_mode` 并委托原厂 `0x4057B400` 切换 30p/25p/24p 帧率。
+  - **原生 6K 与 4K 复用方式（`features/video/nraw_opengate/nraw_opengate.c`）**：
+    - `z52_fsfr_entry()` 放行 `[75..77]` 并为 `[75..77]` 与 `[87..89]` 绑定动态标签（16:9 显示 `6048x3402` / `4032x2268`，3:2 显示 `6048x4032` / `4032x2688` 并隐藏 DX `[99..101]`，若原光标在 DX 则自动回落至 6K/4K FX 对应帧率）；
+    - **`z52_fsfr_pick_nraw()` 绝不将 6K 行 `[75..77]` 重定向至 4K 行 `[87..89]`**：原厂 `fw_fsfr_ok`（`0x4057B400`）查表 `0x429F6750` 原生写入 **`0x05000F4E = 6`（6K）** 与 `0x05000F50 = 6/7/8`（30p/25p/24p），配合 `0x4103BB48 -> 0x4103E540` 计划选择器钩子直通 Z5 II 原生 6K `REC6`（`0x0A029842B8`）管线！选中 `[87..89]` 则原生写入 `0x05000F4E = 4`（4K FX）。
 
 ### 3.2 `设定菜单 -> 照相机声音` (`0x2D5`) 与 `快门音类型` (`0x2D7`)
 - **`0x2D5` (`Camera sounds`)**：`p=0x0A028CEF20`, `entry=0x405B3B30`, `refresh=0x405B3BB4`, `cnt=6`
@@ -109,37 +120,44 @@
   - `[85]` `0x32C4` `Limit zebra pattern tone range`
   - `[87]` `0x34B2` `Brightness information display` (`亮度信息显示`)
 
+### 3.4 `固件版本页` (`0x2ED`) 底部第 4 行徽章与状态文本 (`runtime/z52_fwver.c`)
+- **入口钩子**：`.data` 函数指针 `FW_FWVER_ENTRY_PTR_VA = 0x0A028F1F50` 原指向 `fw_fwver_entry (0x405B07A8)`，替换为纯只读包装 `z52_fwver_entry()`（同时编入常驻加载器与静态固件）。
+- **升级确认页保护**：先调用原厂 `fw_fwver_entry(window)`，随后调用 **`fw_fwver_is_update(0x111u)`（`0x403F8D2C`）**；若返回非零（SD 卡官方固件升级确认屏）直接退出，100% 保留原厂升级界面。
+- **底部第 4 行原生空闲控件**（完全不碰左上 `[C]` `0x1037/0x1038` 或右上镜头 `[LF]` `0x1039/0x103A`）：
+  - **徽章 `0x0CFE`**（`(143,254)-(183,290)`，style `0x0208`，黑字 `0x00` 白底 `0x3A`，动态槽 **`268`**）：常驻加载器模式显示 `"WL"`，静态固件显示 `"CF"`；
+  - **状态行 `0x105C`**（`(236,262)-(652,290)`，宽 416 px，style `0x0228`，白字 `0x3A` 黑底 `0x00`，动态槽 **`269`**）：按 `z52_loader_state()` 实时显示 `"Loader v1 + Patch OK (6T/99H)"`、`"(WL.SKIP)"`、`"(ERR: BAD ID/CRC/ABI/HDR/INIT)"`、`"(No Patch)"` 或静态标签 `"Z52 CFW Static"`。
+
 ---
 
 ## 4. QEMU 实测验证发现（C1.20 UI 引擎内部细节）
 
-The following hardware/UI engine details were verified live in QEMU against `eg2270_full.bi` and `eg2270_loader.bi + Z52/WL.PATCH`:
+以下硬件与 UI 引擎内部行为均已在 QEMU 中基于 `eg2270_full.bi` 与 `eg2270_loader.bi + Z52/WL.PATCH` 实测验证：
 
-### 4.1 Leaf Sub-Page Viewport Geometry (`PageDesc +0x20 .. +0x30`)
-- A Page Descriptor's `+0x20..+0x37` stores `(u16 count, rect1{x,y,w,h}, rect2{x,y,w,h})` for the scrollable option list:
-  - Clean `0x114` list viewport: `+0x20 = 0x02C4003A004C0000 | count`, `+0x28 = 0x02C4003A004C01E0`, `+0x30 = 0x00000000000001E0` (`x=76, y=58, w=708, h=480`).
-  - Stock `0x0BC` (Photo) has `0x0` for both rects -> renders a black empty body unless `+0x20..+0x30` are populated with `FW_SUB_GEOM_CLEAN_*`.
-  - Stock `0x23F` (Custom) has `x=0, y=0x74`, and `0x2D7` (Setup) has `y=0x74` (subtitle gap). Overwriting with `FW_SUB_GEOM_CLEAN_*` aligns all 4 domain sub-pages identically.
+### 4.1 叶级子页视口几何（`PageDesc +0x20 .. +0x30`）
+- 页描述符的 `+0x20..+0x37` 存放可滚动选项列表的 `(u16 count, rect1{x,y,w,h}, rect2{x,y,w,h})`：
+  - 标准干净的 `0x114` 列表视口：`+0x20 = 0x02C4003A004C0000 | count`、`+0x28 = 0x02C4003A004C01E0`、`+0x30 = 0x00000000000001E0`（`x=76, y=58, w=708, h=480`）。
+  - 原厂 `0x0BC`（照片域）两个矩形全为 `0x0`——若不向 `+0x20..+0x30` 写入 `FW_SUB_GEOM_CLEAN_*`，主体会渲染为空白黑屏。
+  - 原厂 `0x23F`（自定义设定域）为 `x=0, y=0x74`，原厂 `0x2D7`（设定域）为 `y=0x74`（预留副标题空隙）；统一覆写为 `FW_SUB_GEOM_CLEAN_*` 后，4 个菜单域的子页几何完全一致。
 
-### 4.2 Shared Leaf Sub-Page Event Table (`0x2B7` Hardware OK)
-- Stock `0x0BC` (Photo) omits event `0x2B7` (hardware OK button press) and contains page-specific handlers (`0x18C`, `0x113`, `0x2DC`).
-- All 4 domain leaf sub-pages (`0x0BC`, `0x114`, `0x23F`, `0x2D7`) safely share one canonical 14-entry OK transition table cloned from `0x114` (`z52_menu_ok_trans`, containing `0x2B2` Right, `0x2B7` OK, `0x2DA` Touch OK -> `z52_menu_pick_custom` -> `0x6E3` pop-back).
+### 4.2 共享叶级子页事件表（`0x2B7` 实体 OK 键）
+- 原厂 `0x0BC`（照片域）遗漏了事件码 `0x2B7`（机身实体 OK 键按下），并夹带页面专用回调（`0x18C`、`0x113`、`0x2DC`）。
+- 4 个菜单域的叶级子页（`0x0BC`、`0x114`、`0x23F`、`0x2D7`）均可安全复用同一套从 `0x114` 克隆的标准 14 项 OK 事件转移表（`z52_menu_ok_trans`，完整包含 `0x2B2` 右键、`0x2B7` 实体 OK 键、`0x2DA` 触摸确认 → `z52_menu_pick_custom` → `0x6E3` 返回父页）。
 
-### 4.3 ASCII Label Font Face in CJK Languages (`FW_LANG_EN = 1`)
-- In the 29-language table, `lang=0` is Japanese, `lang=1` is English, `lang=8` is Simplified Chinese.
-- Querying `fw_font_face(ZH, 1268)` maps ASCII lowercase `'q'` to a Nikon circled-square icon glyph (`[■]`).
-- Always querying `FW_LANG_EN` (`1u`) in `z52_menu_apply_font_slot` yields clean native Latin glyphs for ASCII menu labels across all UI languages (ZH/JP/EN).
+### 4.3 中日文界面下的 ASCII 标签字库（`FW_LANG_EN = 1`）
+- 在 29 语言表中：`lang=0` 为日文、`lang=1` 为英文、`lang=8` 为简体中文。
+- 调用 `fw_font_face(ZH, 1268)` 返回的字库会将 ASCII 小写字母 `'q'` 映射为尼康私有带框方块图标字形（`[■]`）。
+- 在 `z52_menu_apply_font_slot` 中始终固定传入 `FW_LANG_EN`（`1u`）查询字体，即可在简中/日文/英文界面下均渲染出干净统一的原生拉丁字形。
 
-### 4.4 Custom Settings (`0x18A`) Category Table & Left Badge Widget (`0x4B1D`)
-- `0x405240AC` (`get_category_for_cur_row`) looks up `row[6]` (`item_id`) in a 90-entry `.rodata` table at `0x429E400C` (stride `20 B`: `{u32 id2, u32 item_id, u32 cat_1based, u32 badge_icon, u32 style}`).
-- Unknown `item_id`s return `cat=7` -> `0x40523FA8` falls back to icon `0` (hourglass `⏳`) and string `0` in the top header.
-- **Zero-`.text`-patch solution**: Stock row `76` (`item_id = 0x344E`, label `0x43D 'Disable'`) is a permanently hidden `g`-category (`cat=7 -> g Video`) placeholder already in `0x429E400C`. Relocating row `76` to `after_stock_row=84` (below `g12 Zebra pattern`), unhiding `0x344E` in `z52_menu_custom_entry`, and hiding its left badge widget `0x4B1D` (`fw_widget_show(fw_row_value(w, 0x344E, 0x4B1D), 0)`) preserves the native `g Video` title bar and keeps `0x18A` at exact stock 92 rows.
+### 4.4 自定义设定（`0x18A`）分类表与左侧徽章控件（`0x4B1D`）
+- `0x405240AC`（`get_category_for_cur_row`）用 `row[6]`（`item_id`）在 `.rodata` 的 90 项分类表 `0x429E400C`（步长 `20 B`：`{u32 id2, u32 item_id, u32 cat_1based, u32 badge_icon, u32 style}`）中反查章节归属。
+- 未知 `item_id` 会触发 `0x40523FA8` 回退到图标 `0`（沙漏 `⏳`）与字符串 `0`，导致顶部标题栏错乱。
+- **零 `.text` 补丁方案**：原厂第 `76` 行（`item_id = 0x344E`，原标签 `0x43D 'Disable'`）是 `0x429E400C` 中已注册为 `g` 类（`cat=7 -> g 视频`）但永久隐藏的占位行；将其重定位到 `after_stock_row=84`（`g12 条纹图案` 正下方），在 `z52_menu_custom_entry` 中取消隐藏 `0x344E`，并隐藏其左侧编号徽章控件 `0x4B1D`（`fw_widget_show(fw_row_value(w, 0x344E, 0x4B1D), 0)`），既保持原生 `g 视频` 顶栏又维持 `0x18A` 精确 92 行。
 
-### 4.5 Dynamic Text Binding on Stock Widgets & Row Widgets
-- Row child widget IDs (`0x403B1BA8..0x403BF680`): `0x4B19` (`FW_MENU_VALUE_WIDGET`) = right value / left filmstrip icon (`r[5]`), `0x4B1A` (`FW_MENU_CHEVRON_WIDGET`) = `>` chevron, `0x4B1D` (`FW_MENU_BADGE_WIDGET`) = `0x18A` left badge.
-- The **row main label (`r[0]`) lives directly on `row_w`** (`fw_widget_find(item_id, window + 0x18)`): `[row_w + 0x08] = text_id`, `[row_w + 0x0C] = mode` (`2` = static localized string, `3` = dynamic slot `0..299`, set automatically by `r[4] | 0x200`).
-- Because Nikon creates `row_w` **before** calling `page_entry`, `page_entry` must call `fw_text_bind(row_w, slot)` after `fw_text_store(...)` to trigger `0x40331034 -> 0x40329078` (glyph cache flush + `dirty=1` at `[row_w + 0x3C]`).
-- For standalone static text widgets (like `0x113`'s subtitle `0x06A2`, whose `mode == 2`), `0x40331034` rejects direct `2 -> 3` transitions. Use Nikon's 3-step conversion sequence (from `fw_vft_refresh @ 0x40577E14`):
-  1. `fw_widget_clear_text(w)` (`0x404030A4`)
-  2. `fw_widget_init_dyn_text(w)` (`0x403FE724`)
-  3. `fw_widget_set_text_mode(w, 3u, slot)` (`0x40402FC0`)
+### 4.5 原厂独立控件与列表行控件的动态文本绑定
+- 行内子控件 ID（`0x403B1BA8..0x403BF680`）：`0x4B19`（`FW_MENU_VALUE_WIDGET`）= 右列值 / 左侧分辨率帧频图标（`r[5]`）、`0x4B1A`（`FW_MENU_CHEVRON_WIDGET`）= 右侧 `>` 箭头、`0x4B1D`（`FW_MENU_BADGE_WIDGET`）= `0x18A` 左侧编号徽章。
+- **行主标题（`r[0]`）直接挂在 `row_w` 自身**（`fw_widget_find(item_id, window + 0x18)`）：`[row_w + 0x08] = text_id`，`[row_w + 0x0C] = mode`（`2` = 静态多语言字符串、`3` = 动态文本槽 `0..299`，由 `r[4] | 0x200` 自动置位）。
+- 由于尼康在调用 `page_entry` **之前**就已创建 `row_w`，`page_entry` 在 `fw_text_store(...)` 之后必须补调 `fw_text_bind(row_w, slot)` 以触发 `0x40331034 -> 0x40329078`（清空字形缓存并将 `[row_w + 0x3C]` 置 `dirty=1`）。
+- 对于独立静态文本控件（如 `0x113` 顶部副标题 `0x06A2`，其初始 `mode == 2`），`0x40331034` 会直接拒绝 `2 -> 3` 状态转换，必须使用尼康原厂三步转换序列（取自 `fw_vft_refresh @ 0x40577E14`）：
+  1. `fw_widget_clear_text(w)`（`0x404030A4`）
+  2. `fw_widget_init_dyn_text(w)`（`0x403FE724`）
+  3. `fw_widget_set_text_mode(w, 3u, slot)`（`0x40402FC0`）

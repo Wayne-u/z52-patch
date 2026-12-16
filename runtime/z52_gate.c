@@ -89,3 +89,25 @@ void z52_gate_boot_trampoline(int temp_c) {
     z52_gate_poll();
     fw_set_batt_temp(temp_c);
 }
+
+/*
+ * Single-threaded CPU0 boot & warm-resume state reset trampoline (0x40D6C3A0 -> fw_early_boot_remap).
+ *
+ * On Nikon Z5 II standby/sleep, DDR stays in self-refresh while EXPEED 7 powers down.
+ * On wake-up (warm resume), CPU0 re-enters 0x40160000 -> 0x40D6C344 with 0x40200000..0x40C00000
+ * initially mapped to NOR Flash (where WL.PATCH at 0x40900000 is all zeros) and .data/.bss reset,
+ * while 0x0A165F0000..0x0A165FFFFF (Z52_STATE_RAM_VA) still retains pre-sleep state!
+ *
+ * Zeroing the entire 64 KB state RAM here — before any RTOS task, tick, or hook trampoline can
+ * run — prevents stale loader pointers from jumping into unmapped 0x40900000 (UDF #0 hang) and
+ * ensures all core/driver/feature states cleanly re-initialize and re-apply after wake-up.
+ */
+void z52_gate_early_reset_trampoline(uint32_t warm_resume) {
+    volatile uint64_t *p = (volatile uint64_t *)(uintptr_t)Z52_STATE_RAM_VA;
+    uint32_t words = Z52_STATE_RAM_SIZE / (uint32_t)sizeof(uint64_t);
+    for (uint32_t i = 0u; i < words; i++) {
+        p[i] = 0ULL;
+    }
+    __asm__ volatile("dsb ish\ndmb ishst\n" ::: "memory");
+    fw_early_boot_remap(warm_resume);
+}

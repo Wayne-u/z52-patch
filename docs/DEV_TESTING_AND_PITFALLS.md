@@ -1,8 +1,8 @@
 # Nikon Z5 II (C1.20) 自动化测试工作流、脚本模板与开发避坑指南
 
-> 本文档面向 Z5 II C1.20 自制固件开发与回归测试，总结已实测验证的 **无头 QEMU 自动化测试范式、QSD1/QSD2 虚拟 SD 投递、可复用脚本模板、工具链自检流程**，以及开发过程中真实踩过的 **16 类关键工程坑与根因修复方案**。
+> 本文档面向 Z5 II C1.20 自制固件开发与回归测试，总结已实测验证的 **无头 QEMU 自动化测试范式、QSD1/QSD2 虚拟 SD 投递、可复用脚本模板、工具链自检流程**，以及开发与实机排障过程中真实踩过的 **27 类关键工程坑与根因修复方案**。
 >
-> 相关参考：[docs/Z52_TECHNICAL_NOTES.md](Z52_TECHNICAL_NOTES.md) · [docs/Z52_UI_AND_MENU_RE.md](Z52_UI_AND_MENU_RE.md) · [docs/FEATURES_AND_ARCH.md](FEATURES_AND_ARCH.md)
+> 相关参考：[docs/README.md](README.md) · [Z52_TECHNICAL_NOTES.md](Z52_TECHNICAL_NOTES.md) · [Z52_UI_AND_MENU_RE.md](Z52_UI_AND_MENU_RE.md) · [Z52_ISP_DISP_COLOR_RE.md](Z52_ISP_DISP_COLOR_RE.md) · [Z52_IMX410_SENSOR_MODES.md](Z52_IMX410_SENSOR_MODES.md) · [FEATURES_AND_ARCH.md](FEATURES_AND_ARCH.md)
 
 ---
 
@@ -18,7 +18,7 @@
   - 删除旧的 `qmp.sock`、`frame.ppm`、`z52_run.log`
 - **精确启动参数**：
   ```bash
-  ~/z52-qemu-build/qemu-z63/build/qemu-system-aarch64 \
+  Z52_COLOR_PIPE=auto ~/z52-qemu-build/qemu-z63/build/qemu-system-aarch64 \
     -name z52-qa -cpu cortex-a53 -smp 4,maxcpus=5 \
     -bios build/full/eg2270_full.bi \
     -serial null -monitor none -display none \
@@ -83,6 +83,9 @@
 | `gate_state` | `0x0A165F0000` | `+0x00 magic (0x5A353247)`, `+0x08 state`, `+0x14 arm_source`, `+0x1C poll_count` | 确认补丁心跳存活及 `ARMED` 来源 |
 | `persist_state` / Word 1 & 2 | `0x0A165F0040` / `0x0A03EA2374` (`0x0F0B`) & `0x0A03EA23C8` (`0x0F20`) | Word 1 (`FC/Shutter/N-RAW/Log`), Word 2 (`bits 0..3 photo_lut`, `bits 4..7 log_lut`, `0xA000` + CRC-8) | 验证双字 SNOR 持久化落盘与重启恢复 |
 | `menu_state` | `0x0A165F0060` | `+0x00 video_entry_cnt`, `+0x04 video_refresh_cnt`, `+0x08 open_custom_cnt`, `+0x0C sub_entry_cnt`, `+0x10 pick_cnt`, `+0x14 active_custom_idx` | **UI 导航同步核心判据** |
+| `lv_pipe_ctrl` | `0x0A165F00C0` | `+0x00 fc_lut_va`, `+0x18 fc_frames`, `+0x30 active_owner`, `+0x34 skip_count`, `+0x38 last_y_va` (`0x0C..`/`0x0E..`) | 确认伪色 WB 缓存路径与 4 槽去重环 |
+| `isp_mipu_state` | `0x0A165FD000` | `+0x00 magic (0x5A354D50)`, `active`, `fit_cnt`, `s1_hits`, `s2_hits` | 验证 Photo LUT 0%-CPU 硬件 `MIPU_LV` |
+| `disp_va_state` | `0x0A165FE000` | `+0x00 magic (0x5A355641)`, `m0_owner`, `m1_override`, `uploads`, `cb_inv_cnt` | 验证 Video Log LUT 0%-CPU 硬件 View Assist |
 | `loader_state` | `0x0A165FF000` | `+0x00 magic (0x5A353244)`, `+0x08 loaded`, `+0x1C tick_cnt`, `+0x20 hook_cnt`, `+0x2C last_status`, `+0x30 probe_ticks`, `+0x34 done` | 验证 `NO_FILE / BAD_CRC / BAD_ID / SKIPPED / OK` 及注册数 |
 
 - **四大同步模式**：
@@ -232,9 +235,9 @@ def inject_mailbox(rel_path: bytes, payload: bytes, gdb_port: int = 1234) -> Non
 每次修改工具链、运行时或功能模块后，先跑纯宿主机门禁再跑 QEMU 集成测试：
 
 ```bash
-# 1. 全套 5 阶段工具链自检（必跑门禁：当前 63/63 单元测试）
+# 1. 全套 5 阶段工具链自检（必跑门禁：当前 64/64 单元测试）
 python3 tools/selftest.py
-#   [1/5] 发现并执行 tests/test_*.py 全部宿主机单元测试（特征依赖/冲突、分配器、Hook总线、9选项动态菜单、8槽LUT/SNOR Word 2、N-RAW/Shutter/FC、WL.PATCH纯RO与loader_id）
+#   [1/5] 发现并执行 tests/test_*.py 全部宿主机单元测试（特征依赖/冲突、分配器、Hook总线、9选项动态菜单、8槽LUT/SNOR Word 2、N-RAW 46站位/Shutter/FC、64槽加载器/53活跃槽与纯RO WL.PATCH loader_id=0x66fbc9fa）
 #   [2/5] host clang AArch64 交叉编译 + ELF 重定位（校验命名 FW_FUNCS 解析）
 #   [3/5] Image 零洞检查 + AES-256-CTR/加盐SHA-1/CRC16 重打包 + 独立 verify_package_pair 双向校验
 #   [4/5] 所有 PRESETS（base/log/default/full）dry-run 构建与洞/RAM 统计
@@ -242,7 +245,7 @@ python3 tools/selftest.py
 
 # 2. 单独快速跑某个模块测试
 python3 -m unittest discover -s tests -v
-python3 -m unittest tests/test_photo_lut.py tests/test_multi_menu.py tests/test_wl_patch.py -v
+python3 -m unittest tests/test_photo_lut.py tests/test_multi_menu.py tests/test_nraw_opengate.py tests/test_wl_patch.py -v
 ```
 
 ---
@@ -255,11 +258,11 @@ python3 -m unittest tests/test_photo_lut.py tests/test_multi_menu.py tests/test_
 - **根因**：`eg2270_0120i0.bi` 中 `.text`/`.rodata` 基址为 `0x40160000`（文件偏移 `0x0`），而 `.data` 虚拟地址为 **`0x0A02808000`**，对应文件偏移 **`0x482B000`**，两者差值为 **`DATA_DELTA = 0x0A02808000 - 0x482B000 = 0x9FDFDD000`**（手算极易把 `0x9FDFDD000` 误算成 `0x9FDFFD000`）。
 - **已验证修复**：**绝不手算偏移**；所有脚本和补丁构建统一通过 `z52patch.image.Image`（`read`/`u32`/`u64`/`put`）或 `z52patch.image.va_to_offset(va)` / `extent(va, len)` 访问，由 `firmware/z52_c120/package.json` 单一数据源驱动并自动拦截跨地址域越界。
 
-### 坑 2：`llvm-objdump-21` 不支持 `-b binary` 反汇编裸固件切片
+### 坑 2：`llvm-objdump-21` 不支持 `-b binary`，且 `--adjust-vma` 在 LLVM 21 下会报错/错乱分支目标
 
-- **现象**：执行 `llvm-objdump-21 -b binary -m aarch64 -D slice.bin` 直接报错退出（不同于 GNU `aarch64-linux-gnu-objdump`）。
-- **根因**：LLVM `llvm-objdump` 仅接受标准对象容器（ELF/Mach-O/COFF），不支持原始无头二进制输入。
-- **已验证修复**：用 10 行 Python 给裸固件切片包一层最小单节 **ELF64 AArch64 (`ET_REL`/`ET_EXEC`, `e_machine=183`)** 头，直接喂给 `llvm-objdump-21 -d`：
+- **现象**：执行 `llvm-objdump-21 -b binary -m aarch64 -D slice.bin` 直接报错退出；给 `ET_REL` 对象传 `--adjust-vma <va>` 在 LLVM 21 下同样可能报错或导致 PC 相对分支地址计算偏移。
+- **根因**：LLVM `llvm-objdump` 仅接受标准对象容器，且 `ET_EXEC` 单个 `PT_LOAD` 段（`p_vaddr = p_paddr = va`）自带准确基址，无需 `--adjust-vma`。
+- **已验证修复**：用 10 行 Python 给裸固件切片包一层最小 **ELF64 AArch64 `ET_EXEC`**（`e_type=2`, `e_machine=183`, 单个 `PT_LOAD` `p_vaddr=va`，基址 `0x40160000`），直接调用 `llvm-objdump-21 -d`（**切勿使用 `--adjust-vma`**）：
   ```python
   import struct, subprocess, tempfile
   from pathlib import Path
@@ -267,28 +270,22 @@ python3 -m unittest tests/test_photo_lut.py tests/test_multi_menu.py tests/test_
   def disasm_slice(fw_bytes: bytes, va: int, size: int) -> str:
       off = va - 0x40160000
       code = fw_bytes[off : off + size]
-      shstr = b"\x00.text\x00.shstrtab\x00"
-      code_off = 64
-      shstr_off = code_off + len(code)
-      shoff = (shstr_off + len(shstr) + 7) & ~7
+      code_off = 64 + 56  # EHDR(64) + PHDR(56)
       ehdr = struct.pack("<16sHHIQQQIHHHHHH",
-          b"\x7fELF\x02\x01\x01" + bytes(9), 1, 183, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 3, 2)
-      sh0 = bytes(64)
-      sh_text = struct.pack("<IIQQQQIIQQ", 1, 1, 6, va, code_off, len(code), 0, 0, 4, 0)
-      sh_str  = struct.pack("<IIQQQQIIQQ", 7, 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0)
-      elf = ehdr + code + shstr + bytes(shoff - shstr_off - len(shstr)) + sh0 + sh_text + sh_str
-      with tempfile.NamedTemporaryFile(suffix=".o") as f:
-          Path(f.name).write_bytes(elf)
-          return subprocess.check_output(["llvm-objdump-21", "-d", "--adjust-vma", hex(va), f.name], text=True)
+          b"\x7fELF\x02\x01\x01" + bytes(9), 2, 183, 1, va, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+      phdr = struct.pack("<IIQQQQQQ", 1, 5, code_off, va, va, len(code), len(code), 0x1000)
+      with tempfile.NamedTemporaryFile(suffix=".elf") as f:
+          Path(f.name).write_bytes(ehdr + phdr + code)
+          return subprocess.check_output(["llvm-objdump-21", "-d", f.name], text=True)
   ```
 
-### 坑 3：常驻加载器的纯只读（Pure-RO）约束
+### 坑 3：常驻加载器与 `WL.PATCH` 的纯只读（Pure-RO）约束
 
-- **现象**：向 `runtime/z52_loader.c` 或 `runtime/z52_fs.c` 添加静态变量或字符串指针数组（如 `static const char *paths[] = {...};`）后，链接失败并报 `Mutable or non-PROGBITS section not allowed: .data / .bss / .data.rel.ro`。
-- **根因**：常驻加载器直接链接在闪存 ROX 代码洞（`0x408D4000..0x408FFFFF`），`z52patch/linker.py`（`link_elfs`）强制校验所有分配节必须满足 `sh_type == SHT_PROGBITS && !(sh_flags & SHF_WRITE)`——任何 `.data`、`.bss` 或带可写标志的 `.data.rel.ro` 指针表都会在物理上无法写入或触发校验拒绝。
+- **现象**：向 `runtime/` 或 `features/` 添加可写静态变量或非双重 `const` 指针数组（如 `static const char *paths[] = {...};`）后，链接失败并报 `Mutable or non-PROGBITS section not allowed: .data / .bss / .data.rel.ro`。
+- **根因**：常驻加载器与静态固件直接链接在闪存 ROX 代码洞，`z52patch/linker.py`（`link_elfs`）强制校验所有分配节必须满足 `sh_type == SHT_PROGBITS && !(sh_flags & SHF_WRITE)`；当前 `WL.PATCH` 同样保持 100% Pure-RO（`data=0 B, bss=0 B`）。
 - **已验证修复**：
-  1. 常驻加载器零 `.data` / 零 `.bss`：所有运行期可变状态统一放在固定 RW RAM 结构体（`Z52_RAM_LOADER_VA = 0x0A165FF000`、`Z52_STATE_RAM_VA = 0x0A165F0000`），通过 `magic` 字段做首次懒初始化；
-  2. 避免静态指针数组（易生成 `.data.rel.ro`），改用内联 `if` 分支、`static const` 纯标量数组或栈上局部缓冲；若需常量指针数组务必双重 `const`（`static const char *const arr[]`）并由链接器验证通过。
+  1. 零 `.data` / 零 `.bss` / 零 `.data.rel.ro`：所有运行期可变状态统一放在固定 RW RAM 结构体（`Z52_STATE_RAM_VA`、`RamAllocator` 槽位及 `+0xD000/+0xE000/+0xF000` 驱动槽），通过 `magic` 字段做首次懒初始化；
+  2. 避免可写静态指针数组，改用内联 `if` 分支、`static const` 纯标量数组或双重 `const`（`static const char *const arr[]`）。
 
 ### 坑 4：FAT32 8.3 短文件名回退（`WL.PATCH` 找不到）
 
@@ -358,27 +355,27 @@ python3 -m unittest tests/test_photo_lut.py tests/test_multi_menu.py tests/test_
   1. 自动化脚本从 `固件版本` 直接 `up 13` 跳过 `静音模式`，并每次启动从干净 `qemu/snor_user_z52.bin` 复制 `snor_run.bin`；
   2. 实机或交互测试中如见 `照相机声音` 灰显，先关闭设定菜单中的「静音模式」。
 
-### 坑 11：`z52patch` 三层架构解耦规范（严禁跨层硬编码）
+### 坑 11：`z52patch` 三层架构解耦规范（严禁跨层硬编码与特性互耦）
 
-- **现象**：若在 `runtime/` 或 `z52patch/` 中硬编码某功能的项 ID、文本槽号、RAM 偏移或业务常量，会导致任意 `--features` 子集构建失败、功能间槽位冲突，甚至迫使每次改功能都必须重刷常驻加载器。
+- **现象**：若在 `runtime/` 或 `z52patch/` 中硬编码某功能的项 ID、文本槽号、RAM 偏移或业务常量，或让两个 `features/*` 直接相互 `#include`，会导致子集构建失败、槽位冲突，并破坏加载器稳定性。
 - **三层边界铁律**：
-  1. **固件描述层（`firmware/z52_c120/`）**：仅存放目标固件单一数据源（`package.json`、`symbols.py`、`menu_catalog.py`、`fw_api.h`），**零业务逻辑**；
-  2. **通用框架与运行时层（`z52patch/`、`runtime/`）**：仅提供机制不写策略——`RamAllocator` 分配状态 RAM（保留顶端 4 KB `LOADER_RAM_VA`）、`TextSlotAllocator` 分配动态槽（`280..299`，`271..279` 支持最多 `MENU_MAX_OPTIONS = 9` 选项）、`HookSpec` 管理共享 BL 挂点、`MenuItemSpec` / `z52_menu_kit.c` 管理四域原生菜单、`z52_lut_io.c` 提供纯 RO 的 256 KB 共享 LUT 池；**严禁出现具体功能名称、常量或特判分支**；
-  3. **功能模块层（`features/<domain>/<name>/`）**：完全自包含，持有各自的 C 源码、原生子页扩展（如 `nraw_opengate` 对 `0x111`/`0x113` 的扩展）与持久化位域，通过声明式接口接入框架。
+  1. **Layer 1 — 目标固件描述层（`firmware/z52_c120/`）**：仅存放单一数据源（`package.json`、`symbols.py`、`menu_catalog.py`、`fw_api.h` 及模块化地址头 `z52_mmu_addrs.h`、`z52_disp_va_addrs.h`、`z52_isp_mipu_addrs.h`、`z52_og_addrs.{h,py}`），**零业务逻辑**；
+  2. **Layer 2 — 通用硬件驱动与运行时层（`z52patch/`、`runtime/`）**：仅提供机制与可复用驱动、不写业务策略——`runtime/z52_mem.h`（MMU 缓存别名与 D-cache）、`runtime/z52_disp_va.{h,c}`（DISP View Assist 驱动与拟合器，独占 `+0xE000`）、`runtime/z52_isp_mipu.{h,c}`（ISP `MIPU_LV` 驱动，独占 `+0xD000`）、`runtime/z52_lv_pipe.{h,c}`（60-FPS NEON 伪色帧管线）、`runtime/z52_loader.{h,c}`（64 槽通用跳板，独占 `+0xF000`）、`RamAllocator`（强制 `< +0xD000`）、`TextSlotAllocator`（`280..299`）；**严禁出现具体功能名称、原厂原始十六进制地址或特判分支**；
+  3. **Layer 3 — 功能模块层（`features/<domain>/<name>/`）**：薄策略、菜单回调、持久化与状态机，**严禁特性间直接 `#include`**（例如 `log` 与 `log_lut` 通过 `runtime/z52_disp_va` 完全解耦）。
 
 ### 坑 12：`WL.PATCH` 与常驻加载器的 `loader_id` 强绑定（`BAD_ID` 防错配）
 
 - **现象**：如果常驻加载器未校验 `loader_id`（旧版恒为 `0`），当用户在刷了旧版加载器的机器上放入新版 `WL.PATCH`（其跳板布局或符号变化）时，不会报错而可能跳转到错误地址。
 - **根因**：`z52_loader.c` 必须是纯 RO（不可写全局），不能通过 `.data` 注入构建哈希。
-- **已验证修复**：在 `runtime/z52_loader.c` 定义 `.rodata` 常量 `const volatile uint32_t z52_loader_id_const`，由 `patch.py --build-loader` 在打包阶段原地回填非零 ABI/跳板哈希（如 `0xf4b121bc`）；加载器校验 `hdr->loader_id` 不匹配即返回 **`Z52_LOADER_ST_BAD_ID (0x06)`** 拒绝加载并保持 100% 原厂启动（零 `.data`/`.bss`，已在 QEMU 翻转 `0xf4b121bc -> 0xf4b121bd` 实测触发 `BAD_ID`）。
+- **已验证修复**：在 `runtime/z52_loader.c` 定义 `.rodata` 常量 `const volatile uint32_t z52_loader_id_const`，由 `patch.py --build-loader` 按 `compute_loader_abi_hash()` 在打包阶段原地回填非零 ABI/跳板哈希（当前 64 槽/53 活跃槽版为 **`0x66fbc9fa`**）；加载器校验 `hdr->loader_id` 不匹配即返回 **`Z52_LOADER_ST_BAD_ID (0x06)`** 拒绝加载并保持 100% 原厂启动。
 
 ### 坑 13：AArch64 `stage="after"` BL 挂点看不到被 callee 覆写的 `x1` 输出指针 & NCTG `a1` 写错寄存器
 
-- **现象**：`nraw_opengate` 的码率行（`0x40D218C0`）和主动/编码几何（`0x4103E994` / `0x4103E934`）仅挂 `stage="after"` 时无法改写输出结构；NCTG 包装函数若改写 `a0` 而非 `a1` 会破坏输入上下文。
-- **根因**：上述三个固件函数签名均为 `void fn(const ctx *x0, out_buf *x1)`，且 callee 内部会覆写 `x1`，跳板在 `after` 阶段看到的 `regs[0..1]` 已是返回后的脏寄存器；NCTG 写回调的输出记录指针在 **`a1`**（`x1`），`a0` 仅是输入上下文。
+- **现象**：`nraw_opengate` 的码率行（`0x40D218C0`）和主动/编码/读出几何（`0x4103E994` / `0x4103E934` / `0x4103E8C0`）仅挂 `stage="after"` 时无法改写输出结构；NCTG 包装函数若改写 `a0` 而非 `a1` 会破坏输入上下文。
+- **根因**：上述固件函数签名均为 `void fn(const ctx *x0, out_buf *x1)`，callee 内部会覆写 `x1`，跳板在 `after` 阶段看到的 `regs[0..1]` 已是返回后的脏寄存器；NCTG 写回调的输出记录指针在 **`a1`**（`x1`），`a0` 仅是输入上下文。
 - **已验证修复**：
-  1. 全部 8 处 BL 挂点均成对注册 `before` + `after`（共 16 个 `HookSpec`）：`before` 捕获原始 `regs[1]` 到状态 RAM，`after` 校验指针并改写 `width`/`height`/`bits_per_second`；
-  2. 4 个 NCTG 包装函数（含新增宽度挂点 `0x0A02987CB0` → `0x406DB514`）一律仅写输出记录 **`a1`**，且按 `*(uint32_t *)(a0 + 0x20) == 6`（N-RAW）门控。
+  1. 凡需在返回后改写出参的 BL/B 挂点均成对注册 `before` + `after`（OpenGate 现覆盖 46 处站位 / 88 个 `HookSpec`）：`before` 捕获原始 `regs[0..1]`（按 CPU 核心分槽存入状态 RAM，或如 `MIPU_LV` 证实 callee 仅取 `(x0, x1)` 时通过 AAPCS 未使用寄存器 `regs[6..7]` 传递），`after` 校验指针并改写输出；
+  2. 4 个 NCTG 包装函数一律仅写输出记录 **`a1`**，且按 `*(uint32_t *)(a0 + 0x20) == 6`（N-RAW）门控。
 
 ### 坑 14：QEMU 下 `shutter_sound` 的 `slots_redirected_mask: 0x0` 与音频管理器启动竞态
 
@@ -391,35 +388,30 @@ python3 -m unittest tests/test_photo_lut.py tests/test_multi_menu.py tests/test_
 - **现象**：在 QEMU 中读取硬件 JPEG 寄存器 `0x15E20410..0x15E20434` 无法回读刚写入的 NV16 地址；若照片 LUT 的 JPEG 去重只比较 `(y_pa, uv_pa)` 而不随帧重置，实机连拍复用同一块 EXPEED 7 NV16 缓冲时第二张起会漏烘焙。
 - **根因**：`qemu-z63` 的 `z9lab` 对 `JPEG_0/1` 地址寄存器实现为只写桩；实机硬件预检与正式编码会在同一次拍摄内以相同 `(y_pa, uv_pa)` 触发两次，但下一次拍摄可能复用同一地址。
 - **已验证修复**：
-  1. `photo_lut.c` 引入短 TTL（`4` tick）、LiveView 刷新、模式切换和重扫自动复位去重状态，且烘焙前后执行完整 `dc ivac` / `dc civac` 缓存维护；
+  1. `photo_lut.c` 引入短 TTL（`4` tick）、LiveView 刷新、模式切换和重扫自动复位去重状态；静态拍照 NV16 烘焙已升级为经由 `runtime/z52_mem.h` 的 **WB 可缓存 `0x0C/0x0E` 路径 + 4 顶点四面体 17³ 插值 + 完整 `dc ivac` / `dc civac` 维护**；
   2. 验证策略采用**双层闭环**：QEMU 内核态验证客体 RX 空间 BL 站位（`0x40C9C89C`/`0x40C9C8E4`）及加载器跳板槽 `0,1` 已准确指向 `z52_photo_lut_pre_jpeg`，同时用宿主机编译 C 行为测试（`tests/test_photo_lut.py::TestPhotoLutRuntimeBehavior`）完整验证 NV16 烘焙像素值、连续同 PA 去重复位与 D-cache 维护调用。
 
 ### 坑 16：SNOR Word 1 空间耗尽时扩展双字持久化（`0x0F20` @ `0x0A03EA23C8`）
 
 - **现象**：原有持久化字 `0x0F0B`（`0x0A03EA2374`）的 13 位可用载荷已用 12 位，无法容纳两个 4-bit（`0..8`）8 槽 LUT 索引。
 - **根因**：直接改写加载器导出 ABI 会迫使所有用户重刷 `eg2270_loader.bi`。
-- **已验证修复**：通过反汇编定位到第 2 个结构完全一致的 1-byte-in-4-byte SNOR 设置项 **`0x0F20`（`FW_PERSIST_WORD2_VA = 0x0A03EA23C8`）**，在 `runtime/z52_persist.h` 中全部以 **`static inline`** 实现 `z52_persist2_*`（同样保留原厂低 8 位 + `0xA000` 魔数 + CRC-8），`WL.PATCH` 直接内联使用，**常驻加载器 ABI v1 零改动、零重刷**。
+- **已验证修复**：通过反汇编定位到第 2 个结构完全一致的 1-byte-in-4-byte SNOR 设置项 **`0x0F20`（`FW_PERSIST_WORD2_VA = 0x0A03EA23C8`）**，在 `runtime/z52_persist.h` 中全部以 **`static inline`** 实现 `z52_persist2_*`（同样保留原厂低 8 位 + `0xA000` 魔数 + CRC-8），`WL.PATCH` 直接内联使用，**常驻加载器 ABI v1 零改动**。
 
-### 坑 17：Format 6 OSD 140 Hz 轮询渲染导致伪色与 Photo LUT 严重卡顿（迁移至原生 NV12 显示管线）
+### 坑 17：Format 6 OSD 轮询与 CPU 3D LUT 导致卡顿和毁色（迁移至 0%-CPU 硬件色彩 + 60-FPS NEON 伪色）
 
-- **现象**：旧版 False Color、Photo 3D LUT 与 Video Log LUT 均挂在 `0x41013668`（~140 Hz 轮询）中读取 NV12 再逐像素三线性插值并写 Format 6 OSD 图层，导致画面卡顿、拖慢 RTOS 主循环、且易与原厂 HUD/菜单发生 alpha 覆盖冲突。
+- **现象**：早期版本在 `0x41013668`（~140 Hz）轮询渲染 Format 6 OSD，严重卡顿并与 HUD 冲突；随后迁移到 LiveView NV12 帧钩子后的旧版 CPU `16×16×32` 3D LUT 仍在非缓存 DRAM 上跑出 ~3 FPS 且毁坏 N-Log 颜色（详见坑 24、坑 25）。
+- **已验证修复**：彻底职责分离，零无效 CPU 像素循环：
+  1. **Video Log LUT**：全权交给 **0%-CPU 硬件 EXPEED 7 DISP View Assist**（`runtime/z52_disp_va.{h,c}`，Mode-0 + Mode-1，`lv->log_lut_va` 恒为 `0`）；
+  2. **Photo LUT LiveView**：全权交给 **0%-CPU 硬件 EXPEED 7 ISP `MIPU_LV`**（`runtime/z52_isp_mipu.{h,c}`，Loader Slots `49..52`，`lv->photo_lut_va` 恒为 `0`）；
+  3. **False Color**：保留在原生 LiveView 帧提交点 **`0x402D5C28 -> bl 0x402D9094`**（`stage="before"`，**Loader Slot 17** `Z52_HOOK_LV_DISP_SUBMIT`；**切勿**挂错到回放/菜单的 `0x402DDDDC`），移除全部 CPU 3D LUT 代码，改为 **WB 可缓存 `0x0C/0x0E` + 零溢出寄存器 AArch64 NEON `vqtbl4q_u8`/`vqtbx4q_u8` 管线**（约 `1.0–1.5 ms/帧`，关闭时 ~3 条指令零开销返回）。
+
+### 坑 18：Multi-Log View Assist 双槽位（`IX=0` & `IX=1`）与 `g14` 仲裁解耦
+
+- **现象**：切换 S-Log3 / Log3G10 后开启机内 View Assist 或 Video Log LUT 时，部分场景色彩未生效，或 `log` 与 `log_lut` 互相覆盖表项。
 - **根因**：
-  1. `0x41013668` 是高频状态轮询而非视频帧同步点，叠加全屏 8 顶点三线性插值会严重挤占 A53 算力；
-  2. Format 6 OSD 属于叠加层而非视频帧缓冲，强行当视频滤镜层使用存在带宽与合成开销。
-- **已验证修复**：
-  1. 新增纯只读（0 `.data`/0 `.bss`）通用管线 `runtime/z52_lv_pipe.h` / `runtime/z52_lv_pipe.c`，挂钩在反汇编确认的 EXPEED 7 原生 LiveView 帧提交点 **`0x402D5C28 -> bl 0x402D9094`**（`stage="before"`，Loader Slot 10；**切勿**挂错到仅用于回放/菜单的 `0x402DDDDC`）；
-  2. 在 `core/gate` RAM 中开辟 32 KB L1D 常驻快速查表缓存 `fast_lut[16][16][32]`（按 `Cb/Cr` 16×16 切片 + `Y` 32 档线性插值），就地改写帧描述符 `x0` 指向的 NV12/NV16 `Y/UV` 平面（附 4 点前后像素指纹校验，防止暂停帧被重复调色）；
-  3. Photo 3D LUT、Video Log LUT、False Color 统一通过 `z52_core_ram()->lv` 注册指针并按模式仲裁（视频：`False Color > Video Log LUT`；照片：`Photo 3D LUT`），静态拍照 JPEG 仍保留编码前 17³ 完整三线性 NV16 原位烘焙。QEMU 实测 Photo LUT **20.0 FPS**、False Color **14.0 FPS**，`osd_sentinels = 0`。
-
-### 坑 18：Multi-Log View Assist 双槽位（`IX=0` & `IX=1`）与 `g14` 双重 LUT 叠加
-
-- **现象**：切换 S-Log3 / Log3G10 后开启机内 View Assist 或 Video Log LUT 时，部分场景色彩未生效，或出现双重 Rec.709 过曝/高反差。
-- **根因**：
-  1. Z5 II C1.20 的 View Assist 表存在 **`IX=0`**（`0x0A02810C78/C90`、`0x0A02811D38/DB8`）和 **`IX=1`**（`0x0A02810CA8/CC0`、`0x0A02811E38/EB8`）两套槽位，旧代码仅覆写了 `IX=0`；
-  2. 开启自定义 Video Log LUT 时若原厂 `g14 View Assist`（属性 ID **`0x040018C6`**，反汇编确认自 `0x40846AB4`）仍为 `1`，硬件 View Assist 与自定义 LUT 会同时生效；此外旧代码限制 Slots 2..8 仅在 N-Log 模式下工作，SDR 视频加载创意 LUT 无效。
-- **已验证修复**：
-  1. `features/video/log/log.c` 备份/写入/恢复同时覆盖 `IX=0` 与 `IX=1` 全部 4 组矩阵 + 4 组 Curve B 表（`ram_bytes = 3584`）；
-  2. `z52_log_lut.c` 在启用任意 LUT 时主动调用 `fw_prop_set(FW_PROP_VIEW_ASSIST_G14, 0u)` 关闭 `g14`，并放开 Slots 2..8 在任意视频模式（Log 或 SDR）下生效。
+  1. Z5 II C1.20 的 Mode-1 View Assist 表存在 **`IX=0`**（MAT `0x0A02810BA0/BB8`、CurA `0x0A02810F38/FB8`、CurB `0x0A02811938/9B8`）和 **`IX=1`**（MAT `0x0A02810CA8/CC0`、CurA `0x0A02811438/4B8`、CurB `0x0A02811E38/EB8`）两套槽位，旧代码仅覆写了部分表；
+  2. Video SDR 模式下 `m1=0, m0=0` 使用 Mode-0 表（`0x0A02810B40/58` 等，原厂 `enB=0, enA=0`），开启自定义 LUT 时必须统一仲裁 Mode-1 与 Mode-0 所有权并管理 `g14`（`0x040018C6`）。
+- **已验证修复**：抽象 Layer-2 通用驱动 `runtime/z52_disp_va.{h,c}`（独占 `+0xE000`）：`log.c` 仅注册 Mode-1 基线（N-Log/S-Log3/Log3G10），`z52_log_lut.c` 通过优先级接口覆盖 Mode-1（Log 模式）或 Mode-0（SDR 模式），退出/切换自动无损还原原厂表与 `g14`，两特性零交叉引用。
 
 ### 坑 19：S-Log3 / Log3G10 宽色域虚拟蓝原色的负 CIE Y 死黑截断（ACES 1.3 色域压缩）
 
@@ -427,35 +419,76 @@ python3 -m unittest tests/test_photo_lut.py tests/test_multi_menu.py tests/test_
 - **根因**：Sony `S-Gamut3.Cine`（`B=(0.0890, -0.0870)`）与 RED `REDWideGamutRGB`（`B=(0.095612, -0.084589)`）的蓝原色均位于 CIE 马蹄图外侧的**负 y 虚拟原色区**，其 `M_src_to_709` 的蓝通道 CIE Y 权重为负（`-0.1001` / `-0.1297`）。在 17³ YCbCr 立方体强蓝格点上，`lum` 会算出负值从而被直接清零。
 - **已验证修复**：在 `slot1_slog3_rec709.h` 与 `slot1_log3g10_rec709.h` 生成算法中改用 **ACES 1.3 参考色域压缩**（以 `achromatic = max(R, G, B)` 替代 CIE Y 计算距离，阈值 `th = 0.92` 双曲平滑压入 Rec.709）+ 胶片高光滚降，且对 `icb == 8 && icr == 8` 中性灰节点做零色偏精确计算。验证 18% 灰准确 `(113,113,113)`，纯蓝与 7 彩条均无死黑与色相偏移。
 
-### 坑 20：OpenGate 3:2 切入卡死（缺失 `.data` `og_sync` 表与 `reduced_geom`/`og_plan` 挂钩）
+### 坑 20：OpenGate 3:2 切入卡死（缺失 `.data` `og_sync` 表与完整传感器/尺寸/分类器挂点）
 
 - **现象**：在 `0x111` 选择 `N-RAW 12-bit 3:2 (NEV)` 返回 LiveView 时直接卡死或画面几何异常。
-- **根因**：参考 `RdWing/z63patch` `open_gate_geom.c` 对比 Z5 II C1.20 反汇编发现，仅挂 `rate_row`/`active_0..1`/`coded_0..2` 不够：
-  1. `.data` 区 `og_sync` 表（13 个半字尺寸/行数项 + 2×16 B 模式块：`FW_OG_REC6_VA`、`FW_OG_REC4_VA`、`FW_OG_BLOCK_OPEN_VA`、`FW_OG_RAW_ROWS_VA` 等）仍保留 16:9 参数，导致 3:2 高度裁剪计算下溢；
-  2. 缺少 5 处 `fw_og_reduced_geom`（`0x4103E8C0`）、第 3 处 `og_active_2`（`0x4103ECDC`）及 `fw_og_plan`（`0x4103B3BC -> 0x4103D000`）挂钩；
-  3. `z52_vft_pick_nraw_3_2()` 写入 `fmt` 与调用原厂回调的顺序不对会触发状态竞争。
-- **已验证修复**：在 `features/video/nraw_opengate/` 中完整补齐 `.data` `og_sync` 备份/替换/还原、8 个新挂点（`reduced_geom`×5 + `og_active_2` + `og_plan`，占用 Loader Slots `11..17`）并修正选单回调顺序。
+- **根因**：仅挂 `rate_row`/`active`/`coded` 远远不够——`.data` 区 `og_sync` 表（10 个尺寸/行数项 + `REC6/REC4` 传感器记录块）、`reduced_geom`×5、`og_plan`（含尾调 `0x4103AEB4`）、`og_dims`×5、`og_sens_copy`、`size_fn` B-tail、17 处传感器模式分类器（`0x41143EEC`）及 `nraw_budget` 环形缓冲预算必须全链条一致（Z5 II 与 Z6 III 的关键差异另见坑 26）。
+- **已验证修复**：在 `features/video/nraw_opengate/` 中完整实现 46 处验证站位（88 个 `HookSpec`）、分离式 6K/4K 原子 `ldaxrh/stlxrh` CAS `.data` 同步与 Photo/16:9 同步还原。
 
 ### 坑 21：QEMU 仿真 N-RAW / OpenGate 与色彩管线的 3 个常见陷阱
 
 1. **N-RAW 走副 ISP1（`0x15140000`）+ `source2`（`engine1518[2]`）**：
-   - H.265/ProRes 走主 ISP0（`0x15100000`）+ `source0`（`engine1518[0]`），而 N-RAW（含原厂 16:9 与 OpenGate 3:2）会切换到 ISP1 + `source2`；
-   - 原 `qemu-z63` 的 `nikon-z63-z9lab.h` 默认未开启 `video-secondary-isp-model` / `video-secondary-sensor-model` / `video-secondary-parallel-model` / `video-secondary-source-end-model` / `video-raw-queued-input-model` / `video-raw-packet-ring-model` / `video-raw-receiver-banks-model`，且 `nikon-z63-z9lab.c` 中 `engine1543_video_ready` / `video_secondary_isp_ready` / `engine151_video_ready` 硬编码了 `width <= 4096 && height <= 2160 && 16:9` 及仅认 `engine1518[0]`，导致一进 N-RAW 或 OpenGate 就触发 `BLK-FAM unmodeled write addr=0x15432004` 停机。已在 `qemu-z63` 中一并修复并放行至 `6144×4096` 与 3:2 比例。
+   - H.265 走主 ISP0（`0x15100000`）+ `source0`（`engine1518[0]`），而 N-RAW（含原厂 16:9 与 OpenGate 3:2）会切换到 ISP1 + `source2`；
+   - 原 `qemu-z63` 未开启副 ISP1/流模型属性且硬编码了 `width <= 4096 && height <= 2160 && 16:9` 及仅认 `engine1518[0]`，导致一进 N-RAW 即触发 `BLK-FAM unmodeled write addr=0x15432004`。已在 `qemu-z63` 中修复并放行至 `6144×4096` 与 3:2 比例。
 2. **`qemu/run_z52.sh` 的 `COLOR_PIPE` 默认值**：旧脚本默认 `COLOR_PIPE="off"` 会直接旁路硬件 Log/View Assist 色彩管线，容易误判为「Log 颜色不生效」；现已改为默认 **`COLOR_PIPE="auto"`**。
 3. **QMP `mcu-keys` 与 `scanout-dump` 采样时序**：
-   - `mcu-keys` 使用瞬时按键名（如 `"menu"` 保持 `>= 340 ms` 后写 `""` 释放，不要写 `"menu=1"`；保持时间过短如 `140 ms` 会被 GPIOF 矩阵消抖滤掉）；
-   - `scanout-dump` 按 1 Hz 定时器落盘，切换 LUT/模式后必须等待至少 2 次文件 `mtime` 更新后再采样像素，避免读到上一状态缓存帧。
+   - `mcu-keys` 使用瞬时按键名（如 `"menu"` 保持 `>= 360 ms` 后写 `""` 释放，不要写 `"menu=1"`；保持时间过短如 `140 ms` 会被 GPIOF 矩阵消抖滤掉）；
+   - `scanout-dump` 仅首次扫描输出落盘，多阶段视觉验证请改用 QMP `screendump`。
 
 ### 坑 22：何时必须重刷常驻加载器 (`eg2270_loader.bi`)
 
 - 仅修改 `WL.PATCH` 内部业务代码、表数据或复用已有跳板槽位时，**不需要**重刷加载器（`patch.py --build-patch` 会比对 `loader_id` 确认一致）。
 - **以下改动会改变 `loader_id` 并要求重刷一次 `eg2270_loader.bi`**：
-  1. 扩充或变更常驻加载器的 ROM 跳板槽位（例如本次为支持 NV12 LiveView 管线 `0x402D5C28` 与 OpenGate 7 处新挂点，将 `Z52_LOADER_MAX_SLOTS` 从 **`10` 扩容至 `18`**）；
-  2. 修改编入常驻加载器的核心运行时（如本次将 `runtime/z52_lv_pipe.c` 与 32 KB `fast_lut` 缓存纳入 `core/gate`）。
-- 实机上若用旧版 10 槽加载器加载新版 18 槽 `WL.PATCH`，加载器会通过 `z52_loader_id_const`（新版 `0x1867c68e`）检测到错配并返回 `BAD_ID`，安全回退到 100% 原厂固件，不会变砖；只需用新版 `build/loader/Z5_2_0120_loader.bin` 重刷一次加载器即可。
+  1. 扩充或变更常驻加载器的 ROM 跳板槽位或跳板类型（当前架构已一次扩容至 **`Z52_LOADER_MAX_SLOTS = 64` 槽容量 / `53` 活跃槽**，完整支持 `bl`、`b_call` 与 `b_tail_regs`，含 `46` 处 OpenGate 站位、`2` 处 JPEG、`1` 处 LV Submit 及 `4` 处 `MIPU_LV`）；
+  2. 修改编入常驻加载器的核心运行时 ABI（`z52_loader_api.h`、`z52_loader.c`、`z52_fwver.c` 等）。
+- 实机上若用旧版加载器（如旧 18 槽 `0x1867c68e`）加载新版 `WL.PATCH`（当前 **`loader_id = 0x66fbc9fa`**），加载器会通过 `z52_loader_id_const` 检测到错配并返回 `BAD_ID`，安全回退到 100% 原厂固件，不会变砖；只需用新版 `build/loader/Z5_2_0120_loader.bin` 重刷一次加载器即可。
 
 ### 坑 23：固件版本页 (`0x2ED`) 的 16 位 UI 标志 `0x403F8D2C` vs 32 位属性 `fw_prop_get (0x403F8D44)`
 
 - **现象**：在固件版本页（`Page 0x2ED`，`.data` 入口指针 `0x0A028F1F50 -> 0x405B07A8`）底部显示自定义状态标识时，误调用 `fw_prop_get(0x111u)`（`0x403F8D44`）判断是否为升级确认界面，导致恒返回非零并直接提前退出、文字不显示。
 - **根因**：`0x405B07A8` 调用的是 16 位 UI 标志查询函数 **`0x403F8D2C(0x111)`**（普通版本查看页返回 `0`，SD 卡更新确认页返回非零），而非 32 位属性表函数 `0x403F8D44`。此外 `normal_slots` 最多仅循环 7 项（`0..6`），因此底部第 4 行控件 **`0x0CFE`**（`(143,254)-(183,290)`，与 `[C]` 左对齐）与 **`0x105C`**（`(236,262)-(652,290)`，416 px 宽，位于黄色「完成」按钮正上方）在正常查看页永久空闲，完全不占右上镜头 `[LF]`（`0x1039/0x103A`）及中间配件行空间。
-- **已验证修复**：新增纯 RO 模块 `runtime/z52_fwver.c`，调用 `fw_fwver_is_update(0x111u)`（`0x403F8D2C`），占用独立动态文本槽 `268 / 269`（避开原厂 `0..24` 与菜单框架 `271..299`），同时合入常驻加载器与静态固件；已在 QEMU 实拍截图验证纯 Loader、Loader + `WL.PATCH` 及 Full 一体化固件三种状态。
+- **已验证修复**：新增纯 RO 模块 `runtime/z52_fwver.c`，调用 `fw_fwver_is_update(0x111u)`（`0x403F8D2C`），占用独立动态文本槽 **`268 / 269`**（避开原厂 `0..24` 与菜单框架 `270..299`），同时合入常驻加载器与静态固件；已在 QEMU 实拍截图验证纯 Loader、Loader + `WL.PATCH` 及 Full 一体化固件三种状态。
+
+### 坑 24：非缓存 `0x08..`/`0x0A194..` DRAM（`AttrIndx=4`）导致实机暴跌至 3 FPS，而 QEMU 无法复现
+
+- **现象**：在 QEMU 中跑得飞快的伪色与拍照 JPEG 烘焙，烧到实机后暴跌到 ~200–400 ms/帧（约 3 FPS），整机明显卡顿。
+- **根因**：核对实机页表 `dumps/pt_head.bin`、`dumps/page_tables.bin` 与 `MAIR_EL1 @ 0x401606D0 = 0x00000044ffbb0400` 发现：
+  1. `L1[33..35]`（`0x0840..0x08FF`，3 GiB 图像库 DRAM）与 `L1[40]` 下的 `L2[202..511]`（`0x0A1940..0x0A3FFF`，620 MB LiveView 缓冲）均被标为 `AttrIndx=4`（**Normal Non-Cacheable**）；
+  2. 旧代码 `if ((addr >> 34) == 3) addr -= 0x400000000ULL;` 竟然把原本可缓存的 `0x0C..`/`0x0E..` 强制减回非缓存的 `0x08..`/`0x0A..`！在实机 Cortex-A53 上每读/写 1 个像素字节都直接打穿到外部 LPDDR 产生 ~200× 延迟，而 **QEMU TCG 完全不仿真缓存延迟**，因此仿真阶段毫无察觉。
+- **已验证修复**：建立 Layer-1 `firmware/z52_c120/z52_mmu_addrs.h` 与 Layer-2 纯头文件 `runtime/z52_mem.h`：
+  1. 凡 CPU 读写 DMA 图像缓冲，一律经 `z52_mem_to_cacheable(addr, len)` 转换为 **WB 可缓存别名**（`0x0840..0x08FF → 0x0C40..0x0CFF` `L1[49..51]`；`0x0A00..0x0A3F → 0x0E00..0x0E3F` `L1[56]`），并严格拒绝所有未映射空洞（`L1[32]`、`L1[36..39]`、`L1[41..47]`、`L1[48]`、`L1[52..55]`、`L1[57..63]`）；
+  2. 读前执行 `z52_mem_dcache_inv()`（边缘 `dc civac` + 内部 `dc ivac` + `dsb sy`），写后执行 `z52_mem_dcache_clean()`（`dc cvac` + `dsb sy`），将实机伪色降至 ~1.0–1.5 ms/帧（60 FPS 满帧）。
+
+### 坑 25：LiveView DISP 格式表（`0x416808E0`）、裁剪框越界、1 槽去重闪烁与 16×16 量化毁色
+
+- **现象**：实机开启 LiveView 帧钩子后出现三类故障：(a) 特定视频/HDR 模式下花屏绿条；(b) 裁剪偏移非零时画面底部异常或写越界；(c) EVF/LCD 切换或静态画面下伪色剧烈红↔灰、绿↔粉闪烁；(d) N-Log 画面经旧版 CPU `16×16×32` 3D LUT 出现严重色块与偏色。
+- **根因**：
+  1. **非 8-bit 格式误入**：反汇编 `0x402D9094` 格式映射表 `0x416808E0` 证实：`fmt=3 -> 3`（8-bit NV16）、`fmt=4 -> 4`（8-bit NV12），而 **`fmt=5 -> 7` 是 10-bit NV12**，`fmt=7..13` 为其他打包/非 8-bit 格式；旧代码把 `fmt=5` 与 `7..13` 全部当 8-bit 改写，直接破坏像素；
+  2. **裁剪框高度越界**：`0x402D91C4..9260` 与 `0x402B9148` 表明可见区域为 `0x0A02F8E144..E14A` 定义的 `[crop_x0, crop_x1) × [crop_y0, crop_y1)`（`crop_w = x1 - x0`, `crop_h = y1 - y0`），旧代码从 `crop_y0` 起循环整帧 `buf_h` 行，必然越界 `crop_y0` 行；
+  3. **1 槽去重环失效**：RSZ 使用 3–4 缓冲循环提交且 EVF+LCD 会重提交旧缓冲，1 槽 `guard_y_va` 漏检重提交，导致伪色二次作用在已着色像素上（红 `Y=86` 再映射变灰、绿 `Y=141` 再映射变粉）；
+  4. **16×16 最近邻色度毁坏 Log**：N-Log 的 `Cb/Cr` 集中在 `110..145` 窄区间，16 档步长 `16` 直接将全画面色度量化进 2–3 个离散色块。
+- **已验证修复**：
+  1. `runtime/z52_lv_pipe.c` 严格仅放行 **`fmt == 3`（8-bit NV16）与 `fmt == 4`（8-bit NV12）**，安全跳过 `fmt == 5` 及其他格式；
+  2. 严格按 `crop_x0/y0/x1/y1` 边界处理有效矩形并校验不超 `ystride`/`uvstride`/`buf_w`/`buf_h`；
+  3. 升级为 **4 槽去重环（4×48 B，按 `(y_pa, uv_pa)` 原地更新）+ 8 点 FNV-1a Y/UV 指纹**，并联动 `false_color.c` 切换模式时递增 `lv->lut_gen`；
+  4. 彻底移除 CPU `16×16×32` 3D LUT，Video/Photo LUT 全部改走 0%-CPU 硬件管线。
+
+### 坑 26：OpenGate Z5 II vs Z6 III 固件关键差异（绝不可盲搬 Z6 III 地址与常量）
+
+- **现象**：早期按 Z6 III `z63patch` 思路仅补了基础 BL 挂点后，实机切入 OpenGate 3:2 仍回退 16:9 或卡死，且 6K 选项被迫重定向回 4K。
+- **根因**：反汇编 `eg2270_0120i0.bi` 证实 Z5 II C1.20 与 Z6 III 存在 4 处决定性差异：
+  1. **传感器模式分类器返回值不同**：`0x41143EEC`（17 处 BL 调用）在 Z5 II FX 录影模式下返回 **`9`**（而 Z6 III 返回 `10`！），3:2 拍照模式返回 `8`——照搬 `10 -> 8` 在 Z5 II 上完全不触发，必须映射 **`9 -> 8`**；
+  2. **原生 6K 被单点人为封堵**：Z5 II 固件已内置 6K `REC6`（`0x0A029842B8`）、码率表（`0x42984980`）与 `fw_fsfr_ok`（`0x4057B400`），仅在录影计划选择器 `0x4103E540`（唯一尾调 `b` 站位 `0x4103BB48`）拒绝 `size == 6` 并回退到 FHD type 3；
+  3. **多处非 BL 尾调与内联块**：`og_plan` 存在 `b` 尾调 `0x4103AEB4`、`size_fn`（`~0x4103D4F4`）需 `b_tail_regs` 挂钩 6K (`0x4103D638`) 与 4K (`0x4103D6C8`)（Z5 II 无第 3 个 plan-5 分支，也无 `LEAF_EE00` 3:2 分支）、传感器配置拷入需挂 `og_sens_copy` (`0x4108ADC0 -> fw_memcpy`)；
+  4. **环形缓冲预算上限**：Z5 II N-RAW 环形计划 `0x0A02B47A1C` 为 `(1350841344, 7763456, 174)`，需挂 `0x40E550DC` 将每帧预算安全钳位在 `7,763,456 B` 内。
+- **已验证修复**：扩展常驻加载器支持 `b_call` 与 `b_tail_regs`（64 槽容量），在 `firmware/z52_c120/z52_og_addrs.{h,py}` 收录 Z5 II 实测验证的 46 处站位；通过 `0x4103BB48` 解锁原生 6K（返回计划类型 `6`/`9`），不再把 6K 菜单行重定向为 4K。
+
+### 坑 27：EXPEED 7 0%-CPU 硬件色彩管线红线（`MIPU_LV` 物理隔离与 `DISP View Assist` 12-bit Q10 溢出）
+
+- **现象**：若将 Photo LiveView LUT 错挂到静态拍照 ISP 路径会导致拍照 JPEG 被二次叠色、或污染 RAW 缩略图；若向 DISP View Assist 写入超出 `[-2048..+2047]` 的 3×3 矩阵系数，画面会突然反色/爆绿；若未组合 EVF OLED 校准矩阵，EVF 色彩会相对 LCD 严重偏色。
+- **根因**：
+  1. **ISP 双实例物理隔离**：反汇编证实 EXPEED 7 的 LiveView ISP **`MIPU_LV`（`0x15140000`, dev `0x1D0`）** 与静态拍照 **`MIPU`（`0x15100000`, dev `0x1CF`）** 物理独立，且静态拍照走完全不相交的调用点（`0x40E62114`/`0x40E7538C` 等），仅 LiveView 走 Stage-1（`0x40E5F74C/724`）与 Stage-2（`0x40E5F8FC/8E0`）；
+  2. **DISP 矩阵硬件位宽与 EVF 面板矩阵**：反汇编 `0x402B350C` 证实 DISP View Assist 3×3 矩阵寄存器以 `& 0xFFF` 掩码写入（**12-bit 有符号 Q10，严格范围 `[-2048..+2047]`**，任何 `>= +2048` 均发生符号位翻转）；且 EVF 路径在 `MAT_M0[1]`（`0x0A02810B58`）与 `CRB_M0[1]`（`0x0A028117B8`）内嵌 OLED 面板色域/伽马校准矩阵。
+- **已验证修复**：
+  1. `runtime/z52_isp_mipu.c` 仅挂钩 4 处纯 LiveView `MIPU_LV` 站位（Loader Slots `49..52`），并在 `shoot_mode != 0` 或关闭时无损还原原厂快照，确保对 RAW/NEF 与静态 JPEG 零叠算；
+  2. `runtime/z52_disp_va.c` 的机内 `.ZLUT` 拟合器将所有矩阵元素严格钳位并验证在 `[-2048..+2047]` 内（零位域溢出），同时自动右乘 EVF OLED 校准矩阵保证 LCD/EVF 观感一致。

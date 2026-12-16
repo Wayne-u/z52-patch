@@ -55,6 +55,7 @@ LOADER_BOUNDARY_VA = 0x41158498
 # ---------------------------------------------------------------------------
 FW_FUNCS: dict[str, int] = {
     # RTOS / Boot / Periodic / Settings persistence
+    "fw_early_boot_remap": 0x41158598,  # Early CPU0 boot/warm-resume MMU remap (before any RTOS task)
     "fw_periodic_log":    0x40F11720,  # Steady-state periodic RTOS log wrapper
     "fw_set_batt_temp":   0x40C8F574,  # Early boot battery temperature setter
     "fw_save_settings":   0x40FE721C,  # Requests SNOR flush (sets bit 0x1000 -> 0x40FE6A64(0))
@@ -162,6 +163,7 @@ FW_FUNCS.update(OG_FW_FUNCS)
 # Verified BL / B call-site hook targets: name -> (call_site_va, orig_callee_va[, kind])
 # ---------------------------------------------------------------------------
 FW_HOOKS: dict[str, tuple[int, int] | tuple[int, int, str]] = {
+    "early_boot_remap": (0x40D6C3A0, FW_FUNCS["fw_early_boot_remap"]),
     "periodic_tick":  (0x41013668, FW_FUNCS["fw_periodic_log"]),
     "boot_batt_temp": (0x40E86A04, FW_FUNCS["fw_set_batt_temp"]),
     "jpeg_kick_0":    (0x40C9C89C, FW_FUNCS["fw_jpeg_kick"]),

@@ -144,7 +144,9 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         expected=movz(8, 0x3458) + movk(8, 0x408D, 16),
     )
 
-    # Core gate heartbeat + early boot hooks + Firmware Version page (0x2ED) status badge
+    # Core gate heartbeat + early boot/warm-resume reset + Firmware Version page (0x2ED) status badge
+    e_va, e_orig = FW_HOOKS["early_boot_remap"]
+    builder.hook_bl(e_va, e_orig, syms["z52_gate_early_reset_trampoline"], "loader early boot/warm-resume state reset")
     p_va, p_orig = FW_HOOKS["periodic_tick"]
     builder.hook_bl(p_va, p_orig, syms["z52_gate_periodic_trampoline"], "loader periodic heartbeat")
     b_va, b_orig = FW_HOOKS["boot_batt_temp"]

@@ -132,6 +132,7 @@
 extern uint64_t fw_periodic_log(
     uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7);
+extern void fw_early_boot_remap(uint32_t warm_resume);
 extern void fw_set_batt_temp(int temp_c);
 extern void fw_save_settings(void);
 
