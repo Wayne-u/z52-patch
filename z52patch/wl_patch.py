@@ -127,6 +127,7 @@ _LOADER_SLOT_NAMES: tuple[str, ...] = (
     "mipu_lv_s1_dual",
     "mipu_lv_s2_single",
     "mipu_lv_s2_dual",
+    "lv_disp_task_submit",
 )
 assert len(_LOADER_SLOT_NAMES) <= LOADER_MAX_SLOTS
 

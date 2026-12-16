@@ -29,24 +29,85 @@
 #define FW_DATA_VA_CURA_EVF1_VA     0x0A028114B8ULL /* IX=1 EVF (sRGB EOTF) */
 #endif
 
-/* ---- Mode-0 (Video SDR / Photo sRGB, m1=0, m0=0, P0=0, IX=0) .data tables ---- */
+/* ---- Mode-0 (Video SDR / N-Log VA-OFF, m1=0, m0=0|1, IX=0|1) .data tables ---- */
+/* m0=0, IX=0 */
 #ifndef FW_DATA_VA_MAT_M0_LCD_VA
-#define FW_DATA_VA_MAT_M0_LCD_VA    0x0A02810B40ULL /* 24 B  (m1=0 m0=0 IX=0 LCD) */
+#define FW_DATA_VA_MAT_M0_LCD_VA      0x0A02810B40ULL /* 24 B  (m1=0 m0=0 IX=0 LCD) */
 #endif
 #ifndef FW_DATA_VA_MAT_M0_EVF_VA
-#define FW_DATA_VA_MAT_M0_EVF_VA    0x0A02810B58ULL /* 24 B  (m1=0 m0=0 IX=0 EVF) */
+#define FW_DATA_VA_MAT_M0_EVF_VA      0x0A02810B58ULL /* 24 B  (m1=0 m0=0 IX=0 EVF) */
 #endif
 #ifndef FW_DATA_VA_CURA_M0_LCD_VA
-#define FW_DATA_VA_CURA_M0_LCD_VA   0x0A02810D38ULL /* 128 B (m1=0 m0=0 IX=0 LCD) */
+#define FW_DATA_VA_CURA_M0_LCD_VA     0x0A02810D38ULL /* 128 B (m1=0 m0=0 IX=0 LCD) */
 #endif
 #ifndef FW_DATA_VA_CURA_M0_EVF_VA
-#define FW_DATA_VA_CURA_M0_EVF_VA   0x0A02810DB8ULL /* 128 B (m1=0 m0=0 IX=0 EVF) */
+#define FW_DATA_VA_CURA_M0_EVF_VA     0x0A02810DB8ULL /* 128 B (m1=0 m0=0 IX=0 EVF) */
 #endif
 #ifndef FW_DATA_VA_CURB_M0_LCD_VA
-#define FW_DATA_VA_CURB_M0_LCD_VA   0x0A02811738ULL /* 128 B (m1=0 m0=0 IX=0 LCD) */
+#define FW_DATA_VA_CURB_M0_LCD_VA     0x0A02811738ULL /* 128 B (m1=0 m0=0 IX=0 LCD) */
 #endif
 #ifndef FW_DATA_VA_CURB_M0_EVF_VA
-#define FW_DATA_VA_CURB_M0_EVF_VA   0x0A028117B8ULL /* 128 B (m1=0 m0=0 IX=0 EVF) */
+#define FW_DATA_VA_CURB_M0_EVF_VA     0x0A028117B8ULL /* 128 B (m1=0 m0=0 IX=0 EVF) */
+#endif
+
+/* m0=1, IX=0 */
+#ifndef FW_DATA_VA_MAT_M0_1_LCD_VA
+#define FW_DATA_VA_MAT_M0_1_LCD_VA    0x0A02810B70ULL /* 24 B  (m1=0 m0=1 IX=0 LCD) */
+#endif
+#ifndef FW_DATA_VA_MAT_M0_1_EVF_VA
+#define FW_DATA_VA_MAT_M0_1_EVF_VA    0x0A02810B88ULL /* 24 B  (m1=0 m0=1 IX=0 EVF) */
+#endif
+#ifndef FW_DATA_VA_CURA_M0_1_LCD_VA
+#define FW_DATA_VA_CURA_M0_1_LCD_VA   0x0A02810E38ULL /* 128 B (m1=0 m0=1 IX=0 LCD) */
+#endif
+#ifndef FW_DATA_VA_CURA_M0_1_EVF_VA
+#define FW_DATA_VA_CURA_M0_1_EVF_VA   0x0A02810EB8ULL /* 128 B (m1=0 m0=1 IX=0 EVF) */
+#endif
+#ifndef FW_DATA_VA_CURB_M0_1_LCD_VA
+#define FW_DATA_VA_CURB_M0_1_LCD_VA   0x0A02811838ULL /* 128 B (m1=0 m0=1 IX=0 LCD) */
+#endif
+#ifndef FW_DATA_VA_CURB_M0_1_EVF_VA
+#define FW_DATA_VA_CURB_M0_1_EVF_VA   0x0A028118B8ULL /* 128 B (m1=0 m0=1 IX=0 EVF) */
+#endif
+
+/* m0=0, IX=1 */
+#ifndef FW_DATA_VA_MAT_M0_IX1_LCD_VA
+#define FW_DATA_VA_MAT_M0_IX1_LCD_VA  0x0A02810C48ULL /* 24 B  (m1=0 m0=0 IX=1 LCD) */
+#endif
+#ifndef FW_DATA_VA_MAT_M0_IX1_EVF_VA
+#define FW_DATA_VA_MAT_M0_IX1_EVF_VA  0x0A02810C60ULL /* 24 B  (m1=0 m0=0 IX=1 EVF) */
+#endif
+#ifndef FW_DATA_VA_CURA_M0_IX1_LCD_VA
+#define FW_DATA_VA_CURA_M0_IX1_LCD_VA 0x0A02811238ULL /* 128 B (m1=0 m0=0 IX=1 LCD) */
+#endif
+#ifndef FW_DATA_VA_CURA_M0_IX1_EVF_VA
+#define FW_DATA_VA_CURA_M0_IX1_EVF_VA 0x0A028112B8ULL /* 128 B (m1=0 m0=0 IX=1 EVF) */
+#endif
+#ifndef FW_DATA_VA_CURB_M0_IX1_LCD_VA
+#define FW_DATA_VA_CURB_M0_IX1_LCD_VA 0x0A02811C38ULL /* 128 B (m1=0 m0=0 IX=1 LCD) */
+#endif
+#ifndef FW_DATA_VA_CURB_M0_IX1_EVF_VA
+#define FW_DATA_VA_CURB_M0_IX1_EVF_VA 0x0A02811CB8ULL /* 128 B (m1=0 m0=0 IX=1 EVF) */
+#endif
+
+/* m0=1, IX=1 */
+#ifndef FW_DATA_VA_MAT_M0_1_IX1_LCD_VA
+#define FW_DATA_VA_MAT_M0_1_IX1_LCD_VA  0x0A02810C78ULL /* 24 B  (m1=0 m0=1 IX=1 LCD) */
+#endif
+#ifndef FW_DATA_VA_MAT_M0_1_IX1_EVF_VA
+#define FW_DATA_VA_MAT_M0_1_IX1_EVF_VA  0x0A02810C90ULL /* 24 B  (m1=0 m0=1 IX=1 EVF) */
+#endif
+#ifndef FW_DATA_VA_CURA_M0_1_IX1_LCD_VA
+#define FW_DATA_VA_CURA_M0_1_IX1_LCD_VA 0x0A02811338ULL /* 128 B (m1=0 m0=1 IX=1 LCD) */
+#endif
+#ifndef FW_DATA_VA_CURA_M0_1_IX1_EVF_VA
+#define FW_DATA_VA_CURA_M0_1_IX1_EVF_VA 0x0A028113B8ULL /* 128 B (m1=0 m0=1 IX=1 EVF) */
+#endif
+#ifndef FW_DATA_VA_CURB_M0_1_IX1_LCD_VA
+#define FW_DATA_VA_CURB_M0_1_IX1_LCD_VA 0x0A02811D38ULL /* 128 B (m1=0 m0=1 IX=1 LCD) */
+#endif
+#ifndef FW_DATA_VA_CURB_M0_1_IX1_EVF_VA
+#define FW_DATA_VA_CURB_M0_1_IX1_EVF_VA 0x0A02811DB8ULL /* 128 B (m1=0 m0=1 IX=1 EVF) */
 #endif
 
 /* ---- DISP View Assist runtime state & per-codec video tone RAM items ---- */

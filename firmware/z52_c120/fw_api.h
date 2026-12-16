@@ -70,6 +70,7 @@
 #define FW_DATA_M1_NLOG_VA        0x0A029C68E2ULL /* 9 x int16_t (Q10), row 2 */
 #define FW_DATA_RGB15_NLOG_VA     0x0A029C6E84ULL /* 3 x 229 x uint16_t (R/G/B) */
 #define FW_DATA_NLG12_NLOG_VA     0x0A029C82C0ULL /* 229 x uint16_t */
+#define FW_DATA_NLG12_NLOG2_VA    0x0A02A10212ULL /* 229 x uint16_t (2nd ISP N-Log 12-bit copy @ 0x41103228) */
 #define FW_DATA_M2_NLOG_VA        0x0A029CB52EULL /* 9 x int16_t (Q9), row 1 */
 #define FW_DATA_CPXS_VA           0x0A029CBF20ULL /* 32 x 6 x int16_t (Q8) */
 
@@ -90,8 +91,10 @@
 #define FW_DISP_VA_STATE_VA       0x0A02F8E154ULL
 #define FW_DISP_VA_MODE_VA        0x0A02F8E158ULL
 #define FW_DISP_VA_HDR_VA         0x0A02F8E15CULL
-#define FW_DISP_LV_SUBMIT_SITE    0x402D5C28ULL   /* bl 0x402D9094 (LiveView display submit) */
-#define FW_DISP_LV_SUBMIT_FN      0x402D9094ULL
+#define FW_DISP_LV_SUBMIT_SITE       0x402D5C28ULL   /* bl 0x402D9094 (VSYNC ISR display submit) */
+#define FW_DISP_LV_SUBMIT_FN         0x402D9094ULL
+#define FW_DISP_LV_TASK_SUBMIT_SITE  0x402D59D4ULL   /* bl 0x402D5AC0 (normal task display submit) */
+#define FW_DISP_LV_TASK_SUBMIT_FN    0x402D5AC0ULL
 #define FW_SHOOT_MODE_VA          0x0A03EB4A24ULL /* item 0x0003 (u32): 0=Photo, 1=Video */
 #define FW_PROP_VIEW_ASSIST_G14   0x040018C6u     /* Custom Setting g14 View Assist */
 
@@ -240,6 +243,7 @@ extern uint32_t fw_sd_slot_is_mounted(uint32_t slot, uint32_t flag, uint8_t *out
 /* Resident trampoline original callee symbols (resolved via FW_FUNCS) */
 extern void     fw_jpeg_kick(void);
 extern void     fw_disp_lv_submit(void);
+extern void     fw_disp_lv_task_submit(void);
 extern void     fw_nraw_rate_row(void);
 extern void     fw_og_active_geom(void);
 extern void     fw_og_coded_geom(void);

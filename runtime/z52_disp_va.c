@@ -336,19 +336,101 @@ void z52_disp_va_clear_m1_custom(void) {
     disp_va_apply_m1_baseline_hw(st);
 }
 
+static const uint64_t k_z52_va_m0_mat_vas[8] = {
+    FW_DATA_VA_MAT_M0_LCD_VA,
+    FW_DATA_VA_MAT_M0_EVF_VA,
+    FW_DATA_VA_MAT_M0_1_LCD_VA,
+    FW_DATA_VA_MAT_M0_1_EVF_VA,
+    FW_DATA_VA_MAT_M0_IX1_LCD_VA,
+    FW_DATA_VA_MAT_M0_IX1_EVF_VA,
+    FW_DATA_VA_MAT_M0_1_IX1_LCD_VA,
+    FW_DATA_VA_MAT_M0_1_IX1_EVF_VA,
+};
+
+static const uint64_t k_z52_va_m0_cura_vas[8] = {
+    FW_DATA_VA_CURA_M0_LCD_VA,
+    FW_DATA_VA_CURA_M0_EVF_VA,
+    FW_DATA_VA_CURA_M0_1_LCD_VA,
+    FW_DATA_VA_CURA_M0_1_EVF_VA,
+    FW_DATA_VA_CURA_M0_IX1_LCD_VA,
+    FW_DATA_VA_CURA_M0_IX1_EVF_VA,
+    FW_DATA_VA_CURA_M0_1_IX1_LCD_VA,
+    FW_DATA_VA_CURA_M0_1_IX1_EVF_VA,
+};
+
+static const uint64_t k_z52_va_m0_curb_vas[8] = {
+    FW_DATA_VA_CURB_M0_LCD_VA,
+    FW_DATA_VA_CURB_M0_EVF_VA,
+    FW_DATA_VA_CURB_M0_1_LCD_VA,
+    FW_DATA_VA_CURB_M0_1_EVF_VA,
+    FW_DATA_VA_CURB_M0_IX1_LCD_VA,
+    FW_DATA_VA_CURB_M0_IX1_EVF_VA,
+    FW_DATA_VA_CURB_M0_1_IX1_LCD_VA,
+    FW_DATA_VA_CURB_M0_1_IX1_EVF_VA,
+};
+
+static void disp_va_ensure_m0_backup(volatile z52_disp_va_state_t *st) {
+    if (st->m0_backup_ready != 0u) {
+        return;
+    }
+    for (uint32_t i = 0u; i < 8u; i++) {
+        copy_vol_to_vol(st->stock_m0_mat[i],  (volatile const uint8_t *)(uintptr_t)k_z52_va_m0_mat_vas[i],  24u);
+        copy_vol_to_vol(st->stock_m0_curb[i], (volatile const uint8_t *)(uintptr_t)k_z52_va_m0_curb_vas[i], 128u);
+    }
+    __asm__ volatile("dmb ishst" ::: "memory");
+    st->m0_backup_ready = 1u;
+}
+
 void z52_disp_va_set_m0_custom(uint32_t owner, const z52_va_bundle_t *fit) {
     if (!fit || owner == Z52_DISP_VA_M0_OWNER_NONE) {
         return;
     }
     volatile z52_disp_va_state_t *st = disp_va_init_if_needed();
+    disp_va_ensure_m0_backup(st);
     st->m0_owner = owner;
 
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURA_M0_LCD_VA, fit->cra,      128u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURA_M0_EVF_VA, fit->cra,      128u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_M0_LCD_VA,  fit->mat_lcd,   24u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_M0_EVF_VA,  fit->mat_evf,   24u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_M0_LCD_VA, fit->curb_lcd, 128u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_M0_EVF_VA, fit->curb_evf, 128u);
+    for (uint32_t i = 0u; i < 8u; i++) {
+        const uint8_t *mat  = ((i & 1u) == 0u) ? fit->mat_lcd  : fit->mat_evf;
+        const uint8_t *curb = ((i & 1u) == 0u) ? fit->curb_lcd : fit->curb_evf;
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_cura_vas[i], fit->cra, 128u);
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_mat_vas[i],  mat,       24u);
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_curb_vas[i], curb,     128u);
+    }
+    __asm__ volatile("dmb ishst" ::: "memory");
+
+    st->upload_count++;
+    z52_disp_va_invalidate_cb();
+}
+
+void z52_disp_va_set_m0_from_m1_baseline(uint32_t owner) {
+    if (owner == Z52_DISP_VA_M0_OWNER_NONE) {
+        return;
+    }
+    z52_disp_va_ensure_backup();
+    volatile z52_disp_va_state_t *st = z52_disp_va_state();
+    disp_va_ensure_m0_backup(st);
+    st->m0_owner = owner;
+
+    uint8_t cra_stock[128];
+    pack_curve128(cra_stock, k_z52_va_cra_profiles[1], k_z52_va_cra_x_stock);
+
+    int has_custom_base = (st->base_mat_lcd_va != 0ULL && st->base_mat_evf_va != 0ULL &&
+                           st->base_curb_lcd_va != 0ULL && st->base_curb_evf_va != 0ULL);
+
+    for (uint32_t i = 0u; i < 8u; i++) {
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_cura_vas[i], cra_stock, 128u);
+        if (has_custom_base) {
+            const uint8_t *ml = (const uint8_t *)(uintptr_t)(((i & 1u) == 0u) ? st->base_mat_lcd_va  : st->base_mat_evf_va);
+            const uint8_t *bl = (const uint8_t *)(uintptr_t)(((i & 1u) == 0u) ? st->base_curb_lcd_va : st->base_curb_evf_va);
+            copy_u8_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_mat_vas[i],  ml,  24u);
+            copy_u8_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_curb_vas[i], bl, 128u);
+        } else {
+            volatile const uint8_t *ml = ((i & 1u) == 0u) ? st->stock_m1_mat_lcd  : st->stock_m1_mat_evf;
+            volatile const uint8_t *bl = ((i & 1u) == 0u) ? st->stock_m1_curb_lcd : st->stock_m1_curb_evf;
+            copy_vol_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_mat_vas[i],  ml,  24u);
+            copy_vol_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_curb_vas[i], bl, 128u);
+        }
+    }
     __asm__ volatile("dmb ishst" ::: "memory");
 
     st->upload_count++;
@@ -361,19 +443,26 @@ void z52_disp_va_clear_m0_custom(uint32_t owner) {
         return;
     }
     uint8_t cra_stock[128];
-    uint8_t crb_lcd_stock[128];
-    uint8_t crb_evf_stock[128];
+    pack_curve128(cra_stock, k_z52_va_cra_profiles[1], k_z52_va_cra_x_stock);
 
-    pack_curve128(cra_stock,     k_z52_va_cra_profiles[1], k_z52_va_cra_x_stock);
-    pack_curve128(crb_lcd_stock, k_z52_va_crb_m0_lcd_y,    k_z52_va_crb_x_stock);
-    pack_curve128(crb_evf_stock, k_z52_va_crb_m0_evf_y,    k_z52_va_crb_x_stock);
-
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURA_M0_LCD_VA, cra_stock,                 128u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURA_M0_EVF_VA, cra_stock,                 128u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_M0_LCD_VA,  k_z52_va_mat_m0_lcd_stock,  24u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_M0_EVF_VA,  k_z52_va_mat_m0_evf_stock,  24u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_M0_LCD_VA, crb_lcd_stock,             128u);
-    copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_M0_EVF_VA, crb_evf_stock,             128u);
+    if (st->m0_backup_ready != 0u) {
+        for (uint32_t i = 0u; i < 8u; i++) {
+            copy_u8_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_cura_vas[i], cra_stock,          128u);
+            copy_vol_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_mat_vas[i],  st->stock_m0_mat[i],  24u);
+            copy_vol_to_vol((volatile uint8_t *)(uintptr_t)k_z52_va_m0_curb_vas[i], st->stock_m0_curb[i], 128u);
+        }
+    } else {
+        uint8_t crb_lcd_stock[128];
+        uint8_t crb_evf_stock[128];
+        pack_curve128(crb_lcd_stock, k_z52_va_crb_m0_lcd_y, k_z52_va_crb_x_stock);
+        pack_curve128(crb_evf_stock, k_z52_va_crb_m0_evf_y, k_z52_va_crb_x_stock);
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURA_M0_LCD_VA, cra_stock,                128u);
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURA_M0_EVF_VA, cra_stock,                128u);
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_M0_LCD_VA,  k_z52_va_mat_m0_lcd_stock, 24u);
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_M0_EVF_VA,  k_z52_va_mat_m0_evf_stock, 24u);
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_M0_LCD_VA, crb_lcd_stock,            128u);
+        copy_u8_to_vol((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_M0_EVF_VA, crb_evf_stock,            128u);
+    }
     __asm__ volatile("dmb ishst" ::: "memory");
 
     st->m0_owner = Z52_DISP_VA_M0_OWNER_NONE;

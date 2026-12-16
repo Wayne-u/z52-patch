@@ -144,12 +144,13 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
         self.assertIn("z52_persist2_read_raw", c_text)
         self.assertIn("z52_persist2_set_field", c_text)
         self.assertIn("z52_disp_va_", c_text)
+        self.assertIn("z52_disp_va_set_m0_from_m1_baseline", c_text)
         self.assertIn("lv->log_lut_va = 0ULL", c_text)
-        self.assertIn("FW_PROP_VIEW_ASSIST_G14", c_text)
+        self.assertNotIn("FW_PROP_VIEW_ASSIST_G14", c_text)
         lv_pipe_text = (ROOT / "runtime" / "z52_lv_pipe.c").read_text(encoding="utf-8")
         self.assertIn("z52_mem_to_cacheable", lv_pipe_text)
-        self.assertIn("z52_mem_dcache_inv", lv_pipe_text)
-        self.assertIn("z52_mem_dcache_clean", lv_pipe_text)
+        self.assertIn("dc ivac", lv_pipe_text)
+        self.assertIn("dc civac", lv_pipe_text)
         self.assertIn("vqtbl4q_u8", lv_pipe_text)
 
         # Verify z52_log_lut.h struct offsets match tools/z52_ctl.py LOG_LUT_V2_DEFAULTS byte-for-byte

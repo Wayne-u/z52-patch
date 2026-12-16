@@ -82,6 +82,11 @@ typedef struct z52_disp_va_state {
     uint8_t  stock_m1_curb_evf[128];
     uint8_t  stock_m1_curb_lcd1[128];
     uint8_t  stock_m1_curb_evf1[128];
+    /* Stock Mode-0 .data backup (m0=0|1, IX=0|1: 192 B mat + 1024 B curb = 1216 B) */
+    uint8_t  m0_backup_ready;
+    uint8_t  _m0_pad[3];
+    uint8_t  stock_m0_mat[8][24];
+    uint8_t  stock_m0_curb[8][128];
 } z52_disp_va_state_t;
 
 _Static_assert(sizeof(z52_disp_va_state_t) <= Z52_RAM_DISP_VA_SIZE,
@@ -126,8 +131,12 @@ void     z52_disp_va_set_m1_custom(const z52_va_bundle_t *fit);
 /* Release Mode-1 custom override and restore the active Mode-1 baseline (stock or registered). */
 void     z52_disp_va_clear_m1_custom(void);
 
-/* Apply a custom fitted bundle to Mode-0 (m1=0, m0=0, IX=0) under the given owner ID. */
+/* Apply a custom fitted bundle to Mode-0 (all m0=0|1, IX=0|1) under the given owner ID. */
 void     z52_disp_va_set_m0_custom(uint32_t owner, const z52_va_bundle_t *fit);
+
+/* Apply the active Mode-1 baseline (stock N-Log / Multi-Log Rec.709) to Mode-0 (all m0=0|1, IX=0|1),
+ * allowing Video LUT Slot 1 (Rec.709) to take effect even when stock g14 View Assist is OFF. */
+void     z52_disp_va_set_m0_from_m1_baseline(uint32_t owner);
 
 /* Release Mode-0 custom override for `owner` and restore exact stock Z5 II Mode-0 tables. */
 void     z52_disp_va_clear_m0_custom(uint32_t owner);

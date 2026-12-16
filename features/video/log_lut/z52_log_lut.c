@@ -217,25 +217,16 @@ static const z52_va_bundle_t *log_lut_ensure_fitted(volatile z52_log_lut_state_t
     return cache;
 }
 
-/* Tear down any active hardware View Assist override cleanly via Layer-2 driver. */
-static void log_lut_hw_va_teardown(volatile z52_log_lut_state_t *st, int release_g14) {
-    uint32_t prev = st->hw_va_mode;
-    if (prev == Z52_LOG_LUT_HW_VA_M1_CUSTOM) {
+/* Tear down any active hardware View Assist override cleanly via Layer-2 driver.
+ * Never mutates stock Custom Setting g14; cleanly restores both Mode-1 and Mode-0. */
+static void log_lut_hw_va_teardown(volatile z52_log_lut_state_t *st) {
+    if (st->hw_va_mode != Z52_LOG_LUT_HW_VA_NONE) {
         z52_disp_va_clear_m1_custom();
-        st->hw_va_uploads++;
-    } else if (prev == Z52_LOG_LUT_HW_VA_M0_CUSTOM) {
         z52_disp_va_clear_m0_custom(Z52_DISP_VA_M0_OWNER_VIDEO_SDR);
         st->hw_va_uploads++;
     }
 
-    if (release_g14 && st->g14_auto_on != 0u) {
-        if (st->force_preview == 0u &&
-            *(volatile const uint8_t *)(uintptr_t)FW_VA_G14_ITEM_VA != 0u) {
-            fw_prop_set(FW_PROP_VIEW_ASSIST_G14, 0u);
-        }
-        st->g14_auto_on = 0u;
-    }
-
+    st->g14_auto_on = 0u;
     st->hw_va_mode  = Z52_LOG_LUT_HW_VA_NONE;
     st->hw_va_slot  = 0u;
     st->hw_va_crc   = 0u;
@@ -245,17 +236,12 @@ static void log_lut_hw_va_teardown(volatile z52_log_lut_state_t *st, int release
 static uint32_t compute_target_hw_va(
     volatile z52_log_lut_state_t *st,
     uint32_t mode,
-    uint32_t fc_active,
-    int *out_release_g14) {
-    *out_release_g14 = 0;
-
+    uint32_t fc_active) {
     if (!z52_feature_enabled(Z52_FEAT_LOG_LUT) || mode == Z52_LOG_LUT_MODE_OFF) {
-        *out_release_g14 = 1;
         return Z52_LOG_LUT_HW_VA_NONE;
     }
 
     if (fc_active != 0u) {
-        *out_release_g14 = 1;
         return Z52_LOG_LUT_HW_VA_NONE;
     }
 
@@ -263,35 +249,23 @@ static uint32_t compute_target_hw_va(
                       (mode >= Z52_LUT_VIDEO_SLOT_MIN && mode <= Z52_LUT_VIDEO_SLOT_MAX &&
                        (st->loaded_mask & (1u << (mode - 1u))) != 0u);
     if (!slot_usable) {
-        *out_release_g14 = 1;
         return Z52_LOG_LUT_HW_VA_NONE;
     }
 
-    if (st->force_preview != 0u) {
-        return (mode == Z52_LOG_LUT_MODE_REC709)
-            ? Z52_LOG_LUT_HW_VA_M1_SLOT1
-            : Z52_LOG_LUT_HW_VA_M1_CUSTOM;
+    if (st->force_preview == 0u) {
+        uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
+        uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
+        uint8_t  hdr_flag   = *(volatile const uint8_t  *)(uintptr_t)FW_DISP_VA_HDR_VA;
+        if (shoot_mode != 1u || disp_state > 1u || hdr_flag != 0u) {
+            return Z52_LOG_LUT_HW_VA_NONE;
+        }
     }
 
-    uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
-    uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
-    uint8_t  hdr_flag   = *(volatile const uint8_t  *)(uintptr_t)FW_DISP_VA_HDR_VA;
-    if (shoot_mode != 1u || disp_state > 1u || hdr_flag != 0u) {
-        return Z52_LOG_LUT_HW_VA_NONE;
-    }
-
-    uint32_t va_mode = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_MODE_VA;
-    if (z52_disp_va_is_video_nlog_tone() != 0u || va_mode == 1u) {
-        return (mode == Z52_LOG_LUT_MODE_REC709)
-            ? Z52_LOG_LUT_HW_VA_M1_SLOT1
-            : Z52_LOG_LUT_HW_VA_M1_CUSTOM;
-    }
-
-    if (mode >= Z52_LUT_VIDEO_SLOT_MIN && va_mode == 0u) {
-        return Z52_LOG_LUT_HW_VA_M0_CUSTOM;
-    }
-
-    return Z52_LOG_LUT_HW_VA_NONE;
+    /* Video LUT owns BOTH Mode-0 (g14=OFF / SDR) and Mode-1 (g14=ON), so stock View Assist
+     * is completely bypassed while Video LUT is active and never fights or double-applies. */
+    return (mode == Z52_LOG_LUT_MODE_REC709)
+        ? Z52_LOG_LUT_HW_VA_M1_SLOT1
+        : Z52_LOG_LUT_HW_VA_M1_CUSTOM;
 }
 
 void z52_log_lut_tick(void) {
@@ -333,12 +307,11 @@ void z52_log_lut_tick(void) {
 
     uint32_t fc_active = ((z52_core_ram()->osd.active_mask & Z52_OSD_OWNER_FC) != 0u ||
                           lv->fc_lut_va != 0ULL) ? 1u : 0u;
-    int release_g14 = 0;
-    uint32_t target = compute_target_hw_va(st, mode, fc_active, &release_g14);
+    uint32_t target = compute_target_hw_va(st, mode, fc_active);
 
     if (target == Z52_LOG_LUT_HW_VA_NONE) {
-        if (st->hw_va_mode != Z52_LOG_LUT_HW_VA_NONE || (release_g14 && st->g14_auto_on != 0u)) {
-            log_lut_hw_va_teardown(st, release_g14);
+        if (st->hw_va_mode != Z52_LOG_LUT_HW_VA_NONE) {
+            log_lut_hw_va_teardown(st);
         }
         st->menu_paused = fc_active;
         st->osd_painted = 0u;
@@ -358,42 +331,21 @@ void z52_log_lut_tick(void) {
         return;
     }
 
-    /* Cleanly release previous domain when switching between Mode-1 and Mode-0 */
-    if (st->hw_va_mode == Z52_LOG_LUT_HW_VA_M1_CUSTOM && target != Z52_LOG_LUT_HW_VA_M1_CUSTOM) {
-        z52_disp_va_clear_m1_custom();
-        st->hw_va_uploads++;
-    } else if (st->hw_va_mode == Z52_LOG_LUT_HW_VA_M0_CUSTOM && target != Z52_LOG_LUT_HW_VA_M0_CUSTOM) {
-        z52_disp_va_clear_m0_custom(Z52_DISP_VA_M0_OWNER_VIDEO_SDR);
-        st->hw_va_uploads++;
-    }
-
     if (target == Z52_LOG_LUT_HW_VA_M1_SLOT1) {
+        /* Slot 1 (Rec.709): apply active Multi-Log baseline to BOTH Mode-1 (g14=ON)
+         * and Mode-0 (g14=OFF) so Rec.709 monitoring works regardless of g14 state. */
         z52_disp_va_clear_m1_custom();
+        z52_disp_va_set_m0_from_m1_baseline(Z52_DISP_VA_M0_OWNER_VIDEO_SDR);
         st->hw_va_uploads++;
-        if (st->force_preview == 0u &&
-            *(volatile const uint8_t *)(uintptr_t)FW_VA_G14_ITEM_VA == 0u) {
-            fw_prop_set(FW_PROP_VIEW_ASSIST_G14, 1u);
-            st->g14_auto_on = 1u;
-        }
     } else if (target == Z52_LOG_LUT_HW_VA_M1_CUSTOM) {
         const z52_va_bundle_t *fit = log_lut_ensure_fitted(st, mode);
         if (!fit) {
-            log_lut_hw_va_teardown(st, 1);
+            log_lut_hw_va_teardown(st);
             return;
         }
+        /* Slots 2..8: apply fitted .ZLUT to BOTH Mode-1 (overrides stock View Assist when g14=ON)
+         * and Mode-0 (activates immediately when g14=OFF or in Video SDR). */
         z52_disp_va_set_m1_custom(fit);
-        st->hw_va_uploads++;
-        if (st->force_preview == 0u &&
-            *(volatile const uint8_t *)(uintptr_t)FW_VA_G14_ITEM_VA == 0u) {
-            fw_prop_set(FW_PROP_VIEW_ASSIST_G14, 1u);
-            st->g14_auto_on = 1u;
-        }
-    } else if (target == Z52_LOG_LUT_HW_VA_M0_CUSTOM) {
-        const z52_va_bundle_t *fit = log_lut_ensure_fitted(st, mode);
-        if (!fit) {
-            log_lut_hw_va_teardown(st, 0);
-            return;
-        }
         z52_disp_va_set_m0_custom(Z52_DISP_VA_M0_OWNER_VIDEO_SDR, fit);
         st->hw_va_uploads++;
     }
@@ -432,11 +384,12 @@ void z52_log_lut_menu_pick(uint32_t idx) {
     if (idx != Z52_LOG_LUT_MODE_OFF) {
         z52_gate_arm_from_menu();
     } else {
-        log_lut_hw_va_teardown(st, 1);
+        log_lut_hw_va_teardown(st);
     }
 
     z52_persist2_set_field(Z52_PERSIST2_LOG_LUT_SHIFT, Z52_PERSIST2_LOG_LUT_MASK, idx);
     st->persist_saves++;
+    z52_log_lut_tick();
 }
 
 void z52_log_lut_menu_open(void) {

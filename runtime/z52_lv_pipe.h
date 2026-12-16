@@ -56,7 +56,9 @@ typedef struct z52_lv_pipe_cache {
     uint32_t guard_next;                        /* +0x004: next eviction index in guard[0..3] */
     uint64_t fc_cache_va;                       /* +0x008: unpacked source fc_lut_va */
     uint32_t fc_cache_gen;                      /* +0x010: lv->lut_gen when unpacked */
-    uint32_t _hdr_pad[11];                      /* +0x014..+0x03F: pad header to 64 B */
+    uint32_t busy;                              /* +0x014: atomic in-progress lock (prevents overlap) */
+    uint32_t task_active;                       /* +0x018: 1 once pre-VSYNC task hook (0x402D59D4) ran */
+    uint32_t _hdr_pad[9];                       /* +0x01C..+0x03F: pad header to 64 B */
     z52_lv_guard_entry_t guard[Z52_LV_GUARD_SLOTS]; /* +0x040..+0x0FF: 192 B (4 x 48 B) */
     uint8_t  fc_y[256];                         /* +0x100..+0x1FF: 64B-aligned Y LUT */
     uint8_t  fc_cb[256];                        /* +0x200..+0x2FF: 64B-aligned Cb LUT */
@@ -77,7 +79,10 @@ static inline z52_lv_pipe_cache_t *z52_lv_pipe_cache(void) {
 #endif
 }
 
-/* HookSpec callback installed at 0x402D5C28 -> bl 0x402D9094 (stage="before"). */
+/* HookSpec callback installed at 0x402D59D4 -> bl 0x402D5AC0 (normal task, pre-VSYNC). */
+void z52_lv_pipe_task_submit_before(uint64_t *regs);
+
+/* HookSpec callback installed at 0x402D5C28 -> bl 0x402D9094 (VSYNC ISR fast-guard / fallback). */
 void z52_lv_pipe_submit_before(uint64_t *regs);
 
 #endif /* Z52_LV_PIPE_H */

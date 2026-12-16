@@ -40,14 +40,23 @@ class GateFeature(Feature):
 
     def hooks(self) -> list[HookSpec]:
         call_lv, orig_lv = FW_HOOKS["lv_disp_submit"]
+        call_task, orig_task = FW_HOOKS["lv_disp_task_submit"]
         return [
+            HookSpec(
+                target_va=call_task,
+                orig_callee=orig_task,
+                fn="z52_lv_pipe_task_submit_before",
+                stage="before",
+                priority=50,
+                purpose="Pre-VSYNC task-context NV12/NV16 LiveView display pipeline (False Color)",
+            ),
             HookSpec(
                 target_va=call_lv,
                 orig_callee=orig_lv,
                 fn="z52_lv_pipe_submit_before",
                 stage="before",
                 priority=50,
-                purpose="Frame-synchronized NV12 LiveView display pipeline (False Color / Video Log LUT / Photo 3D LUT)",
+                purpose="VSYNC-context NV12/NV16 LiveView display pipeline fast-guard / fallback",
             ),
         ]
 

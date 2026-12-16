@@ -574,3 +574,4 @@ Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s1_single,    "49", "fw_mipu_lv_s1_singl
 Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s1_dual,      "50", "fw_mipu_lv_s1_dual")
 Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s2_single,    "51", "fw_mipu_lv_s2_single")
 Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s2_dual,      "52", "fw_mipu_lv_s2_dual")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_disp_task_submit,  "53", "fw_disp_lv_task_submit")

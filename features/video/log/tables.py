@@ -62,7 +62,49 @@ def _quantize_q10(mat: list[list[float]]) -> list[int]:
 
 
 def _pack_va_mat(q10: list[int]) -> bytes:
+    for v in q10:
+        if v < -2048 or v > 2047:
+            raise ValueError(f"EXPEED 7 DISP VA 12-bit signed Q10 overflow: {v} not in [-2048, 2047]")
     return b"\x01\x01" + struct.pack("<9h", *q10) + b"\x01\x00\x00\x00"
+
+
+def _rescale_va_mat_and_curb(
+    mat: list[list[float]],
+    curb_128: bytes,
+    max_q10: int = 2040,
+) -> tuple[list[int], bytes]:
+    """Scale a 3x3 DISP VA matrix into 12-bit signed Q10 [-2048, +2047] and compensate
+    Curve B by v -> v / alpha so CurveB'(alpha * M * a) == CurveB(M * a) with zero color shift."""
+    peak = max(abs(v) for row in mat for v in row)
+    limit = max_q10 / 1024.0
+    if peak <= limit:
+        return _quantize_q10(mat), curb_128
+
+    alpha = limit / peak
+    scaled_mat = [[v * alpha for v in row] for row in mat]
+    q10: list[int] = []
+    for row in scaled_mat:
+        q = [max(-2048, min(2047, int(round(v * 1024.0)))) for v in row]
+        q10.extend(q)
+
+    ys = list(struct.unpack_from("<33H", curb_128, 0))
+    xs = [0] + list(struct.unpack_from("<31H", curb_128, 66)) + [8192]
+
+    def eval_curb(xv: float) -> int:
+        if xv <= 0.0:
+            return ys[0]
+        if xv >= 8192.0:
+            return ys[32]
+        for j in range(32):
+            if xs[j] <= xv <= xs[j + 1]:
+                dx = xs[j + 1] - xs[j]
+                t = (xv - xs[j]) / dx if dx > 0 else 0.0
+                return max(0, min(8190, int(round(ys[j] + t * (ys[j + 1] - ys[j])))))
+        return ys[32]
+
+    new_ys = [eval_curb(x / alpha) for x in xs]
+    new_curb = struct.pack("<33H", *new_ys) + curb_128[66:]
+    return q10, new_curb
 
 
 VA_CURVEB_SLOG3_LCD = bytes([
@@ -162,10 +204,23 @@ def generate_log_tables_header(img: Image, out_path: Path) -> None:
     m_lcd = read_stock_va_mat(FW_DATA.DATA_VA_MAT_LCD_VA)
     m_evf = read_stock_va_mat(FW_DATA.DATA_VA_MAT_EVF_VA)
 
-    va_mat_slog3_lcd = _pack_va_mat(_quantize_q10(_matmul(m_lcd, sg3c_to_2020)))
-    va_mat_slog3_evf = _pack_va_mat(_quantize_q10(_matmul(m_evf, sg3c_to_2020)))
-    va_mat_log3g10_lcd = _pack_va_mat(_quantize_q10(_matmul(m_lcd, rwg_to_2020)))
-    va_mat_log3g10_evf = _pack_va_mat(_quantize_q10(_matmul(m_evf, rwg_to_2020)))
+    va_mat_slog3_lcd_q10, va_curb_slog3_lcd = _rescale_va_mat_and_curb(
+        _matmul(m_lcd, sg3c_to_2020), VA_CURVEB_SLOG3_LCD
+    )
+    va_mat_slog3_evf_q10, va_curb_slog3_evf = _rescale_va_mat_and_curb(
+        _matmul(m_evf, sg3c_to_2020), VA_CURVEB_SLOG3_EVF
+    )
+    va_mat_log3g10_lcd_q10, va_curb_log3g10_lcd = _rescale_va_mat_and_curb(
+        _matmul(m_lcd, rwg_to_2020), VA_CURVEB_LOG3G10_LCD
+    )
+    va_mat_log3g10_evf_q10, va_curb_log3g10_evf = _rescale_va_mat_and_curb(
+        _matmul(m_evf, rwg_to_2020), VA_CURVEB_LOG3G10_EVF
+    )
+
+    va_mat_slog3_lcd = _pack_va_mat(va_mat_slog3_lcd_q10)
+    va_mat_slog3_evf = _pack_va_mat(va_mat_slog3_evf_q10)
+    va_mat_log3g10_lcd = _pack_va_mat(va_mat_log3g10_lcd_q10)
+    va_mat_log3g10_evf = _pack_va_mat(va_mat_log3g10_evf_q10)
 
     header = f"""/* Auto-generated at build time by features/log/tables.py. Do not commit. */
 #ifndef Z52_LOG_TABLES_H
@@ -211,13 +266,13 @@ static const int16_t k_z52_cpxs_const[6] = {{
 
 {_fmt_u8_array("k_z52_va_mat_log3g10_evf", va_mat_log3g10_evf, 12)}
 
-{_fmt_u8_array("k_z52_va_curb_slog3_lcd", VA_CURVEB_SLOG3_LCD, 16)}
+{_fmt_u8_array("k_z52_va_curb_slog3_lcd", va_curb_slog3_lcd, 16)}
 
-{_fmt_u8_array("k_z52_va_curb_slog3_evf", VA_CURVEB_SLOG3_EVF, 16)}
+{_fmt_u8_array("k_z52_va_curb_slog3_evf", va_curb_slog3_evf, 16)}
 
-{_fmt_u8_array("k_z52_va_curb_log3g10_lcd", VA_CURVEB_LOG3G10_LCD, 16)}
+{_fmt_u8_array("k_z52_va_curb_log3g10_lcd", va_curb_log3g10_lcd, 16)}
 
-{_fmt_u8_array("k_z52_va_curb_log3g10_evf", VA_CURVEB_LOG3G10_EVF, 16)}
+{_fmt_u8_array("k_z52_va_curb_log3g10_evf", va_curb_log3g10_evf, 16)}
 
 #endif /* Z52_LOG_TABLES_H */
 """

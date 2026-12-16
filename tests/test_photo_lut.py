@@ -386,10 +386,11 @@ class TestPhotoLutFeature(unittest.TestCase):
         self.assertEqual(report["ram_slots"]["photo_lut"]["size"], 512)
         self.assertEqual(len(report["menu_items"]), 1)
         self.assertEqual(len(report["menu_items"][0]["options"]), 9)
-        self.assertEqual(len(report["hook_chains"]), 7)
+        self.assertEqual(len(report["hook_chains"]), 8)
         self.assertEqual(
             [c["target_va"] for c in report["hook_chains"]],
             [
+                0x402D59D4,
                 0x402D5C28,
                 JPEG_KICK_CALL_PRIMARY_VA,
                 JPEG_KICK_CALL_SECONDARY_VA,

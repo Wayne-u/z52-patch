@@ -31,13 +31,66 @@ static inline uint32_t lv_fnv1a_byte(uint32_t h, uint8_t b) {
     return h * 16777619u;
 }
 
-/* 8-point (2 rows x 4 cols) Y + UV FNV-1a fingerprint inside the active crop box. */
+/* Row-level 64B cache maintenance helpers (caller issues dsb sy once per strip/frame). */
+static inline void lv_dcache_inv_nodsb(const void *addr, uint32_t len) {
+    if (!addr || len == 0u) {
+        return;
+    }
+#if defined(__aarch64__)
+    uintptr_t raw_start = (uintptr_t)addr;
+    uintptr_t raw_end   = raw_start + (uintptr_t)len;
+    uintptr_t p         = raw_start & ~63ULL;
+    if (p < raw_start) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+        p += 64u;
+    }
+    uintptr_t full_end = raw_end & ~63ULL;
+    while (p < full_end) {
+        __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
+        p += 64u;
+    }
+    if (p < raw_end) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+    }
+#else
+    (void)addr;
+    (void)len;
+#endif
+}
+
+static inline void lv_dcache_clean_inv_nodsb(const void *addr, uint32_t len) {
+    if (!addr || len == 0u) {
+        return;
+    }
+#if defined(__aarch64__)
+    uintptr_t p   = ((uintptr_t)addr) & ~63ULL;
+    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
+    while (p < end) {
+        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
+        p += 64u;
+    }
+#else
+    (void)addr;
+    (void)len;
+#endif
+}
+
+static inline void lv_dsb_sy(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+/* 8-point (2 rows x 4 cols) Y + UV FNV-1a fingerprint inside the active crop box.
+ * When `inv_first` is non-zero, invalidates only the touched 64B cache lines so a
+ * VSYNC-context guard check completes in < 1 us instead of invalidating the full frame. */
 static uint32_t lv_sample_fp(
     const uint8_t *y_crop,
     const uint8_t *uv_crop,
     uint32_t w, uint32_t h,
     uint32_t ystride, uint32_t uvstride,
-    int is_nv12) {
+    int is_nv12,
+    int inv_first) {
     uint32_t ys[2];
     ys[0] = (h >> 2) & ~1u;
     ys[1] = ((h * 3u) >> 2) & ~1u;
@@ -47,6 +100,21 @@ static uint32_t lv_sample_fp(
     xs[1] = ((w * 3u) >> 3) & ~1u;
     xs[2] = ((w * 5u) >> 3) & ~1u;
     xs[3] = ((w * 7u) >> 3) & ~1u;
+
+    if (inv_first) {
+        for (uint32_t r = 0u; r < 2u; r++) {
+            uint32_t yr_idx  = ys[r];
+            uint32_t uvr_idx = is_nv12 ? (yr_idx >> 1) : yr_idx;
+            const uint8_t *yr  = y_crop + (uint64_t)yr_idx * ystride;
+            const uint8_t *uvr = uv_crop + (uint64_t)uvr_idx * uvstride;
+            for (uint32_t c = 0u; c < 4u; c++) {
+                uint32_t x = xs[c];
+                lv_dcache_inv_nodsb(yr + x, 1u);
+                lv_dcache_inv_nodsb(uvr + x, 2u);
+            }
+        }
+        lv_dsb_sy();
+    }
 
     uint32_t hash = 2166136261u;
     for (uint32_t r = 0u; r < 2u; r++) {
@@ -312,18 +380,31 @@ static void lv_apply_false_color(
             uint8_t *yr0 = y_crop + (uint64_t)y * ystride;
             uint8_t *yr1 = yr0 + ystride;
             uint8_t *uvr = uv_crop + (uint64_t)(y >> 1) * uvstride;
-            /* Compute UV from untouched yr0 first, then grade L1D-hot yr0 & yr1 */
+            /* L1D-hot row-pair streaming: invalidate strip -> NEON -> clean&invalidate strip */
+            lv_dcache_inv_nodsb(yr0, w);
+            lv_dcache_inv_nodsb(yr1, w);
+            lv_dcache_inv_nodsb(uvr, w);
+            lv_dsb_sy();
             lv_fc_uv_row_neon(yr0, uvr, w, fc_cb, fc_cr);
             lv_fc_y_pair_neon(yr0, yr1, w, fc_y);
+            lv_dcache_clean_inv_nodsb(yr0, w);
+            lv_dcache_clean_inv_nodsb(yr1, w);
+            lv_dcache_clean_inv_nodsb(uvr, w);
         }
     } else {
         for (uint32_t y = 0u; y < h; y++) {
             uint8_t *yr  = y_crop + (uint64_t)y * ystride;
             uint8_t *uvr = uv_crop + (uint64_t)y * uvstride;
+            lv_dcache_inv_nodsb(yr, w);
+            lv_dcache_inv_nodsb(uvr, w);
+            lv_dsb_sy();
             lv_fc_uv_row_neon(yr, uvr, w, fc_cb, fc_cr);
             lv_fc_y_row_neon(yr, w, fc_y);
+            lv_dcache_clean_inv_nodsb(yr, w);
+            lv_dcache_clean_inv_nodsb(uvr, w);
         }
     }
+    lv_dsb_sy();
 }
 
 #else /* Portable scalar fallback for non-NEON host unit tests */
@@ -429,7 +510,12 @@ static void lv_guard_record(
     e->crop_wh   = crop_wh;
 }
 
-void z52_lv_pipe_submit_before(uint64_t *regs) {
+static void lv_pipe_grade_frame(
+    uint64_t desc,
+    uint32_t buf_w, uint32_t buf_h,
+    uint32_t ystride, uint32_t uvstride,
+    uint32_t crop_x0, int32_t crop_y0,
+    uint32_t crop_x1, uint32_t crop_y1) {
     volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
 
     /* Ultra-fast path: when False Color is disabled, exit in ~3 instructions (0% overhead).
@@ -451,8 +537,7 @@ void z52_lv_pipe_submit_before(uint64_t *regs) {
         return;
     }
 
-    /* Validate frame descriptor pointer (x0) inside mapped DRAM */
-    uint64_t desc = regs[0];
+    /* Validate frame descriptor pointer inside mapped DRAM */
     if ((desc & 3ULL) != 0ULL || z52_mem_to_pa(desc, FW_LV_DESC_MIN_SIZE) == 0ULL) {
         return;
     }
@@ -470,17 +555,6 @@ void z52_lv_pipe_submit_before(uint64_t *regs) {
     } else {
         return;
     }
-
-    /* Exact active crop-box geometry from Display Driver struct 0x0A02F8DE40 (+0x2FC..+0x30A) */
-    uint32_t dim      = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
-    uint32_t buf_w    = dim & 0xFFFFu;
-    uint32_t buf_h    = (dim >> 16) & 0x3FFFu;
-    uint32_t ystride  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
-    uint32_t uvstride = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_UV_STRIDE_VA;
-    uint32_t crop_x0  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
-    int32_t  crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
-    uint32_t crop_x1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
-    uint32_t crop_y1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
 
     if (crop_y0 < 0 || (crop_x0 & 1u) != 0u) {
         return;
@@ -535,20 +609,23 @@ void z52_lv_pipe_submit_before(uint64_t *regs) {
     uint8_t *y_crop  = y_ptr + crop_x0;
     uint8_t *uv_crop = uv_ptr + crop_x0;
 
-    /* Invalidate Cortex-A53 D-cache on cacheable VA so CPU sees fresh ISP DMA pixels */
-    z52_mem_dcache_inv(y_ptr, y_bytes);
-    z52_mem_dcache_inv(uv_ptr, uv_bytes);
-
-    /* 4-slot double-grade ring guard: skip if exact same buffer was re-submitted */
+    /* Acquire non-blocking atomic lock so concurrent/nested callers can never double-grade
+     * the same frame buffer or overlap NEON strips (eliminates yellow horizontal glitch line). */
     z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
+    if (__atomic_exchange_n(&cache->busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        return;
+    }
+
+    /* 4-slot double-grade ring guard: invalidate ONLY the 8 sample cache lines (~1 us). */
     uint32_t cur_gen = lv->lut_gen;
     uint32_t crop_xy = crop_x0 | (crop_w << 16);
     uint32_t crop_wh = crop_h | ((uint32_t)is_nv12 << 16);
-    uint32_t pre_fp  = lv_sample_fp(y_crop, uv_crop, crop_w, crop_h, ystride, uvstride, is_nv12);
+    uint32_t pre_fp  = lv_sample_fp(y_crop, uv_crop, crop_w, crop_h, ystride, uvstride, is_nv12, 1);
 
     if (lv_guard_check(cache, y_pa, uv_pa, fc_va, Z52_LV_OWNER_FC, cur_gen,
                        crop_xy, crop_wh, pre_fp)) {
         lv->skip_count++;
+        __atomic_store_n(&cache->busy, 0u, __ATOMIC_RELEASE);
         return;
     }
 
@@ -556,7 +633,8 @@ void z52_lv_pipe_submit_before(uint64_t *regs) {
     const uint32_t *fc_lut = (const uint32_t *)(uintptr_t)fc_va;
     lv_prepare_fc_planar(cache, fc_lut, fc_va, cur_gen);
 
-    /* Apply 60-FPS NEON False Color in-place over active crop box */
+    /* Apply 60-FPS L1D-streaming NEON False Color in-place over active crop box
+     * (handles per-strip dc ivac before read and dc civac after write + final dsb sy). */
     lv_apply_false_color(
         y_crop, uv_crop,
         crop_w, crop_h,
@@ -564,12 +642,8 @@ void z52_lv_pipe_submit_before(uint64_t *regs) {
         is_nv12,
         cache->fc_y, cache->fc_cb, cache->fc_cr);
 
-    /* Clean D-cache to PoC on cacheable VA so DISP0/DISP1 DMA reads graded pixels */
-    z52_mem_dcache_clean(y_ptr, y_bytes);
-    z52_mem_dcache_clean(uv_ptr, uv_bytes);
-
     /* Record 4-slot ring guard fingerprint & diagnostics */
-    uint32_t post_fp = lv_sample_fp(y_crop, uv_crop, crop_w, crop_h, ystride, uvstride, is_nv12);
+    uint32_t post_fp = lv_sample_fp(y_crop, uv_crop, crop_w, crop_h, ystride, uvstride, is_nv12, 0);
     lv_guard_record(cache, y_pa, uv_pa, fc_va, Z52_LV_OWNER_FC, cur_gen,
                     crop_xy, crop_wh, pre_fp, post_fp);
 
@@ -578,4 +652,75 @@ void z52_lv_pipe_submit_before(uint64_t *regs) {
     lv->last_w       = crop_w;
     lv->last_h       = crop_h;
     lv->last_y_va    = y_va;
+    __atomic_store_n(&cache->busy, 0u, __ATOMIC_RELEASE);
+}
+
+/* Normal-task pre-VSYNC hook at 0x402D59D4 -> bl 0x402D5AC0 (x0 = req, w1 = from_vsync).
+ * Grades the completed LiveView buffer BEFORE VSYNC so VBLANK stays 100% undisturbed. */
+void z52_lv_pipe_task_submit_before(uint64_t *regs) {
+    volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
+    uint64_t fc_va = lv->fc_lut_va;
+    if (fc_va == 0ULL || (fc_va & 3ULL) != 0ULL) {
+        lv->active_owner = Z52_LV_OWNER_NONE;
+        return;
+    }
+
+    uint64_t req = regs[0];
+    if ((req & 3ULL) != 0ULL || z52_mem_to_pa(req, 0x130ULL) == 0ULL) {
+        return;
+    }
+
+    uint32_t dim      = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
+    uint32_t buf_w    = dim & 0xFFFFu;
+    uint32_t buf_h    = (dim >> 16) & 0x3FFFu;
+    uint32_t ystride  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
+    uint32_t uvstride = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_UV_STRIDE_VA;
+    uint32_t crop_x0  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
+    int32_t  crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
+    uint32_t crop_x1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
+    uint32_t crop_y1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
+
+    /* Mirror exact pending geometry updates from stock 0x402D5BBC..0x402D5BF4 */
+    if (*(volatile const uint8_t *)(uintptr_t)(req + 0x14ULL) != 0u) {
+        buf_w    = *(volatile const uint16_t *)(uintptr_t)(req + 0x16ULL);
+        buf_h    = *(volatile const uint16_t *)(uintptr_t)(req + 0x18ULL);
+        ystride  = *(volatile const uint16_t *)(uintptr_t)(req + 0x1AULL);
+        uvstride = *(volatile const uint16_t *)(uintptr_t)(req + 0x1CULL);
+    }
+    if (*(volatile const uint8_t *)(uintptr_t)(req + 0x1EULL) != 0u) {
+        crop_x0  = *(volatile const uint16_t *)(uintptr_t)(req + 0x20ULL);
+        crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)(req + 0x22ULL);
+        crop_x1  = *(volatile const uint16_t *)(uintptr_t)(req + 0x24ULL);
+        crop_y1  = *(volatile const uint16_t *)(uintptr_t)(req + 0x26ULL);
+    }
+
+    lv_pipe_grade_frame(
+        req + 0x08ULL,
+        buf_w, buf_h,
+        ystride, uvstride,
+        crop_x0, crop_y0,
+        crop_x1, crop_y1);
+}
+
+/* VSYNC-context hook at 0x402D5C28 -> bl 0x402D9094 (x0 = desc).
+ * Fast-paths in < 1 us via the 8-point fingerprint guard when already graded pre-VSYNC,
+ * skips cleanly via the atomic `busy` lock if preempting an in-flight task grade, and
+ * grades any frame that bypassed 0x402D59D4 so zero ungraded frames flicker through. */
+void z52_lv_pipe_submit_before(uint64_t *regs) {
+    uint32_t dim      = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
+    uint32_t buf_w    = dim & 0xFFFFu;
+    uint32_t buf_h    = (dim >> 16) & 0x3FFFu;
+    uint32_t ystride  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
+    uint32_t uvstride = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_UV_STRIDE_VA;
+    uint32_t crop_x0  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
+    int32_t  crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
+    uint32_t crop_x1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
+    uint32_t crop_y1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
+
+    lv_pipe_grade_frame(
+        regs[0],
+        buf_w, buf_h,
+        ystride, uvstride,
+        crop_x0, crop_y0,
+        crop_x1, crop_y1);
 }

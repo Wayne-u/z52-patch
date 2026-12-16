@@ -150,8 +150,8 @@ class TestLoaderReflashDetection(unittest.TestCase):
     def test_canonical_hook_slots(self) -> None:
         self.assertEqual(LOADER_MAX_SLOTS, 64)
         self.assertEqual(LOADER_MAX_SUBS, 3)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 53)
-        self.assertEqual([s["id"] for s in LOADER_HOOK_SLOTS], list(range(53)))
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 54)
+        self.assertEqual([s["id"] for s in LOADER_HOOK_SLOTS], list(range(54)))
 
     def test_runtime_data_patcher_safety_and_codegen(self) -> None:
         stock_eg = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"

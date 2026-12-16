@@ -122,7 +122,8 @@ FW_FUNCS: dict[str, int] = {
 
     # Hardware JPEG encoder kick, LiveView display submit & N-RAW OpenGate geometry/bitrate hooks
     "fw_jpeg_kick":       0x40C0D800,  # EXPEED 7 HW JPEG encode kick
-    "fw_disp_lv_submit":  0x402D9094,  # LiveView Display Driver NV12/NV16 plane submit
+    "fw_disp_lv_submit":       0x402D9094,  # LiveView Display Driver NV12/NV16 plane submit
+    "fw_disp_lv_task_submit":  0x402D5AC0,  # LiveView Display Driver task-context submit (pre-VSYNC)
     "fw_nraw_rate_row":   0x40D218C0,  # N-RAW bitrate/geometry table lookup
     "fw_og_active_geom":  0x4103E994,  # Sensor active geometry lookup
     "fw_og_coded_geom":   0x4103E934,  # Coded stream geometry lookup
@@ -184,6 +185,7 @@ FW_HOOKS: dict[str, tuple[int, int] | tuple[int, int, str]] = {
     "og_reduced_4":   (0x410368B4, FW_FUNCS["fw_og_reduced_geom"]),
     "og_plan_0":      (0x4103B3BC, FW_FUNCS["fw_og_plan"]),
     "lv_disp_submit": (0x402D5C28, FW_FUNCS["fw_disp_lv_submit"]),
+    "lv_disp_task_submit": (0x402D59D4, FW_FUNCS["fw_disp_lv_task_submit"]),
     "mipu_lv_s1_single": (0x40E5F74C, FW_FUNCS["fw_mipu_lv_s1_single"]),
     "mipu_lv_s1_dual":   (0x40E5F724, FW_FUNCS["fw_mipu_lv_s1_dual"]),
     "mipu_lv_s2_single": (0x40E5F8FC, FW_FUNCS["fw_mipu_lv_s2_single"]),

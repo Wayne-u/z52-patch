@@ -77,7 +77,8 @@ static void z52_log_restore_stock(void) {
     const z52_log_backup_t *bk = z52_log_backup();
     copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_M1_NLOG_VA,     bk->m1_nlog, 9u);
     copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_RGB15_NLOG_VA, bk->rgb15,   3u * 229u);
-    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG_VA, bk->nlg12,   229u);
+    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG_VA,  bk->nlg12,   229u);
+    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG2_VA, bk->nlg12,   229u);
     copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_M2_NLOG_VA,     bk->m2_nlog, 9u);
     copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_CPXS_VA,        bk->cpxs,    32u * 6u);
     __asm__ volatile("dmb ishst" ::: "memory");
@@ -100,7 +101,8 @@ static void z52_log_apply_custom(uint32_t mode) {
     for (uint32_t ch = 0u; ch < 3u; ch++) {
         copy_u16((volatile uint16_t *)(uintptr_t)(FW_DATA_RGB15_NLOG_VA + ch * 0x1CAu), rgb15, 229u);
     }
-    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG_VA, nlg12, 229u);
+    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG_VA,  nlg12, 229u);
+    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG2_VA, nlg12, 229u);
     copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_M2_NLOG_VA,     k_z52_m2_bt709, 9u);
 
     volatile int16_t *cpxs = (volatile int16_t *)(uintptr_t)FW_DATA_CPXS_VA;
