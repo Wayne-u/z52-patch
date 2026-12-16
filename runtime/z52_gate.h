@@ -34,6 +34,9 @@
 #define Z52_FEAT_SDR_HEIF       (1u << 6)
 #define Z52_FEAT_RAW_PRECAP     (1u << 7)
 #define Z52_FEAT_OPENGATE_NRAW  (1u << 8)
+#define Z52_FEAT_SHUTTER_SOUND  (1u << 9)
+#define Z52_FEAT_PHOTO_LUT      (1u << 10)
+#define Z52_FEAT_LOG_LUT        (1u << 11)
 
 static inline volatile z52_gate_state_t *z52_gate_state(void) {
     return &z52_core_ram()->gate;

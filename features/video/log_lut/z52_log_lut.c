@@ -1,48 +1,24 @@
 #include "z52_log_lut.h"
 #include "z52_log_lut_tables.h"
+#include "z52_disp_va.h"
 #include "z52_gate.h"
 #include "z52_osd.h"
 #include "z52_persist.h"
 
 /*
- * Pure-RO module: ZERO writable .data/.bss globals.
- * All mutable state lives in z52_log_lut_state() (512 B Feature RAM slot)
- * and the fixed 256 KB DRAM LUT pool (runtime/z52_lut_io.h).
+ * Layer 3 — Video Log LUT Feature Policy (Pure-RO, ZERO feature-to-feature coupling).
+ *
+ * All EXPEED 7 DISP hardware writes, stock backup/restore, owner/priority arbitration,
+ * atomic CB cache invalidation, and one-shot 17^3 .ZLUT fitting live in Layer-2
+ * runtime/z52_disp_va.{h,c}. All target addresses live in Layer-1 z52_disp_va_addrs.h.
+ *
+ * 100% Hardware DISP View Assist architecture (0% CPU, 60 FPS, 10-bit, 0 flicker):
+ *   - NEVER sets lv->log_lut_va (no CPU pixel loop in z52_lv_pipe).
+ *   - Slot 1 (Rec.709): engages EXPEED 7 Mode-1 View Assist using the active baseline
+ *     registered with runtime/z52_disp_va (Stock N-Log / Multi-Log S-Log3 / Log3G10).
+ *   - Slots 2..8 (Custom .ZLUT): fitted ONCE per load/select via z52_disp_va_fit_zlut()
+ *     into slot tail cache (+0x3C00), applied to Mode-1 in Video Log or Mode-0 in Video SDR.
  */
-
-/* Display Unit direct-input NV12 MMIO register offsets */
-#define DISP_IN_CTRL       0x0100u
-#define DISP_IN_FMT        0x0200u
-#define DISP_IN_DIM        0x0208u
-#define DISP_IN_Y_LO       0x0210u
-#define DISP_IN_Y_HI       0x0214u
-#define DISP_IN_UV_LO      0x0230u
-#define DISP_IN_UV_HI      0x0234u
-#define DISP_IN_Y_STRIDE   0x0250u
-#define DISP_IN_UV_STRIDE  0x0254u
-
-static inline uint32_t mmio_rd32(uint64_t base, uint32_t off) {
-    return *(volatile const uint32_t *)(uintptr_t)(base + (uint64_t)off);
-}
-
-static uint64_t bus_to_dram_any(uint64_t bus, uint64_t len) {
-    if (len == 0ULL) {
-        return 0ULL;
-    }
-    if ((bus >> 34) == 3ULL) {
-        bus -= 0x400000000ULL;
-    }
-    if (bus + len < bus) {
-        return 0ULL;
-    }
-    if (bus >= FW_IMG_DRAM_BASE && bus + len <= FW_IMG_DRAM_LIMIT) {
-        return bus;
-    }
-    if (bus >= FW_DRAM_BASE && bus + len <= FW_DRAM_LIMIT) {
-        return bus;
-    }
-    return 0ULL;
-}
 
 static void copy_cstr_to_vol(volatile char *dst, const char *src, uint32_t cap) {
     if (cap == 0u) {
@@ -70,6 +46,12 @@ static void log_lut_set_empty_slot(volatile z52_log_lut_state_t *st, uint32_t sl
     st->imported_mask &= ~bit;
     st->slot_crc[idx]  = 0u;
     st->slot_src[idx]  = Z52_LUT_SRC_NONE;
+
+    z52_va_bundle_t *cache = z52_disp_va_slot_cache(Z52_LUT_KIND_VIDEO, slot);
+    if (cache) {
+        cache->magic = 0u;
+        cache->crc32 = 0u;
+    }
 
     char lbl[Z52_ZLUT_NAME_MAX];
     char shrt[Z52_ZLUT_SHORT_MAX];
@@ -105,6 +87,7 @@ static void log_lut_init_if_needed(volatile z52_log_lut_state_t *st) {
     st->mode        = Z52_LOG_LUT_MODE_OFF;
     st->active_disp = 0xFFFFFFFFu;
     st->last_mode   = Z52_LOG_LUT_MODE_OFF;
+    st->hw_va_mode  = Z52_LOG_LUT_HW_VA_NONE;
 
     /* Slot 1: built-in Rec.709 (always available, never overwritten by SD) */
     st->loaded_mask = 1u;
@@ -141,10 +124,21 @@ static void log_lut_sync_from_persist(volatile z52_log_lut_state_t *st) {
     }
 }
 
+/* Query active Mode-1 baseline tag (0=N-Log, 1=S-Log3, 2=Log3G10) via Layer-2 DISP VA driver */
+static uint32_t log_lut_active_log_curve(void) {
+    uint32_t tag = z52_disp_va_get_baseline_tag();
+    return (tag < Z52_LOG_LUT_CURVE_CNT) ? tag : 0u;
+}
+
+static const uint8_t *log_lut_slot1_table(uint32_t curve) {
+    return k_z52_log_lut_slot1_curves[(curve < Z52_LOG_LUT_CURVE_CNT) ? curve : 0u];
+}
+
 static void log_lut_update_active_va(volatile z52_log_lut_state_t *st) {
     uint32_t mode = st->mode;
     if (mode == Z52_LOG_LUT_MODE_REC709) {
-        st->sd_lut_va = (uint64_t)(uintptr_t)k_z52_log_lut_slot1_rec709;
+        const uint8_t *tbl = log_lut_slot1_table(log_lut_active_log_curve());
+        st->sd_lut_va = (uint64_t)(uintptr_t)tbl;
     } else if (mode >= Z52_LUT_VIDEO_SLOT_MIN && mode <= Z52_LUT_VIDEO_SLOT_MAX &&
                (st->loaded_mask & (1u << (mode - 1u))) != 0u) {
         st->sd_lut_va = (uint64_t)(uintptr_t)z52_lut_video_slot_ptr(mode);
@@ -153,8 +147,7 @@ static void log_lut_update_active_va(volatile z52_log_lut_state_t *st) {
     }
 }
 
-/* Scan user Slots 2..8 via shared runtime/z52_lut_io.h (QSD2 -> QSD1 -> A:\ -> B:\).
- * Corrupt/bad-CRC files increment load_errors without disturbing live slots. */
+/* Scan user Slots 2..8 via shared runtime/z52_lut_io.h (QSD2 -> QSD1 -> A:\ -> B:\). */
 static void log_lut_scan_slots(volatile z52_log_lut_state_t *st) {
     uint32_t vfs_gen = z52_lut_vfs_generation();
     uint32_t retry_busy = 0u;
@@ -190,7 +183,6 @@ static void log_lut_scan_slots(volatile z52_log_lut_state_t *st) {
             retry_busy = 1u;
         } else {
             st->load_errors++;
-            /* Preserve already-loaded live slot; only ensure unloaded slot stays cleanly empty */
             if ((st->imported_mask & bit) == 0u) {
                 log_lut_set_empty_slot(st, slot);
             }
@@ -207,182 +199,99 @@ static void log_lut_scan_slots(volatile z52_log_lut_state_t *st) {
     __asm__ volatile("dmb ishst" ::: "memory");
 }
 
-/* Clear ONLY pixels owned by Video Log LUT (sentinel alpha 0xD2); never touches HUD (0xFF)
- * or other overlays (False Color 0xD0, Photo LUT 0xD1). Flushes D-cache if modified. */
-static void log_lut_clear_osd(const z52_osd_surface_t *osd, uint32_t w, uint32_t h) {
-    uint32_t dirty = 0u;
-    for (uint32_t y = 0u; y < h; y++) {
-        volatile uint8_t *arow = osd->alpha + (uint64_t)y * osd->astride;
-        for (uint32_t x = 0u; x < w; x++) {
-            if (arow[x] == Z52_LOG_LUT_ALPHA) {
-                arow[x] = 0u;
-                dirty = 1u;
-            }
-        }
+/* Ensure custom slot 2..8 has a current fitted EXPEED 7 hardware View Assist bundle. */
+static const z52_va_bundle_t *log_lut_ensure_fitted(volatile z52_log_lut_state_t *st, uint32_t slot) {
+    if (slot < Z52_LUT_VIDEO_SLOT_MIN || slot > Z52_LUT_VIDEO_SLOT_MAX) {
+        return NULL;
     }
-    if (dirty) {
-        z52_osd_flush_rect(osd, 0u, 0u, w, h);
+    const uint8_t *tbl = z52_lut_video_slot_ptr(slot);
+    z52_va_bundle_t *cache = z52_disp_va_slot_cache(Z52_LUT_KIND_VIDEO, slot);
+    if (!tbl || !cache) {
+        return NULL;
     }
+    uint32_t crc = st->slot_crc[slot - 1u];
+    if (cache->magic != Z52_VA_SLOT_CACHE_MAGIC || cache->crc32 != crc) {
+        z52_disp_va_fit_zlut(tbl, crc, cache);
+        st->fit_count++;
+    }
+    return cache;
 }
 
-static void log_lut_clear_unit_osd(uint64_t disp_base, uint32_t w, uint32_t h) {
-    z52_osd_surface_t osd;
-    if (z52_osd_acquire_unit(disp_base, &osd, w, h)) {
-        log_lut_clear_osd(&osd, w, h);
+/* Tear down any active hardware View Assist override cleanly via Layer-2 driver. */
+static void log_lut_hw_va_teardown(volatile z52_log_lut_state_t *st, int release_g14) {
+    uint32_t prev = st->hw_va_mode;
+    if (prev == Z52_LOG_LUT_HW_VA_M1_CUSTOM) {
+        z52_disp_va_clear_m1_custom();
+        st->hw_va_uploads++;
+    } else if (prev == Z52_LOG_LUT_HW_VA_M0_CUSTOM) {
+        z52_disp_va_clear_m0_custom(Z52_DISP_VA_M0_OWNER_VIDEO_SDR);
+        st->hw_va_uploads++;
     }
-}
 
-static void log_lut_clear_active_osd(volatile z52_log_lut_state_t *st) {
-    if (!st->osd_painted) {
-        return;
+    if (release_g14 && st->g14_auto_on != 0u) {
+        if (st->force_preview == 0u &&
+            *(volatile const uint8_t *)(uintptr_t)FW_VA_G14_ITEM_VA != 0u) {
+            fw_prop_set(FW_PROP_VIEW_ASSIST_G14, 0u);
+        }
+        st->g14_auto_on = 0u;
     }
-    uint32_t cw = (st->last_w >= 16u && st->last_w <= 1280u) ? (st->last_w & ~1u) : 1024u;
-    uint32_t ch = (st->last_h >= 16u && st->last_h <= 1024u) ? (st->last_h & ~1u) : 682u;
-    uint64_t first  = (st->active_disp == 0u) ? Z52_DISP_EVF_BASE : Z52_DISP_LCD_BASE;
-    uint64_t second = (st->active_disp == 0u) ? Z52_DISP_LCD_BASE : Z52_DISP_EVF_BASE;
 
-    z52_osd_surface_t osd;
-    if (z52_osd_acquire_unit(first, &osd, cw, ch) ||
-        z52_osd_acquire_unit(second, &osd, cw, ch)) {
-        log_lut_clear_osd(&osd, cw, ch);
-    } else {
-        /* Fallback safe dimensions if display unit resized (e.g. EVF <-> LCD) */
-        uint64_t hit_base = 0ULL;
-        if (z52_osd_acquire_unit(first, &osd, 64u, 64u)) {
-            hit_base = first;
-        } else if (z52_osd_acquire_unit(second, &osd, 64u, 64u)) {
-            hit_base = second;
-        }
-        if (hit_base != 0ULL) {
-            uint32_t max_w = osd.stride >> 1u;
-            if (max_w > osd.astride) max_w = osd.astride;
-            if (cw > max_w) cw = max_w & ~1u;
-            if (ch > 682u)  ch = 682u;
-            if (cw >= 16u && ch >= 16u && z52_osd_acquire_unit(hit_base, &osd, cw, ch)) {
-                log_lut_clear_osd(&osd, cw, ch);
-            }
-        }
-    }
+    st->hw_va_mode  = Z52_LOG_LUT_HW_VA_NONE;
+    st->hw_va_slot  = 0u;
+    st->hw_va_crc   = 0u;
     st->osd_painted = 0u;
-    st->active_disp = 0xFFFFFFFFu;
 }
 
-/* 4x4 center alpha coverage heuristic: >= 6 opaque (>= 0xF0) hits means Nikon menu is open */
-static int log_lut_menu_is_open(const z52_osd_surface_t *osd, uint32_t w, uint32_t h) {
-    uint32_t hits = 0u;
-    for (uint32_t r = 0u; r < 4u; r++) {
-        uint32_t sy = (h * (2u + r)) >> 3;
-        if (sy >= h) continue;
-        const volatile uint8_t *arow = osd->alpha + (uint64_t)sy * osd->astride;
-        for (uint32_t c = 0u; c < 4u; c++) {
-            uint32_t sx = (w * (2u + c)) >> 3;
-            if (sx >= w) continue;
-            if (arow[sx] >= 0xF0u) {
-                hits++;
-            }
-        }
-    }
-    return (hits >= 6u);
-}
+static uint32_t compute_target_hw_va(
+    volatile z52_log_lut_state_t *st,
+    uint32_t mode,
+    uint32_t fc_active,
+    int *out_release_g14) {
+    *out_release_g14 = 0;
 
-typedef struct lv_source {
-    const volatile uint8_t *y_plane;
-    const volatile uint8_t *uv_plane;
-    uint32_t                w;
-    uint32_t                h;
-    uint32_t                ystride;
-    uint32_t                uvstride;
-} lv_source_t;
-
-static int probe_disp_nv12(uint64_t base, lv_source_t *out) {
-    if ((mmio_rd32(base, DISP_IN_CTRL) & 3u) != 3u) {
-        return 0;
-    }
-    if ((mmio_rd32(base, DISP_IN_FMT) & 31u) != 4u) {
-        return 0;
-    }
-    uint32_t dim = mmio_rd32(base, DISP_IN_DIM);
-    uint32_t vw  = dim & 0xFFFFu;
-    uint32_t vh  = (dim >> 16) & 0x3FFFu;
-    if (vw < 16u || vw > 1920u || (vw & 1u) != 0u) return 0;
-    if (vh < 16u || vh > 1080u || (vh & 1u) != 0u) return 0;
-
-    uint32_t ystride  = mmio_rd32(base, DISP_IN_Y_STRIDE) & 0xFFFFu;
-    uint32_t uvstride = mmio_rd32(base, DISP_IN_UV_STRIDE) & 0xFFFFu;
-    if (ystride < vw || ystride > 4096u || uvstride < vw || uvstride > 4096u) {
-        return 0;
+    if (!z52_feature_enabled(Z52_FEAT_LOG_LUT) || mode == Z52_LOG_LUT_MODE_OFF) {
+        *out_release_g14 = 1;
+        return Z52_LOG_LUT_HW_VA_NONE;
     }
 
-    uint64_t ybus = (uint64_t)mmio_rd32(base, DISP_IN_Y_LO) |
-                    ((uint64_t)(mmio_rd32(base, DISP_IN_Y_HI) & 0xFu) << 32);
-    uint64_t uvbus = (uint64_t)mmio_rd32(base, DISP_IN_UV_LO) |
-                     ((uint64_t)(mmio_rd32(base, DISP_IN_UV_HI) & 0xFu) << 32);
-
-    uint64_t ypa  = bus_to_dram_any(ybus,  (uint64_t)ystride  * (uint64_t)vh);
-    uint64_t uvpa = bus_to_dram_any(uvbus, (uint64_t)uvstride * (uint64_t)(vh >> 1));
-    if (!ypa || !uvpa) {
-        return 0;
+    if (fc_active != 0u) {
+        *out_release_g14 = 1;
+        return Z52_LOG_LUT_HW_VA_NONE;
     }
 
-    out->y_plane  = (const volatile uint8_t *)(uintptr_t)ypa;
-    out->uv_plane = (const volatile uint8_t *)(uintptr_t)uvpa;
-    out->w        = vw;
-    out->h        = vh;
-    out->ystride  = ystride;
-    out->uvstride = uvstride;
-    return 1;
-}
+    int slot_usable = (mode == Z52_LOG_LUT_MODE_REC709) ||
+                      (mode >= Z52_LUT_VIDEO_SLOT_MIN && mode <= Z52_LUT_VIDEO_SLOT_MAX &&
+                       (st->loaded_mask & (1u << (mode - 1u))) != 0u);
+    if (!slot_usable) {
+        *out_release_g14 = 1;
+        return Z52_LOG_LUT_HW_VA_NONE;
+    }
 
-/*
- * Gate Video Log monitoring LUT on actual LiveView + Log-capable video codec + N-Log tone mode,
- * while preventing double-grading when Nikon's built-in View Assist (va_mode / g14) or HLG HDR
- * is active. Supports force_preview == 1 (default 0) for QEMU/host testing.
- */
-static int is_video_monitor_active(volatile z52_log_lut_state_t *st) {
     if (st->force_preview != 0u) {
-        return 1;
+        return (mode == Z52_LOG_LUT_MODE_REC709)
+            ? Z52_LOG_LUT_HW_VA_M1_SLOT1
+            : Z52_LOG_LUT_HW_VA_M1_CUSTOM;
     }
 
-    /* 1. Require active LiveView (reject Playback 2/3 and Off/Init 7 per sub_402D9620) */
+    uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
     uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
-    if (disp_state > 1u) {
-        return 0;
+    uint8_t  hdr_flag   = *(volatile const uint8_t  *)(uintptr_t)FW_DISP_VA_HDR_VA;
+    if (shoot_mode != 1u || disp_state > 1u || hdr_flag != 0u) {
+        return Z52_LOG_LUT_HW_VA_NONE;
     }
 
-    /* 2. Reject HLG HDR and Nikon built-in View Assist (avoid double-grading) */
-    uint32_t va_mode  = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_MODE_VA;
-    uint8_t  hdr_flag = *(volatile const uint8_t  *)(uintptr_t)FW_DISP_VA_HDR_VA;
-    uint8_t  g14_va   = *(volatile const uint8_t  *)(uintptr_t)Z52_VA_G14_ITEM_VA;
-    if (hdr_flag != 0u || va_mode == 1u || g14_va == 1u) {
-        return 0;
+    uint32_t va_mode = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_MODE_VA;
+    if (z52_disp_va_is_video_nlog_tone() != 0u || va_mode == 1u) {
+        return (mode == Z52_LOG_LUT_MODE_REC709)
+            ? Z52_LOG_LUT_HW_VA_M1_SLOT1
+            : Z52_LOG_LUT_HW_VA_M1_CUSTOM;
     }
 
-    /* 3. Require Log-capable Video File Type (item 0x0f06) with N-Log tone mode (== 2) */
-    uint32_t vft = *(volatile const uint32_t *)(uintptr_t)FW_VIDEO_FILE_TYPE_VA;
-    uint64_t tone_va = 0ULL;
-    switch (vft) {
-    case 3u: tone_va = Z52_TONE_H265_MOV_VA; break; /* H.265 10-bit MOV (0x0f3e) */
-    case 4u: tone_va = Z52_TONE_H265_MP4_VA; break; /* H.265 10-bit MP4 (0x0f3d) */
-    case 5u: tone_va = Z52_TONE_RAW2_VA;     break; /* ProRes/RAW2      (0x0f4d) */
-    case 6u: tone_va = Z52_TONE_NRAW_VA;     break; /* N-RAW 12-bit     (0x0f4c) */
-    default:
-        return 0; /* 8-bit H.264/H.265 (SDR only) or uninitialized */
+    if (mode >= Z52_LUT_VIDEO_SLOT_MIN && va_mode == 0u) {
+        return Z52_LOG_LUT_HW_VA_M0_CUSTOM;
     }
 
-    uint32_t tone_mode = *(volatile const uint32_t *)(uintptr_t)tone_va;
-    return (tone_mode == Z52_TONE_MODE_NLOG) ? 1 : 0;
-}
-
-static const uint8_t *resolve_active_lut(volatile z52_log_lut_state_t *st, uint32_t mode) {
-    if (mode == Z52_LOG_LUT_MODE_REC709) {
-        return k_z52_log_lut_slot1_rec709;
-    }
-    if (mode >= Z52_LUT_VIDEO_SLOT_MIN && mode <= Z52_LUT_VIDEO_SLOT_MAX) {
-        if ((st->loaded_mask & (1u << (mode - 1u))) != 0u) {
-            return z52_lut_video_slot_ptr(mode);
-        }
-    }
-    return NULL; /* Empty slot -> clean pass-through (no tint, no Rec.709 fallback) */
+    return Z52_LOG_LUT_HW_VA_NONE;
 }
 
 void z52_log_lut_tick(void) {
@@ -390,14 +299,17 @@ void z52_log_lut_tick(void) {
     log_lut_init_if_needed(st);
     log_lut_sync_from_persist(st);
 
-    int force_redraw = 0;
+    /* Strictly 0% CPU LiveView: NEVER engage CPU pixel grading or OSD overlay */
+    volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
+    lv->log_lut_va = 0ULL;
+    z52_core_ram()->osd.active_mask &= ~Z52_OSD_OWNER_LOG_LUT;
+    st->lv_frames = 0u;
+    st->tick_div  = 0u;
 
-    /* Auto-scan on rescan_req, QSD2 VFS generation bump, or first armed/custom tick */
     uint32_t vfs_gen = z52_lut_vfs_generation();
     if (st->rescan_req != 0u || vfs_gen != st->last_vfs_gen ||
         (st->scan_done == 0u && (z52_is_armed() || st->mode >= Z52_LUT_VIDEO_SLOT_MIN))) {
         log_lut_scan_slots(st);
-        force_redraw = 1;
     }
 
     uint32_t mode = st->mode;
@@ -408,156 +320,93 @@ void z52_log_lut_tick(void) {
     if (mode != st->last_mode) {
         st->last_mode = mode;
         log_lut_update_active_va(st);
-        force_redraw = 1;
     }
 
-    const uint8_t *lut = resolve_active_lut(st, mode);
-    int active = z52_is_armed() && (lut != NULL) && is_video_monitor_active(st);
-
-    if (!active) {
-        st->menu_paused = 0u;
-        st->tick_div    = 0u;
-        log_lut_clear_active_osd(st);
-        return;
+    uint32_t cur_curve = log_lut_active_log_curve();
+    int curve_changed = 0;
+    if (cur_curve != st->last_log_curve) {
+        st->last_log_curve = cur_curve;
+        st->slot_crc[0]    = z52_lut_crc32(log_lut_slot1_table(cur_curve), Z52_ZLUT_TABLE_BYTES);
+        log_lut_update_active_va(st);
+        curve_changed = 1;
     }
 
-    /* ~10 Hz steady-state throttle; bypass immediately on preset switch, rescan, or first paint */
-    if (!force_redraw && st->osd_painted != 0u) {
-        uint32_t cnt = st->tick_div + 1u;
-        if (cnt < Z52_LOG_LUT_TICK_DIV) {
-            st->tick_div = cnt;
-            return;
+    uint32_t fc_active = ((z52_core_ram()->osd.active_mask & Z52_OSD_OWNER_FC) != 0u ||
+                          lv->fc_lut_va != 0ULL) ? 1u : 0u;
+    int release_g14 = 0;
+    uint32_t target = compute_target_hw_va(st, mode, fc_active, &release_g14);
+
+    if (target == Z52_LOG_LUT_HW_VA_NONE) {
+        if (st->hw_va_mode != Z52_LOG_LUT_HW_VA_NONE || (release_g14 && st->g14_auto_on != 0u)) {
+            log_lut_hw_va_teardown(st, release_g14);
         }
-    }
-    st->tick_div = 0u;
-
-    /* Dual-display NV12 probe: try LCD (DISP1) first, then EVF (DISP0) */
-    lv_source_t src;
-    uint32_t disp_id   = 1u;
-    uint64_t disp_base = Z52_DISP_LCD_BASE;
-    if (!probe_disp_nv12(Z52_DISP_LCD_BASE, &src)) {
-        if (!probe_disp_nv12(Z52_DISP_EVF_BASE, &src)) {
-            st->menu_paused = 0u;
-            log_lut_clear_active_osd(st);
-            return;
-        }
-        disp_id   = 0u;
-        disp_base = Z52_DISP_EVF_BASE;
-    }
-
-    /* If display switched between LCD and EVF, clear stale 0xD2 pixels on previous unit */
-    if (st->osd_painted != 0u && st->active_disp != disp_id && st->active_disp <= 1u) {
-        uint64_t old_base = (st->active_disp == 0u) ? Z52_DISP_EVF_BASE : Z52_DISP_LCD_BASE;
-        uint32_t ow = (st->last_w >= 16u && st->last_w <= 1280u) ? (st->last_w & ~1u) : 1024u;
-        uint32_t oh = (st->last_h >= 16u && st->last_h <= 1024u) ? (st->last_h & ~1u) : 682u;
-        log_lut_clear_unit_osd(old_base, ow, oh);
+        st->menu_paused = fc_active;
         st->osd_painted = 0u;
-    }
-
-    /* Bound render area to matching Display Unit's OSD dimensions */
-    uint32_t osd_cstride = mmio_rd32(disp_base, Z52_DISP_R_STRIDE) & 0xFFFFu;
-    uint32_t osd_astride = mmio_rd32(disp_base, Z52_DISP_R_ASTRIDE) & 0xFFFFu;
-    uint32_t max_w = osd_cstride >> 1u;
-    if (max_w > osd_astride) {
-        max_w = osd_astride;
-    }
-    uint32_t rw = (src.w < max_w) ? src.w : max_w;
-    if (rw > 1280u) rw = 1280u;
-    rw &= ~1u;
-    uint32_t rh = (src.h <= 1024u) ? (src.h & ~1u) : 1024u;
-    if (rw < 16u || rh < 16u) {
         return;
     }
 
-    z52_osd_surface_t osd;
-    if (!z52_osd_acquire_unit(disp_base, &osd, rw, rh)) {
+    uint32_t desired_crc = (mode >= 1u && mode <= Z52_LOG_LUT_SLOT_COUNT)
+        ? st->slot_crc[mode - 1u] : 0u;
+
+    /* Steady-state fast path: zero DRAM writes, zero fitting, zero CB churn */
+    if (target == st->hw_va_mode &&
+        mode == st->hw_va_slot &&
+        desired_crc == st->hw_va_crc &&
+        !(target == Z52_LOG_LUT_HW_VA_M1_SLOT1 && curve_changed)) {
+        st->menu_paused = 0u;
+        st->osd_painted = 1u;
         return;
     }
 
-    if (log_lut_menu_is_open(&osd, rw, rh)) {
-        st->menu_paused = 1u;
-        if (st->osd_painted) {
-            log_lut_clear_osd(&osd, rw, rh);
-            st->osd_painted = 0u;
-            st->active_disp = 0xFFFFFFFFu;
+    /* Cleanly release previous domain when switching between Mode-1 and Mode-0 */
+    if (st->hw_va_mode == Z52_LOG_LUT_HW_VA_M1_CUSTOM && target != Z52_LOG_LUT_HW_VA_M1_CUSTOM) {
+        z52_disp_va_clear_m1_custom();
+        st->hw_va_uploads++;
+    } else if (st->hw_va_mode == Z52_LOG_LUT_HW_VA_M0_CUSTOM && target != Z52_LOG_LUT_HW_VA_M0_CUSTOM) {
+        z52_disp_va_clear_m0_custom(Z52_DISP_VA_M0_OWNER_VIDEO_SDR);
+        st->hw_va_uploads++;
+    }
+
+    if (target == Z52_LOG_LUT_HW_VA_M1_SLOT1) {
+        z52_disp_va_clear_m1_custom();
+        st->hw_va_uploads++;
+        if (st->force_preview == 0u &&
+            *(volatile const uint8_t *)(uintptr_t)FW_VA_G14_ITEM_VA == 0u) {
+            fw_prop_set(FW_PROP_VIEW_ASSIST_G14, 1u);
+            st->g14_auto_on = 1u;
         }
-        return;
+    } else if (target == Z52_LOG_LUT_HW_VA_M1_CUSTOM) {
+        const z52_va_bundle_t *fit = log_lut_ensure_fitted(st, mode);
+        if (!fit) {
+            log_lut_hw_va_teardown(st, 1);
+            return;
+        }
+        z52_disp_va_set_m1_custom(fit);
+        st->hw_va_uploads++;
+        if (st->force_preview == 0u &&
+            *(volatile const uint8_t *)(uintptr_t)FW_VA_G14_ITEM_VA == 0u) {
+            fw_prop_set(FW_PROP_VIEW_ASSIST_G14, 1u);
+            st->g14_auto_on = 1u;
+        }
+    } else if (target == Z52_LOG_LUT_HW_VA_M0_CUSTOM) {
+        const z52_va_bundle_t *fit = log_lut_ensure_fitted(st, mode);
+        if (!fit) {
+            log_lut_hw_va_teardown(st, 0);
+            return;
+        }
+        z52_disp_va_set_m0_custom(Z52_DISP_VA_M0_OWNER_VIDEO_SDR, fit);
+        st->hw_va_uploads++;
     }
+
+    st->hw_va_mode  = target;
+    st->hw_va_slot  = mode;
+    st->hw_va_crc   = desired_crc;
     st->menu_paused = 0u;
-
-    /* Real Cortex-A53 D-cache coherency: invalidate DMA-written NV12 planes before CPU reads */
-    z52_dcache_inv_range((const void *)(uintptr_t)src.y_plane,  (uint64_t)src.ystride  * (uint64_t)rh);
-    z52_dcache_inv_range((const void *)(uintptr_t)src.uv_plane, (uint64_t)src.uvstride * (uint64_t)(rh >> 1));
-
-    /* 2x2 downsampled trilinear 17^3 YCbCr->YCbCr preview onto matching YUVA422 OSD */
-    for (uint32_t y = 0u; y + 1u < rh; y += 2u) {
-        const volatile uint8_t *yrow  = src.y_plane  + (uint64_t)y * src.ystride;
-        const volatile uint8_t *uvrow = src.uv_plane + (uint64_t)(y >> 1) * src.uvstride;
-        volatile uint8_t *crow0 = osd.color + (uint64_t)y * osd.stride;
-        volatile uint8_t *crow1 = osd.color + (uint64_t)(y + 1u) * osd.stride;
-        volatile uint8_t *arow0 = osd.alpha + (uint64_t)y * osd.astride;
-        volatile uint8_t *arow1 = osd.alpha + (uint64_t)(y + 1u) * osd.astride;
-
-        for (uint32_t x = 0u; x + 1u < rw; x += 2u) {
-            uint8_t a00 = arow0[x];
-            uint8_t a01 = arow0[x + 1u];
-            uint8_t a10 = arow1[x];
-            uint8_t a11 = arow1[x + 1u];
-
-            int ok0 = (a00 == 0u || a00 == Z52_LOG_LUT_ALPHA) &&
-                      (a01 == 0u || a01 == Z52_LOG_LUT_ALPHA);
-            int ok1 = (a10 == 0u || a10 == Z52_LOG_LUT_ALPHA) &&
-                      (a11 == 0u || a11 == Z52_LOG_LUT_ALPHA);
-
-            if (!ok0 && !ok1) {
-                /* Clean stale half-pair 0xD2 pixels adjacent to HUD edges (no 1px halo) */
-                if (a00 == Z52_LOG_LUT_ALPHA) arow0[x]      = 0u;
-                if (a01 == Z52_LOG_LUT_ALPHA) arow0[x + 1u] = 0u;
-                if (a10 == Z52_LOG_LUT_ALPHA) arow1[x]      = 0u;
-                if (a11 == Z52_LOG_LUT_ALPHA) arow1[x + 1u] = 0u;
-                continue;
-            }
-
-            uint8_t oy, ocb, ocr;
-            z52_lut_trilinear_17(lut, yrow[x], uvrow[x], uvrow[x + 1u], &oy, &ocb, &ocr);
-
-            uint32_t coff = x * 2u;
-            if (ok0) {
-                crow0[coff]      = oy;
-                crow0[coff + 1u] = oy;
-                crow0[coff + 2u] = ocb;
-                crow0[coff + 3u] = ocr;
-                arow0[x]         = Z52_LOG_LUT_ALPHA;
-                arow0[x + 1u]    = Z52_LOG_LUT_ALPHA;
-            } else {
-                if (a00 == Z52_LOG_LUT_ALPHA) arow0[x]      = 0u;
-                if (a01 == Z52_LOG_LUT_ALPHA) arow0[x + 1u] = 0u;
-            }
-            if (ok1) {
-                crow1[coff]      = oy;
-                crow1[coff + 1u] = oy;
-                crow1[coff + 2u] = ocb;
-                crow1[coff + 3u] = ocr;
-                arow1[x]         = Z52_LOG_LUT_ALPHA;
-                arow1[x + 1u]    = Z52_LOG_LUT_ALPHA;
-            } else {
-                if (a10 == Z52_LOG_LUT_ALPHA) arow1[x]      = 0u;
-                if (a11 == Z52_LOG_LUT_ALPHA) arow1[x + 1u] = 0u;
-            }
-        }
-    }
-
-    /* Clean OSD color & alpha planes to PoC so DISP0/DISP1 DMA observes writes */
-    z52_osd_flush_rect(&osd, 0u, 0u, rw, rh);
-
-    st->last_w      = rw;
-    st->last_h      = rh;
-    st->active_disp = disp_id;
     st->osd_painted = 1u;
-    st->lv_frames++;
+    st->active_disp = 1u;
 }
 
-/* ---- Native Video Recording Menu dynamic callbacks (MenuItemSpec) ---- */
+/* ---- Native Video Recording Menu callbacks (registered via MenuItemSpec) ---- */
 
 uint32_t z52_log_lut_menu_get(void) {
     volatile z52_log_lut_state_t *st = z52_log_lut_state();
@@ -575,17 +424,17 @@ void z52_log_lut_menu_pick(uint32_t idx) {
     }
     st->persist_loaded = 1u;
     st->mode           = idx;
-    st->tick_div       = Z52_LOG_LUT_TICK_DIV;
     log_lut_update_active_va(st);
+    z52_core_ram()->lv.log_lut_va = 0ULL;
+    z52_core_ram()->osd.active_mask &= ~Z52_OSD_OWNER_LOG_LUT;
     __asm__ volatile("dmb ishst" ::: "memory");
 
     if (idx != Z52_LOG_LUT_MODE_OFF) {
         z52_gate_arm_from_menu();
     } else {
-        log_lut_clear_active_osd(st);
+        log_lut_hw_va_teardown(st, 1);
     }
 
-    /* Persist active slot 0..8 in SNOR Word 2 (item 0x0F20) */
     z52_persist2_set_field(Z52_PERSIST2_LOG_LUT_SHIFT, Z52_PERSIST2_LOG_LUT_MASK, idx);
     st->persist_saves++;
 }

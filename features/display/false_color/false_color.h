@@ -54,7 +54,8 @@ typedef struct z52_false_color_state {
     uint32_t active_disp;    /* +0x2C: 1=DISP1 (LCD), 0=DISP0 (EVF), 0xFFFFFFFF=none */
     uint32_t menu_hits;      /* +0x30: last 4x4 center alpha >= 0xF0 sample count */
     uint32_t clear_count;    /* +0x34: number of sentinel-alpha clears performed */
-    uint32_t _reserved[2];   /* +0x38..+0x3F: padded to 64 bytes */
+    uint32_t last_astride;   /* +0x38: alpha stride of recorded OSD ring */
+    uint32_t _reserved[1];   /* +0x3C..+0x3F: padded to 64 bytes */
 } z52_false_color_state_t;
 
 _Static_assert(sizeof(z52_false_color_state_t) == 64u, "z52_false_color_state_t must be 64 bytes");

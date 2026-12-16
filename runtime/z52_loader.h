@@ -12,11 +12,13 @@
  * RamAllocator feature slots (+0x0100 upward).
  */
 
+#ifndef Z52_RAM_LOADER_VA
 #define Z52_RAM_LOADER_VA         0x0A165FF000ULL
+#endif
 #define Z52_LOADER_MAGIC          0x5A353244u  /* "Z52D" */
 
 #define Z52_LOADER_MAX_TICKS      16u
-#define Z52_LOADER_MAX_SUBS       4u           /* Per hook slot per stage */
+#define Z52_LOADER_MAX_SUBS       3u           /* Per hook slot per stage (64 slots x 2 x 3 fits in 4 KB) */
 
 /* Loader source codes */
 #define Z52_LOADER_SRC_NONE       0u
@@ -60,8 +62,8 @@ _Static_assert(sizeof(z52_loader_state_t) == 64u, "z52_loader_state_t must be 64
 typedef struct z52_loader_ram {
     z52_loader_state_t st;
     z52_tick_cb_t      ticks[Z52_LOADER_MAX_TICKS];
-    z52_hook_cb_t      hooks[Z52_HOOK_SLOT_COUNT][2][Z52_LOADER_MAX_SUBS];
-    uint32_t           hook_counts[Z52_HOOK_SLOT_COUNT][2];
+    z52_hook_cb_t      hooks[Z52_LOADER_MAX_SLOTS][2][Z52_LOADER_MAX_SUBS];
+    uint8_t            hook_counts[Z52_LOADER_MAX_SLOTS][2];
     z52_loader_api_t   api;
 } z52_loader_ram_t;
 
@@ -82,10 +84,10 @@ int z52_loader_register_tick(z52_tick_cb_t fn);
 int z52_loader_register_hook(uint32_t slot_id, uint32_t stage, z52_hook_cb_t fn);
 int z52_loader_register_menu_item(uint32_t target, const void *item_ptr);
 
-/* Trampoline dispatcher helper called by the 10 fixed AArch64 trampolines */
+/* Trampoline dispatcher helper called by all fixed resident AArch64 trampolines */
 void z52_loader_dispatch_hook(uint32_t slot_id, uint32_t stage, uint64_t *regs);
 
-/* 10 fixed resident trampoline entry points (installed ONCE in eg2270_loader.bi) */
+/* Fixed resident trampoline entry points (installed ONCE in eg2270_loader.bi) */
 void z52_tramp_jpeg_kick_0(void);
 void z52_tramp_jpeg_kick_1(void);
 void z52_tramp_nraw_rate_0(void);
@@ -96,5 +98,48 @@ void z52_tramp_og_active_0(void);
 void z52_tramp_og_active_1(void);
 void z52_tramp_og_coded_0(void);
 void z52_tramp_og_coded_1(void);
+void z52_tramp_og_active_2(void);
+void z52_tramp_og_reduced_0(void);
+void z52_tramp_og_reduced_1(void);
+void z52_tramp_og_reduced_2(void);
+void z52_tramp_og_reduced_3(void);
+void z52_tramp_og_reduced_4(void);
+void z52_tramp_og_plan_0(void);
+void z52_tramp_lv_disp_submit(void);
+void z52_tramp_og_plan_1(void);
+void z52_tramp_og_plan_type_mov(void);
+void z52_tramp_og_dims_0(void);
+void z52_tramp_og_dims_1(void);
+void z52_tramp_og_dims_2(void);
+void z52_tramp_og_dims_3(void);
+void z52_tramp_og_dims_4(void);
+void z52_tramp_og_sens_copy(void);
+void z52_tramp_og_size_6k(void);
+void z52_tramp_og_size_4k(void);
+void z52_tramp_og_cls_0(void);
+void z52_tramp_og_cls_1(void);
+void z52_tramp_og_cls_2(void);
+void z52_tramp_og_cls_3(void);
+void z52_tramp_og_cls_4(void);
+void z52_tramp_og_cls_5(void);
+void z52_tramp_og_cls_6(void);
+void z52_tramp_og_cls_7(void);
+void z52_tramp_og_cls_8(void);
+void z52_tramp_og_cls_9(void);
+void z52_tramp_og_cls_10(void);
+void z52_tramp_og_cls_11(void);
+void z52_tramp_og_cls_12(void);
+void z52_tramp_og_cls_13(void);
+void z52_tramp_og_cls_14(void);
+void z52_tramp_og_cls_15(void);
+void z52_tramp_og_cls_16(void);
+void z52_tramp_og_budget_0(void);
+void z52_tramp_og_budget_1(void);
+void z52_tramp_og_nraw_hdr_0(void);
+void z52_tramp_og_nraw_hdr_1(void);
+void z52_tramp_mipu_lv_s1_single(void);
+void z52_tramp_mipu_lv_s1_dual(void);
+void z52_tramp_mipu_lv_s2_single(void);
+void z52_tramp_mipu_lv_s2_dual(void);
 
 #endif /* Z52_LOADER_H */

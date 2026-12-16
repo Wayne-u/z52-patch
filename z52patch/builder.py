@@ -11,8 +11,11 @@ from firmware.z52_c120.symbols import (
     CAVE_CODE_START,
     CAVE_COPY_END,
     CORE_RAM_SIZE,
+    DISP_VA_RAM_VA,
+    FEATURE_RAM_LIMIT_VA,
     FW_DATA,
     FW_FUNCS,
+    ISP_MIPU_RAM_VA,
     LOADER_BOUNDARY_VA,
     LOADER_RAM_VA,
     STATE_RAM_CODE_VA,
@@ -63,15 +66,23 @@ class CaveAllocator:
 class RamAllocator:
     """Sequential, aligned, bounds-checked allocator inside the feature arena of RW state RAM.
 
-    Reserves the top 4 KB (0x0A165FF000..0x0A165FFFFF, Z52_RAM_LOADER_VA) for the
-    resident flash-once loader's z52_loader_ram_t state block.
+    Reserves the top 12 KB (+0xD000..+0xFFFF) for fixed Layer-2 driver & loader state slots:
+      - +0xD000..+0xDFFF (4 KB): EXPEED 7 ISP MIPU_LV driver (ISP_MIPU_RAM_VA)
+      - +0xE000..+0xEFFF (4 KB): EXPEED 7 DISP View Assist driver (DISP_VA_RAM_VA)
+      - +0xF000..+0xFFFF (4 KB): Resident flash-once loader (LOADER_RAM_VA)
+    Asserts strictly that every feature slot stays below FEATURE_RAM_LIMIT_VA (+0xD000).
     """
 
     def __init__(
         self,
         start_va: int = STATE_RAM_VA + CORE_RAM_SIZE,
-        limit_va: int = LOADER_RAM_VA,
+        limit_va: int = FEATURE_RAM_LIMIT_VA,
     ) -> None:
+        require(
+            limit_va <= FEATURE_RAM_LIMIT_VA,
+            f"RamAllocator limit {limit_va:#x} encroaches on reserved Layer-2 driver slots "
+            f"(ISP_MIPU={ISP_MIPU_RAM_VA:#x}, DISP_VA={DISP_VA_RAM_VA:#x}, LOADER={LOADER_RAM_VA:#x})",
+        )
         self.start_va = start_va
         self.cursor = start_va
         self.limit_va = limit_va
@@ -81,7 +92,11 @@ class RamAllocator:
         require(name not in self.slots, f"Duplicate RAM slot: {name}")
         require(size > 0 and align > 0 and (align & (align - 1)) == 0, "Invalid RAM allocation")
         va = (self.cursor + align - 1) & ~(align - 1)
-        require(va + size <= self.limit_va, f"State RAM exhausted allocating {size}B for {name}")
+        require(
+            va + size <= self.limit_va and va + size <= FEATURE_RAM_LIMIT_VA,
+            f"State RAM exhausted allocating {size}B for {name} "
+            f"(end {va + size:#x} > reserved Layer-2 base {FEATURE_RAM_LIMIT_VA:#x})",
+        )
         self.cursor = va + size
         self.slots[name] = {
             "va": va,
@@ -223,14 +238,26 @@ class PatchBuilder:
         )
         return exported
 
-    def hook_bl(self, call_va: int, orig_target_va: int, new_target_va: int, purpose: str) -> None:
-        """Replace a verified BL instruction with a BL to our cave trampoline."""
+    def hook_bl(
+        self,
+        call_va: int,
+        orig_target_va: int,
+        new_target_va: int,
+        purpose: str,
+        *,
+        link: bool = True,
+    ) -> None:
+        """Replace a verified BL (link=True) or B (link=False) instruction with a branch to our trampoline."""
         self.img.put(
             call_va,
-            branch(call_va, new_target_va, link=True),
+            branch(call_va, new_target_va, link=link),
             purpose,
-            expected=branch(call_va, orig_target_va, link=True),
+            expected=branch(call_va, orig_target_va, link=link),
         )
+
+    def hook_b(self, call_va: int, orig_target_va: int, new_target_va: int, purpose: str) -> None:
+        """Replace a verified B tail-branch instruction with a B to our cave trampoline."""
+        self.hook_bl(call_va, orig_target_va, new_target_va, purpose, link=False)
 
     def put_u64(self, va: int, val: int, purpose: str, *, expected: int | None = None) -> None:
         self.img.put(
@@ -291,7 +318,9 @@ class PatchBuilder:
         hook_specs: list[HookSpec] = []
         tick_fns: list[str] = []
         c_sources: list[Path] = []
+        seen_c_sources: set[Path] = set()
         inc_dirs: list[Path] = [sdk_dir, runtime_dir, gen_dir]
+        seen_inc_dirs: set[Path] = {p.resolve() for p in inc_dirs}
 
         for feat in features:
             menu_specs.extend(feat.menu_items())
@@ -299,10 +328,14 @@ class PatchBuilder:
             if feat.tick_fn:
                 tick_fns.append(feat.tick_fn)
             for src in feat.c_sources:
-                if src not in c_sources:
+                rsrc = src.resolve()
+                if rsrc not in seen_c_sources:
+                    seen_c_sources.add(rsrc)
                     c_sources.append(src)
             for inc in feat.include_dirs:
-                if inc not in inc_dirs:
+                rinc = inc.resolve()
+                if rinc not in seen_inc_dirs:
+                    seen_inc_dirs.add(rinc)
                     inc_dirs.append(inc)
 
         # Generate z52_dispatch.c if gate runtime is present
@@ -359,14 +392,17 @@ class PatchBuilder:
         # 5. Install Multi-Domain Menu .data descriptor hooks (delegated to menu_gen)
         apply_menu_hooks(self, ctx, menu_specs)
 
-        # 6. Install build-time shared BL hook trampolines
+        # 6. Install build-time shared BL / B hook trampolines
         for rec in ctx.hook_chains:
             fn_names = [h["fn"] for h in rec["before"] + rec["after"]]
+            is_link = bool(rec.get("link", True))
+            kind_lbl = str(rec.get("kind", "bl" if is_link else "b_call"))
             self.hook_bl(
                 rec["target_va"],
                 rec["orig_callee"],
                 ctx.symbols[rec["trampoline_sym"]],
-                f"shared BL hook {rec['target_va_hex']} -> {rec['trampoline_sym']} ({', '.join(fn_names)})",
+                f"shared {kind_lbl} hook {rec['target_va_hex']} -> {rec['trampoline_sym']} ({', '.join(fn_names)})",
+                link=is_link,
             )
 
         # 7. Apply per-feature binary hooks

@@ -64,6 +64,9 @@
 |---|---|---|
 | 显示输出宽度设置 | `0x402B45D0` | 写 `[Xn, #0x132c]`（位于 `0x402B4364`） |
 | 显示描述符（`.data`） | `0x0A02808440` / `0x0A02808478` | Unit 0 (`0x15480000`) / Unit 1 (`0x15484000`) |
+| LiveView 显示帧提交点 | `0x402D5C28 -> 0x402D9094` | EXPEED 7 Photo/Video LiveView NV12/NV16 帧提交点（`runtime/z52_lv_pipe.c` 挂钩；`0x402DDDDC` 仅回放/菜单） |
+| 显示驱动状态与步长 | `0x0A02F8E13C..154` | `+0x13C` 宽高、`+0x140/142` Y/UV 步长、`+0x146` Y 偏移、`+0x154` `disp_state` (`<=1` 为 LiveView) |
+| View Assist 矩阵/曲线 (`IX=0/1`) | `0x0A02810C78..CD7` / `0x0A02811D38..F37` | `IX=0` 与 `IX=1` 两套 LCD/EVF View Assist 表，及属性 `g14` (`0x040018C6`) 与缓存失效位 `0x0A02F8DFA1` |
 | `TEMPSRV` 主循环 | `0x40C8ED20` | 6 通道温度监控（ch0/1/3 GENADC、ch2 I2C3 `0x48`、ch4 电池、ch5 MCU ADC1 ch3） |
 | 温度读取/转换 | `0x40C8F4FC` / `0x40C8F778` | ch0/1/3/4 查 10-bit NTC LUT `0x4166D920`（Q8 °C）；ch2/5 为 `raw << 4` |
 | 电池温度设置 | `0x40C8F574` | 由 `0x40E86A04` 调用（`Hello World` 模板挂钩点） |
@@ -80,6 +83,7 @@
 | 传感器版本检查 | `0x41146D70` | 读 `record 0x62` (`0x47E80000`) `+0x117014..+0x117015`，要求 `b0 == 0x11` 且版本 `>= 0x100` |
 | 29 语言字符串表 | 指针表 `0x431F84F0` / 文本块 `0x438777C0` | 每语种 3015 条 UTF-16LE；英文=`1`，简中=`8`，关键 ID 见 `firmware/z52_c120/package.json` |
 | 视频菜单页表 | `0x0A028C35D0` | 行表 `0x43A953E0`（46 行 × 44 B），事件表 `0x43A95BC8` |
+| 固件版本页 (`0x2ED`) 入口 | `0x0A028F1F50 -> 0x405B07A8` | `.data` 入口指针；底部第 4 行未用控件 `0x0CFE`（徽章 `(143,254)-(183,290)`）与 `0x105C`（宽文本 `(236,262)-(652,290)`），升级确认判定 `0x403F8D2C(0x111)` |
 
 ---
 
@@ -119,12 +123,12 @@
 5. **机身按键矩阵与照相/视频拨杆 (`nikon-z63-mcukeys.h`)**：
    - Z6 III 使用 `FMPI2C1` (`0x22`/`0x23`) IO 扩展器；Z5 II 使用 **`GPIOF` 5×6 按键矩阵**（`PF2..PF6` 5 列低有效扫描，`PF7..PF12` 行上拉输入）。
    - **照相/视频拨杆**位于矩阵 `(row 3, col 0)`（映射至 `family 2 kind 1` 报告字节 `0x57`：`0=Photo`、`1=Video`）；交互窗口按 **`V`** 键切换，QMP 通过 `qom-set /machine mcu-keys "lever=video|photo"` 控制，并导出 `z52_lever_video`。
-6. **实时视频 Live View 支持 (`nikon-z63-z9lab.h`, `nikon-z63-z9lab.c`)**：
-   - 启用 15 项视频传输/流接收/排空模型属性（`engine1543-video-control-model`、`video-raw-transport-model`、`engine151-video-stream-model`、`engine152c-stream-receiver-model` 等）。
-   - `engine1543_video_ready()` 放行 Z5 II 视频内部流基址（如 `0xe000e100`，`0xe0000000..0xe1000000` 且 128B 对齐）以及 `a[1] == 2`（Z5 II 未置 `0x15422004` bit `0x200`）。
+6. **实时视频、N-RAW 与 OpenGate 3:2 Live View 支持 (`nikon-z63-z9lab.h`, `nikon-z63-z9lab.c`)**：
+   - 默认启用 22 项视频传输/副 ISP1/流接收/排空模型属性（含 `engine1543-video-control-model`、`video-raw-transport-model`、`engine151-video-stream-model` 以及 N-RAW 所需的 `video-secondary-isp-model`、`video-secondary-sensor-model`、`video-secondary-parallel-model`、`video-secondary-source-end-model`、`video-raw-queued-input-model`、`video-raw-packet-ring-model`、`video-raw-receiver-banks-model`）。
+   - `engine1543_video_ready()`、`video_secondary_isp_ready()`、`engine151_video_ready()` 放行 Z5 II 内部流基址（`0xe0000000..0xe1000000` 128B 对齐）、`a[1] == 2`、最高 `6144×4096` 与 3:2 非 16:9 比例，并支持 N-RAW 使用的 `engine1518[2]`（ISP1 `source2`）。
    - `primary_bounded_reset_write()` 将 `z63_still` 清除 `event_control_1508[0]` 限制在连拍/静态捕捉路径，防止照相→视频重置时熄灭 `event_timing_active`。
 7. **带缓存的实时色彩与 View Assist 管线 (`nikon-z52-colorpipe.h`, `nikon-z9-pixels.h`)**：
-   - 通过 `Z52_COLOR_PIPE=off|auto|log|va`（对应 `run_z52.sh --color-pipe`）控制，按 ~2 KB `.data` 色彩表 FNV-1a 哈希缓存，稳态零额外开销。
+   - 通过 `Z52_COLOR_PIPE=off|auto|log|va`（`qemu/run_z52.sh` 默认 `auto`，可用 `--color-pipe` 覆盖）控制，按 ~2 KB `.data` 色彩表 FNV-1a 哈希缓存，稳态零额外开销。
    - `auto` 模式门控地址（均经 Z5 II C1.20 实测确认）：
      - 视频文件类型 (`item 0x0f06`)：`0x0A03EA2360`（`3=H.265 10-bit MOV`, `4=MP4`, `5=RAW2`, `6=N-RAW`）
      - 各编码色调模式：`0x0A03EA243C` (`0x0f3d`) / `0x0A03EA2440` (`0x0f3e`) / `0x0A03EA2588` (`0x0f4c`) / `0x0A03EA258C` (`0x0f4d`)，值为 `2` 时为 N-Log

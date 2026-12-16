@@ -162,13 +162,13 @@ int z52_loader_register_hook(uint32_t slot_id, uint32_t stage, z52_hook_cb_t fn)
     if (!fn || slot_id >= Z52_HOOK_SLOT_COUNT || stage > Z52_HOOK_STAGE_AFTER) {
         return -1;
     }
-    uint32_t cnt = ram->hook_counts[slot_id][stage];
+    uint32_t cnt = (uint32_t)ram->hook_counts[slot_id][stage];
     if (cnt >= Z52_LOADER_MAX_SUBS) {
         return -1;
     }
     ram->hooks[slot_id][stage][cnt] = fn;
     __asm__ volatile("dmb ishst" ::: "memory");
-    ram->hook_counts[slot_id][stage] = cnt + 1u;
+    ram->hook_counts[slot_id][stage] = (uint8_t)(cnt + 1u);
     ram->st.hook_count++;
     return 0;
 }
@@ -411,10 +411,19 @@ void z52_loader_tick(void) {
 }
 
 /*
- * 10 fixed resident AArch64 trampolines.
- * Each saves x29/x30 and x0..x7, dispatches stage=0 (before), reloads x0..x7,
- * calls the original stock callee, saves x0..x1, dispatches stage=1 (after),
- * reloads x0..x1, and returns cleanly.
+ * Fixed resident AArch64 trampolines (up to Z52_LOADER_MAX_SLOTS = 64).
+ *
+ * 1) Z52_DEFINE_TRAMPOLINE ("bl" and "b_call"):
+ *    Saves x29/x30 and x0..x7, dispatches stage=0 (before), reloads x0..x7,
+ *    calls the original stock callee via BL, saves x0..x1, dispatches stage=1
+ *    (after), reloads x0..x1, restores x29/x30, and returns cleanly.
+ *    Works identically for stock BL call sites and stock B tail-call sites.
+ *
+ * 2) Z52_DEFINE_TRAMPOLINE_TAIL_REGS ("b_tail_regs"):
+ *    For intra-function straight-line block-tail B sites where arbitrary GPRs
+ *    (x0..x28) and FP/SIMD regs (q0..q8) are live across the jump. Saves x29/x30,
+ *    x0..x28, and q0..q8, dispatches stage=0 with regs=&x0..x28, reloads all
+ *    registers (including any modifications to regs[0..28]), and leaves via B.
  */
 #define Z52_DEFINE_TRAMPOLINE(fn_name, slot_id_str, orig_sym)               \
     __attribute__((naked)) void fn_name(void) {                             \
@@ -447,13 +456,112 @@ void z52_loader_tick(void) {
         );                                                                  \
     }
 
-Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_0, "0", "fw_jpeg_kick")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_1, "1", "fw_jpeg_kick")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_0, "2", "fw_nraw_rate_row")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_1, "3", "fw_nraw_rate_row")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_2, "4", "fw_nraw_rate_row")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_3, "5", "fw_nraw_rate_row")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_0, "6", "fw_og_active_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_1, "7", "fw_og_active_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_0,  "8", "fw_og_coded_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_1,  "9", "fw_og_coded_geom")
+#define Z52_DEFINE_TRAMPOLINE_TAIL_REGS(fn_name, slot_id_str, orig_sym)     \
+    __attribute__((naked)) void fn_name(void) {                             \
+        __asm__ volatile(                                                   \
+            "sub sp, sp, #400\n"                                            \
+            "stp x29, x30, [sp, #0]\n"                                      \
+            "mov x29, sp\n"                                                 \
+            "stp x0, x1, [sp, #16]\n"                                       \
+            "stp x2, x3, [sp, #32]\n"                                       \
+            "stp x4, x5, [sp, #48]\n"                                       \
+            "stp x6, x7, [sp, #64]\n"                                       \
+            "stp x8, x9, [sp, #80]\n"                                       \
+            "stp x10, x11, [sp, #96]\n"                                     \
+            "stp x12, x13, [sp, #112]\n"                                    \
+            "stp x14, x15, [sp, #128]\n"                                    \
+            "stp x16, x17, [sp, #144]\n"                                    \
+            "stp x18, x19, [sp, #160]\n"                                    \
+            "stp x20, x21, [sp, #176]\n"                                    \
+            "stp x22, x23, [sp, #192]\n"                                    \
+            "stp x24, x25, [sp, #208]\n"                                    \
+            "stp x26, x27, [sp, #224]\n"                                    \
+            "str x28, [sp, #240]\n"                                         \
+            "stp q0, q1, [sp, #256]\n"                                      \
+            "stp q2, q3, [sp, #288]\n"                                      \
+            "stp q4, q5, [sp, #320]\n"                                      \
+            "stp q6, q7, [sp, #352]\n"                                      \
+            "str q8, [sp, #384]\n"                                          \
+            "mov w0, #" slot_id_str "\n"                                    \
+            "mov w1, #0\n"                                                  \
+            "add x2, sp, #16\n"                                             \
+            "bl z52_loader_dispatch_hook\n"                                 \
+            "ldr q8, [sp, #384]\n"                                          \
+            "ldp q6, q7, [sp, #352]\n"                                      \
+            "ldp q4, q5, [sp, #320]\n"                                      \
+            "ldp q2, q3, [sp, #288]\n"                                      \
+            "ldp q0, q1, [sp, #256]\n"                                      \
+            "ldr x28, [sp, #240]\n"                                         \
+            "ldp x26, x27, [sp, #224]\n"                                    \
+            "ldp x24, x25, [sp, #208]\n"                                    \
+            "ldp x22, x23, [sp, #192]\n"                                    \
+            "ldp x20, x21, [sp, #176]\n"                                    \
+            "ldp x18, x19, [sp, #160]\n"                                    \
+            "ldp x16, x17, [sp, #144]\n"                                    \
+            "ldp x14, x15, [sp, #128]\n"                                    \
+            "ldp x12, x13, [sp, #112]\n"                                    \
+            "ldp x10, x11, [sp, #96]\n"                                     \
+            "ldp x8, x9, [sp, #80]\n"                                       \
+            "ldp x6, x7, [sp, #64]\n"                                       \
+            "ldp x4, x5, [sp, #48]\n"                                       \
+            "ldp x2, x3, [sp, #32]\n"                                       \
+            "ldp x0, x1, [sp, #16]\n"                                       \
+            "ldp x29, x30, [sp, #0]\n"                                      \
+            "add sp, sp, #400\n"                                            \
+            "b " orig_sym "\n"                                              \
+        );                                                                  \
+    }
+
+Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_0,          "0",  "fw_jpeg_kick")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_1,          "1",  "fw_jpeg_kick")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_0,          "2",  "fw_nraw_rate_row")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_1,          "3",  "fw_nraw_rate_row")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_2,          "4",  "fw_nraw_rate_row")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_3,          "5",  "fw_nraw_rate_row")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_0,          "6",  "fw_og_active_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_1,          "7",  "fw_og_active_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_0,           "8",  "fw_og_coded_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_1,           "9",  "fw_og_coded_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_2,          "10", "fw_og_active_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_0,         "11", "fw_og_reduced_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_1,         "12", "fw_og_reduced_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_2,         "13", "fw_og_reduced_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_3,         "14", "fw_og_reduced_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_4,         "15", "fw_og_reduced_geom")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_plan_0,            "16", "fw_og_plan")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_disp_submit,       "17", "fw_disp_lv_submit")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_plan_1,            "18", "fw_og_plan")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_plan_type_mov,     "19", "fw_og_plan_type_mov")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_0,            "20", "fw_og_dims")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_1,            "21", "fw_og_dims")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_2,            "22", "fw_og_dims")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_3,            "23", "fw_og_dims")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_4,            "24", "fw_og_dims")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_sens_copy,         "25", "fw_memcpy")
+Z52_DEFINE_TRAMPOLINE_TAIL_REGS(z52_tramp_og_size_6k, "26", "fw_og_size_6k_target")
+Z52_DEFINE_TRAMPOLINE_TAIL_REGS(z52_tramp_og_size_4k, "27", "fw_og_size_4k_target")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_0,             "28", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_1,             "29", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_2,             "30", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_3,             "31", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_4,             "32", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_5,             "33", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_6,             "34", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_7,             "35", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_8,             "36", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_9,             "37", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_10,            "38", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_11,            "39", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_12,            "40", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_13,            "41", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_14,            "42", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_15,            "43", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_16,            "44", "fw_og_classify")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_budget_0,          "45", "fw_og_nraw_budget")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_budget_1,          "46", "fw_og_nraw_budget")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_nraw_hdr_0,        "47", "fw_og_nraw_header")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_og_nraw_hdr_1,        "48", "fw_og_nraw_header")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s1_single,    "49", "fw_mipu_lv_s1_single")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s1_dual,      "50", "fw_mipu_lv_s1_dual")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s2_single,    "51", "fw_mipu_lv_s2_single")
+Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s2_dual,      "52", "fw_mipu_lv_s2_dual")

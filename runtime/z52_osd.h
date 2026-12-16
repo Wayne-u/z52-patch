@@ -74,6 +74,11 @@ static inline int z52_osd_acquire_unit(
     return 1;
 }
 
+/* Overlay ownership bits in z52_core_ram()->osd.active_mask (priority: FC > LOG_LUT > PHOTO_LUT) */
+#define Z52_OSD_OWNER_FC          (1u << 0)
+#define Z52_OSD_OWNER_LOG_LUT     (1u << 1)
+#define Z52_OSD_OWNER_PHOTO_LUT   (1u << 2)
+
 /* Clean D-cache to Point of Coherency (64B lines) over a rectangular OSD region so
  * DISP0/DISP1 DMA always observes CPU writes on real Cortex-A53 hardware. */
 static inline void z52_osd_flush_rect(
@@ -81,6 +86,7 @@ static inline void z52_osd_flush_rect(
     if (!s || !s->color || !s->alpha || w == 0u || h == 0u) {
         return;
     }
+#ifdef __aarch64__
     uint32_t cx_byte = (x0 & ~1u) * 2u;
     uint32_t cw_byte = ((w + (x0 & 1u) + 1u) & ~1u) * 2u;
     for (uint32_t y = y0; y < y0 + h; y++) {
@@ -96,6 +102,92 @@ static inline void z52_osd_flush_rect(
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
+#else
+    (void)x0; (void)y0; (void)w; (void)h;
+#endif
+}
+
+/* Record the active OSD alpha plane PA in a 3-slot MRU ring (Nikon triple-buffers OSD). */
+static inline void z52_osd_record_alpha_ring(volatile uint64_t ring[3], uint64_t alpha_pa) {
+    if (!alpha_pa) {
+        return;
+    }
+    if (ring[0] == alpha_pa) {
+        return;
+    }
+    if (ring[1] == alpha_pa) {
+        ring[1] = ring[0];
+        ring[0] = alpha_pa;
+        return;
+    }
+    ring[2] = ring[1];
+    ring[1] = ring[0];
+    ring[0] = alpha_pa;
+}
+
+/* Detect whether Nikon flipped to a different OSD buffer or cleared our sentinel in place. */
+static inline int z52_osd_needs_immediate_paint(
+    const z52_osd_surface_t *s, uint32_t w, uint32_t h,
+    uint8_t sentinel, uint64_t last_alpha_pa) {
+    uint64_t cur_pa = (uint64_t)(uintptr_t)s->alpha;
+    if (cur_pa != last_alpha_pa) {
+        return 1;
+    }
+    /* Sample 4 interior points; if any transparent background pixel lacks our sentinel, repaint now */
+    static const uint32_t k_rx[4] = { 1u, 3u, 5u, 7u };
+    for (uint32_t i = 0u; i < 4u; i++) {
+        uint32_t sx = (w * k_rx[i]) >> 3;
+        uint32_t sy = (h * (2u + (i & 3u))) >> 3;
+        if (sx < w && sy < h) {
+            uint8_t a = s->alpha[(uint64_t)sy * s->astride + sx];
+            if (a == 0u) {
+                return 1;
+            }
+            if (a == sentinel) {
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Wipe sentinel alpha across ALL recorded triple-buffered OSD alpha planes (eliminates ghost frames). */
+static inline void z52_osd_clear_sentinel_ring(
+    volatile uint64_t ring[3], uint32_t astride, uint32_t w, uint32_t h, uint8_t sentinel) {
+    if (astride < w || w == 0u || h == 0u) {
+        return;
+    }
+    uint64_t alen = (uint64_t)astride * (uint64_t)h;
+    for (uint32_t i = 0u; i < 3u; i++) {
+        uint64_t apa = ring[i];
+        ring[i] = 0ULL;
+        if (apa < FW_DRAM_BASE || apa + alen > FW_DRAM_LIMIT || apa + alen < apa) {
+            continue;
+        }
+        volatile uint8_t *alpha = (volatile uint8_t *)(uintptr_t)apa;
+        uint32_t dirty = 0u;
+        for (uint32_t y = 0u; y < h; y++) {
+            volatile uint8_t *arow = alpha + (uint64_t)y * astride;
+            for (uint32_t x = 0u; x < w; x++) {
+                if (arow[x] == sentinel) {
+                    arow[x] = 0u;
+                    dirty = 1u;
+                }
+            }
+        }
+        if (dirty) {
+#ifdef __aarch64__
+            for (uint32_t y = 0u; y < h; y++) {
+                uintptr_t a_start = ((uintptr_t)(alpha + (uint64_t)y * astride)) & ~63ULL;
+                uintptr_t a_end   = (uintptr_t)(alpha + (uint64_t)y * astride + w);
+                for (uintptr_t p = a_start; p < a_end; p += 64u) {
+                    __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+                }
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        }
+    }
 }
 
 /* Acquire active OSD surface (tries DISP1/LCD first, then falls back to DISP0/EVF).

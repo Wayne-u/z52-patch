@@ -1,19 +1,55 @@
 """Base runtime safety gate + shared SNOR persistence core feature."""
 from __future__ import annotations
 
-from firmware.z52_c120.symbols import FW_HOOKS
+import struct
+
+from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS, FW_HOOKS
 from z52patch.builder import BuildContext, Feature
+from z52patch.hooks import HookSpec
 from z52patch.image import ROOT
 
 
 class GateFeature(Feature):
     name = "gate"
     domain = "core"
-    description = "Base runtime safety gate (INERT by default) + shared SNOR persistence service"
+    description = "Base runtime safety gate (INERT by default) + shared SNOR persistence & NV12 LiveView pipeline"
     c_sources = (
         ROOT / "runtime" / "z52_gate.c",
         ROOT / "runtime" / "z52_persist.c",
+        ROOT / "runtime" / "z52_lv_pipe.c",
+        ROOT / "runtime" / "z52_fwver.c",
     )
+    ram_bytes = 33024  # z52_lv_pipe_cache_t (256 B guard + 32 KB L1D fast LUT cache)
+
+    def generate_headers(self, ctx: BuildContext) -> None:
+        n_feats = len(ctx.enabled_features)
+        if n_feats >= 8:
+            tag = f"Z52 CFW Full ({n_feats}F)"
+        elif n_feats == 1:
+            tag = "Z52 CFW Base (1F)"
+        else:
+            tag = f"Z52 CFW Static ({n_feats}F)"
+        (ctx.gen_dir / "z52_fwver_meta.h").write_text(
+            "/* Auto-generated Firmware Version page build tag. */\n"
+            "#ifndef Z52_FWVER_META_H\n"
+            "#define Z52_FWVER_META_H\n"
+            f'#define Z52_FWVER_STATIC_TAG "{tag}"\n'
+            "#endif /* Z52_FWVER_META_H */\n",
+            encoding="utf-8",
+        )
+
+    def hooks(self) -> list[HookSpec]:
+        call_lv, orig_lv = FW_HOOKS["lv_disp_submit"]
+        return [
+            HookSpec(
+                target_va=call_lv,
+                orig_callee=orig_lv,
+                fn="z52_lv_pipe_submit_before",
+                stage="before",
+                priority=50,
+                purpose="Frame-synchronized NV12 LiveView display pipeline (False Color / Video Log LUT / Photo 3D LUT)",
+            ),
+        ]
 
     def apply_hooks(self, ctx: BuildContext) -> None:
         call_tick, orig_tick = FW_HOOKS["periodic_tick"]
@@ -29,4 +65,10 @@ class GateFeature(Feature):
             orig_boot,
             ctx.symbols["z52_gate_boot_trampoline"],
             f"hook early battery-temp call {call_boot:#x} -> z52_gate_boot_trampoline",
+        )
+        ctx.builder.img.put(
+            FW_DATA.FWVER_ENTRY_PTR_VA,
+            struct.pack("<Q", ctx.symbols["z52_fwver_entry"]),
+            "hook Firmware Version page (0x2ED) entry -> z52_fwver_entry",
+            expected=struct.pack("<Q", FW_FUNCS["fw_fwver_entry"]),
         )

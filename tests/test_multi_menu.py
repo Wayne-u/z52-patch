@@ -136,19 +136,21 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
             self.assertNotIn("slot2_film", txt, f"Legacy slot2_film still present in {p}")
             self.assertNotIn("slot3_hicon", txt, f"Legacy slot3_hicon still present in {p}")
 
-        # Verify z52_log_lut.c does NOT use blocking fw_sd_is_mounted(1, ...) or fw_heap_alloc
+        # Verify z52_log_lut.c uses shared zero-heap LUT IO, SNOR Word 2 persistence, and 0%-CPU hardware DISP VA
         c_text = (LOG_LUT_DIR / "z52_log_lut.c").read_text(encoding="utf-8")
         self.assertNotIn("fw_sd_is_mounted", c_text)
         self.assertNotIn("fw_heap_alloc", c_text)
         self.assertIn("z52_lut_load_slot", c_text)
-        self.assertIn("z52_lut_trilinear_17", c_text)
         self.assertIn("z52_persist2_read_raw", c_text)
         self.assertIn("z52_persist2_set_field", c_text)
-        self.assertIn("z52_osd_acquire_unit", c_text)
-        self.assertIn("z52_osd_flush_rect", c_text)
-        self.assertIn("z52_dcache_inv_range", c_text)
-        self.assertIn("Z52_DISP_EVF_BASE", c_text)
-        self.assertIn("Z52_DISP_LCD_BASE", c_text)
+        self.assertIn("z52_disp_va_", c_text)
+        self.assertIn("lv->log_lut_va = 0ULL", c_text)
+        self.assertIn("FW_PROP_VIEW_ASSIST_G14", c_text)
+        lv_pipe_text = (ROOT / "runtime" / "z52_lv_pipe.c").read_text(encoding="utf-8")
+        self.assertIn("z52_mem_to_cacheable", lv_pipe_text)
+        self.assertIn("z52_mem_dcache_inv", lv_pipe_text)
+        self.assertIn("z52_mem_dcache_clean", lv_pipe_text)
+        self.assertIn("vqtbl4q_u8", lv_pipe_text)
 
         # Verify z52_log_lut.h struct offsets match tools/z52_ctl.py LOG_LUT_V2_DEFAULTS byte-for-byte
         parsed = z52_ctl._parse_c_struct_layout(
@@ -348,6 +350,28 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
                 self.assertIn(va_to_offset(nat_va), edit_offsets)
             # Top-level Setup menu (0x297) must remain 100% stock untouched!
             self.assertNotIn(va_to_offset(FW_DATA.SETUP_COUNT_VA), edit_offsets)
+
+    def test_tick_order_and_dynamic_rec709_curves(self) -> None:
+        """False Color must tick before Video Log LUT; Slot 1 Rec.709 must have 3 distinct curve tables."""
+        import re
+        from features import FEATURE_ORDER
+
+        self.assertLess(
+            FEATURE_ORDER.index("false_color"),
+            FEATURE_ORDER.index("log_lut"),
+            "false_color must run before log_lut in tick order to avoid 1-frame OSD race",
+        )
+        tables_dir = ROOT / "features" / "video" / "log_lut" / "tables"
+        tbls = []
+        for fname in ("slot1_rec709.h", "slot1_slog3_rec709.h", "slot1_log3g10_rec709.h"):
+            txt = (tables_dir / fname).read_text(encoding="utf-8")
+            nums = [int(x) for x in re.findall(r"\b\d+\b", txt.split("{", 1)[1].split("}", 1)[0])]
+            self.assertEqual(len(nums), 14739, f"{fname} must be 14,739 bytes")
+            # Neutral gray (Cb=128, Cr=128) at mid-luma must remain strictly neutral
+            mid_idx = ((6 * 17 + 8) * 17 + 8) * 3
+            self.assertEqual((nums[mid_idx + 1], nums[mid_idx + 2]), (128, 128), f"{fname} neutral chroma drift")
+            tbls.append(bytes(nums))
+        self.assertEqual(len(set(tbls)), 3, "N-Log / S-Log3 / Log3G10 Rec.709 tables must be distinct")
 
 
 if __name__ == "__main__":

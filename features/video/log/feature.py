@@ -5,6 +5,7 @@ from pathlib import Path
 
 from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS
 from z52patch.builder import BuildContext, Feature, MenuItemSpec
+from z52patch.image import ROOT
 
 from .tables import generate_log_tables_header
 
@@ -16,10 +17,13 @@ class LogFeature(Feature):
     domain = "video"
     description = "Multi-Log (S-Log3 / Log3G10) ISP curves, View Assist LUTs, NCTG tags & Video Menu"
     requires = ("gate",)
-    c_sources = (FEAT_DIR / "log.c",)
+    c_sources = (
+        ROOT / "runtime" / "z52_disp_va.c",
+        FEAT_DIR / "log.c",
+    )
     include_dirs = (FEAT_DIR,)
     tick_fn = "z52_log_tick"
-    ram_bytes = 3072  # z52_log_ram_t (2620 B, checked by _Static_assert)
+    ram_bytes = 3584  # z52_log_ram_t (2924 B with IX=0 & IX=1 VA backups, checked by _Static_assert)
 
     def menu_items(self) -> list[MenuItemSpec]:
         return [

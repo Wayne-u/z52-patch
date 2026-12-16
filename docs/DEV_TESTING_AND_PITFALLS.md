@@ -399,3 +399,63 @@ python3 -m unittest tests/test_photo_lut.py tests/test_multi_menu.py tests/test_
 - **现象**：原有持久化字 `0x0F0B`（`0x0A03EA2374`）的 13 位可用载荷已用 12 位，无法容纳两个 4-bit（`0..8`）8 槽 LUT 索引。
 - **根因**：直接改写加载器导出 ABI 会迫使所有用户重刷 `eg2270_loader.bi`。
 - **已验证修复**：通过反汇编定位到第 2 个结构完全一致的 1-byte-in-4-byte SNOR 设置项 **`0x0F20`（`FW_PERSIST_WORD2_VA = 0x0A03EA23C8`）**，在 `runtime/z52_persist.h` 中全部以 **`static inline`** 实现 `z52_persist2_*`（同样保留原厂低 8 位 + `0xA000` 魔数 + CRC-8），`WL.PATCH` 直接内联使用，**常驻加载器 ABI v1 零改动、零重刷**。
+
+### 坑 17：Format 6 OSD 140 Hz 轮询渲染导致伪色与 Photo LUT 严重卡顿（迁移至原生 NV12 显示管线）
+
+- **现象**：旧版 False Color、Photo 3D LUT 与 Video Log LUT 均挂在 `0x41013668`（~140 Hz 轮询）中读取 NV12 再逐像素三线性插值并写 Format 6 OSD 图层，导致画面卡顿、拖慢 RTOS 主循环、且易与原厂 HUD/菜单发生 alpha 覆盖冲突。
+- **根因**：
+  1. `0x41013668` 是高频状态轮询而非视频帧同步点，叠加全屏 8 顶点三线性插值会严重挤占 A53 算力；
+  2. Format 6 OSD 属于叠加层而非视频帧缓冲，强行当视频滤镜层使用存在带宽与合成开销。
+- **已验证修复**：
+  1. 新增纯只读（0 `.data`/0 `.bss`）通用管线 `runtime/z52_lv_pipe.h` / `runtime/z52_lv_pipe.c`，挂钩在反汇编确认的 EXPEED 7 原生 LiveView 帧提交点 **`0x402D5C28 -> bl 0x402D9094`**（`stage="before"`，Loader Slot 10；**切勿**挂错到仅用于回放/菜单的 `0x402DDDDC`）；
+  2. 在 `core/gate` RAM 中开辟 32 KB L1D 常驻快速查表缓存 `fast_lut[16][16][32]`（按 `Cb/Cr` 16×16 切片 + `Y` 32 档线性插值），就地改写帧描述符 `x0` 指向的 NV12/NV16 `Y/UV` 平面（附 4 点前后像素指纹校验，防止暂停帧被重复调色）；
+  3. Photo 3D LUT、Video Log LUT、False Color 统一通过 `z52_core_ram()->lv` 注册指针并按模式仲裁（视频：`False Color > Video Log LUT`；照片：`Photo 3D LUT`），静态拍照 JPEG 仍保留编码前 17³ 完整三线性 NV16 原位烘焙。QEMU 实测 Photo LUT **20.0 FPS**、False Color **14.0 FPS**，`osd_sentinels = 0`。
+
+### 坑 18：Multi-Log View Assist 双槽位（`IX=0` & `IX=1`）与 `g14` 双重 LUT 叠加
+
+- **现象**：切换 S-Log3 / Log3G10 后开启机内 View Assist 或 Video Log LUT 时，部分场景色彩未生效，或出现双重 Rec.709 过曝/高反差。
+- **根因**：
+  1. Z5 II C1.20 的 View Assist 表存在 **`IX=0`**（`0x0A02810C78/C90`、`0x0A02811D38/DB8`）和 **`IX=1`**（`0x0A02810CA8/CC0`、`0x0A02811E38/EB8`）两套槽位，旧代码仅覆写了 `IX=0`；
+  2. 开启自定义 Video Log LUT 时若原厂 `g14 View Assist`（属性 ID **`0x040018C6`**，反汇编确认自 `0x40846AB4`）仍为 `1`，硬件 View Assist 与自定义 LUT 会同时生效；此外旧代码限制 Slots 2..8 仅在 N-Log 模式下工作，SDR 视频加载创意 LUT 无效。
+- **已验证修复**：
+  1. `features/video/log/log.c` 备份/写入/恢复同时覆盖 `IX=0` 与 `IX=1` 全部 4 组矩阵 + 4 组 Curve B 表（`ram_bytes = 3584`）；
+  2. `z52_log_lut.c` 在启用任意 LUT 时主动调用 `fw_prop_set(FW_PROP_VIEW_ASSIST_G14, 0u)` 关闭 `g14`，并放开 Slots 2..8 在任意视频模式（Log 或 SDR）下生效。
+
+### 坑 19：S-Log3 / Log3G10 宽色域虚拟蓝原色的负 CIE Y 死黑截断（ACES 1.3 色域压缩）
+
+- **现象**：用常规「按 Rec.709 CIE 亮度 `lum = 0.2126R + 0.7152G + 0.0722B` 向中性灰拉回、且 `lum <= 0` 置黑」算法生成 S-Log3 / Log3G10 → Rec.709 17³ LUT 时，SMPTE 彩条纯蓝条在 Log3G10 下直接变成 **`(0, 0, 0)` 死黑**，且红/绿高饱和色发生洋红/青色偏。
+- **根因**：Sony `S-Gamut3.Cine`（`B=(0.0890, -0.0870)`）与 RED `REDWideGamutRGB`（`B=(0.095612, -0.084589)`）的蓝原色均位于 CIE 马蹄图外侧的**负 y 虚拟原色区**，其 `M_src_to_709` 的蓝通道 CIE Y 权重为负（`-0.1001` / `-0.1297`）。在 17³ YCbCr 立方体强蓝格点上，`lum` 会算出负值从而被直接清零。
+- **已验证修复**：在 `slot1_slog3_rec709.h` 与 `slot1_log3g10_rec709.h` 生成算法中改用 **ACES 1.3 参考色域压缩**（以 `achromatic = max(R, G, B)` 替代 CIE Y 计算距离，阈值 `th = 0.92` 双曲平滑压入 Rec.709）+ 胶片高光滚降，且对 `icb == 8 && icr == 8` 中性灰节点做零色偏精确计算。验证 18% 灰准确 `(113,113,113)`，纯蓝与 7 彩条均无死黑与色相偏移。
+
+### 坑 20：OpenGate 3:2 切入卡死（缺失 `.data` `og_sync` 表与 `reduced_geom`/`og_plan` 挂钩）
+
+- **现象**：在 `0x111` 选择 `N-RAW 12-bit 3:2 (NEV)` 返回 LiveView 时直接卡死或画面几何异常。
+- **根因**：参考 `RdWing/z63patch` `open_gate_geom.c` 对比 Z5 II C1.20 反汇编发现，仅挂 `rate_row`/`active_0..1`/`coded_0..2` 不够：
+  1. `.data` 区 `og_sync` 表（13 个半字尺寸/行数项 + 2×16 B 模式块：`FW_OG_REC6_VA`、`FW_OG_REC4_VA`、`FW_OG_BLOCK_OPEN_VA`、`FW_OG_RAW_ROWS_VA` 等）仍保留 16:9 参数，导致 3:2 高度裁剪计算下溢；
+  2. 缺少 5 处 `fw_og_reduced_geom`（`0x4103E8C0`）、第 3 处 `og_active_2`（`0x4103ECDC`）及 `fw_og_plan`（`0x4103B3BC -> 0x4103D000`）挂钩；
+  3. `z52_vft_pick_nraw_3_2()` 写入 `fmt` 与调用原厂回调的顺序不对会触发状态竞争。
+- **已验证修复**：在 `features/video/nraw_opengate/` 中完整补齐 `.data` `og_sync` 备份/替换/还原、8 个新挂点（`reduced_geom`×5 + `og_active_2` + `og_plan`，占用 Loader Slots `11..17`）并修正选单回调顺序。
+
+### 坑 21：QEMU 仿真 N-RAW / OpenGate 与色彩管线的 3 个常见陷阱
+
+1. **N-RAW 走副 ISP1（`0x15140000`）+ `source2`（`engine1518[2]`）**：
+   - H.265/ProRes 走主 ISP0（`0x15100000`）+ `source0`（`engine1518[0]`），而 N-RAW（含原厂 16:9 与 OpenGate 3:2）会切换到 ISP1 + `source2`；
+   - 原 `qemu-z63` 的 `nikon-z63-z9lab.h` 默认未开启 `video-secondary-isp-model` / `video-secondary-sensor-model` / `video-secondary-parallel-model` / `video-secondary-source-end-model` / `video-raw-queued-input-model` / `video-raw-packet-ring-model` / `video-raw-receiver-banks-model`，且 `nikon-z63-z9lab.c` 中 `engine1543_video_ready` / `video_secondary_isp_ready` / `engine151_video_ready` 硬编码了 `width <= 4096 && height <= 2160 && 16:9` 及仅认 `engine1518[0]`，导致一进 N-RAW 或 OpenGate 就触发 `BLK-FAM unmodeled write addr=0x15432004` 停机。已在 `qemu-z63` 中一并修复并放行至 `6144×4096` 与 3:2 比例。
+2. **`qemu/run_z52.sh` 的 `COLOR_PIPE` 默认值**：旧脚本默认 `COLOR_PIPE="off"` 会直接旁路硬件 Log/View Assist 色彩管线，容易误判为「Log 颜色不生效」；现已改为默认 **`COLOR_PIPE="auto"`**。
+3. **QMP `mcu-keys` 与 `scanout-dump` 采样时序**：
+   - `mcu-keys` 使用瞬时按键名（如 `"menu"` 保持 `>= 340 ms` 后写 `""` 释放，不要写 `"menu=1"`；保持时间过短如 `140 ms` 会被 GPIOF 矩阵消抖滤掉）；
+   - `scanout-dump` 按 1 Hz 定时器落盘，切换 LUT/模式后必须等待至少 2 次文件 `mtime` 更新后再采样像素，避免读到上一状态缓存帧。
+
+### 坑 22：何时必须重刷常驻加载器 (`eg2270_loader.bi`)
+
+- 仅修改 `WL.PATCH` 内部业务代码、表数据或复用已有跳板槽位时，**不需要**重刷加载器（`patch.py --build-patch` 会比对 `loader_id` 确认一致）。
+- **以下改动会改变 `loader_id` 并要求重刷一次 `eg2270_loader.bi`**：
+  1. 扩充或变更常驻加载器的 ROM 跳板槽位（例如本次为支持 NV12 LiveView 管线 `0x402D5C28` 与 OpenGate 7 处新挂点，将 `Z52_LOADER_MAX_SLOTS` 从 **`10` 扩容至 `18`**）；
+  2. 修改编入常驻加载器的核心运行时（如本次将 `runtime/z52_lv_pipe.c` 与 32 KB `fast_lut` 缓存纳入 `core/gate`）。
+- 实机上若用旧版 10 槽加载器加载新版 18 槽 `WL.PATCH`，加载器会通过 `z52_loader_id_const`（新版 `0x1867c68e`）检测到错配并返回 `BAD_ID`，安全回退到 100% 原厂固件，不会变砖；只需用新版 `build/loader/Z5_2_0120_loader.bin` 重刷一次加载器即可。
+
+### 坑 23：固件版本页 (`0x2ED`) 的 16 位 UI 标志 `0x403F8D2C` vs 32 位属性 `fw_prop_get (0x403F8D44)`
+
+- **现象**：在固件版本页（`Page 0x2ED`，`.data` 入口指针 `0x0A028F1F50 -> 0x405B07A8`）底部显示自定义状态标识时，误调用 `fw_prop_get(0x111u)`（`0x403F8D44`）判断是否为升级确认界面，导致恒返回非零并直接提前退出、文字不显示。
+- **根因**：`0x405B07A8` 调用的是 16 位 UI 标志查询函数 **`0x403F8D2C(0x111)`**（普通版本查看页返回 `0`，SD 卡更新确认页返回非零），而非 32 位属性表函数 `0x403F8D44`。此外 `normal_slots` 最多仅循环 7 项（`0..6`），因此底部第 4 行控件 **`0x0CFE`**（`(143,254)-(183,290)`，与 `[C]` 左对齐）与 **`0x105C`**（`(236,262)-(652,290)`，416 px 宽，位于黄色「完成」按钮正上方）在正常查看页永久空闲，完全不占右上镜头 `[LF]`（`0x1039/0x103A`）及中间配件行空间。
+- **已验证修复**：新增纯 RO 模块 `runtime/z52_fwver.c`，调用 `fw_fwver_is_update(0x111u)`（`0x403F8D2C`），占用独立动态文本槽 `268 / 269`（避开原厂 `0..24` 与菜单框架 `271..299`），同时合入常驻加载器与静态固件；已在 QEMU 实拍截图验证纯 Loader、Loader + `WL.PATCH` 及 Full 一体化固件三种状态。

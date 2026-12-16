@@ -4,16 +4,39 @@ Native Nikon Menu Integration (100% self-contained inside this feature module):
 - Video file type (0x111): unhides & relabels slot 1 (0x2FE1) as "N-RAW 12-bit 3:2 (NEV)"
   with synced SDR / N-Log tone mode support.
 - Frame size/frame rate (0x113): exposes native-icon 6K & 4K FX 30p/25p/24p rows
-  (6048x4032 / 4032x2688 for 3:2 OpenGate; 6048x3402 / 4032x2268 for 16:9 N-RAW).
+  (6048x4032 / 4032x2688 for 3:2 OpenGate; 6048x3402 / 4032x2268 for 16:9 N-RAW),
+  setting stock size slot 0x05000F4E natively (6 for 6K, 4 for 4K).
 - Video Recording Menu (0x105): declares "Video quality (N-RAW)" at stock row 9 position
   with short right-column values (NORM / BASC / LOW / FINE).
+
+All concrete Z5 II C1.20 firmware addresses come strictly from Layer 1
+(firmware/z52_c120/symbols.py & firmware/z52_c120/z52_og_addrs.py).
 """
 from __future__ import annotations
 
 import struct
 from pathlib import Path
 
-from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS
+from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS, FW_HOOKS
+from firmware.z52_c120.z52_og_addrs import (
+    OG_CLASSIFY_CALLEE,
+    OG_CLASSIFY_SITES,
+    OG_DIMS_CALLEE,
+    OG_DIMS_SITES,
+    OG_NRAW_BUDGET_CALLEE,
+    OG_NRAW_BUDGET_SITES,
+    OG_NRAW_HEADER_CALLEE,
+    OG_NRAW_HEADER_SITES,
+    OG_PLAN_EXTRA_SITES,
+    OG_PLAN_TYPE_MOV_CALLEE,
+    OG_PLAN_TYPE_MOV_SITE,
+    OG_SENS_COPY_SITE,
+    OG_SENS_MEMCPY_CALLEE,
+    OG_SIZE_4K_SITE,
+    OG_SIZE_4K_TARGET,
+    OG_SIZE_6K_SITE,
+    OG_SIZE_6K_TARGET,
+)
 from z52patch.builder import BuildContext, Feature, MenuItemSpec
 from z52patch.hooks import HookSpec
 from z52patch.image import Image, require
@@ -26,25 +49,23 @@ from z52patch.menu_gen import (
 
 FEAT_DIR = Path(__file__).resolve().parent
 
-# Disassembly-verified Z5 II C1.20 BL hook sites (see z52_opengate_re.md)
-NRAW_RATE_ROW_CALLEE = 0x40D218C0
-NRAW_RATE_ROW_SITES = (
-    0x40D20224,
-    0x40D215EC,
-    0x40D21C74,
-    0x40D24468,
-)
+# Layer-1 sourced Z5 II C1.20 hook sites (re-exported for tests & manifest)
+NRAW_RATE_ROW_CALLEE = FW_FUNCS["fw_nraw_rate_row"]
+NRAW_RATE_ROW_SITES = tuple(FW_HOOKS[f"nraw_rate_{i}"][0] for i in range(4))
 
-OG_ACTIVE_GEOM_CALLEE = 0x4103E994
-OG_ACTIVE_GEOM_SITES = (
-    0x41034D24,
-    0x41034D4C,
-)
+OG_ACTIVE_GEOM_CALLEE = FW_FUNCS["fw_og_active_geom"]
+OG_ACTIVE_GEOM_SITES = tuple(FW_HOOKS[f"og_active_{i}"][0] for i in range(3))
 
-OG_CODED_GEOM_CALLEE = 0x4103E934
-OG_CODED_GEOM_SITES = (
-    0x410354FC,
-    0x41035700,
+OG_CODED_GEOM_CALLEE = FW_FUNCS["fw_og_coded_geom"]
+OG_CODED_GEOM_SITES = tuple(FW_HOOKS[f"og_coded_{i}"][0] for i in range(2))
+
+OG_REDUCED_GEOM_CALLEE = FW_FUNCS["fw_og_reduced_geom"]
+OG_REDUCED_GEOM_SITES = tuple(FW_HOOKS[f"og_reduced_{i}"][0] for i in range(5))
+
+OG_PLAN_CALLEE = FW_FUNCS["fw_og_plan"]
+OG_PLAN_SITES = (
+    (FW_HOOKS["og_plan_0"][0], "bl"),
+    *OG_PLAN_EXTRA_SITES,
 )
 
 # Row indices in 0x113 (Frame size/frame rate, 127 rows) for FX 6K & 4K N-RAW (30p/25p/24p)
@@ -196,7 +217,7 @@ class NrawOpengateFeature(Feature):
     c_sources = (FEAT_DIR / "nraw_opengate.c",)
     include_dirs = (FEAT_DIR,)
     tick_fn = "z52_nraw_opengate_tick"
-    ram_bytes = 192  # z52_nraw_opengate_state_t (exact 192 B, checked by _Static_assert)
+    ram_bytes = 768  # z52_nraw_opengate_state_t (exact 768 B, checked by _Static_assert)
 
     def menu_items(self) -> list[MenuItemSpec]:
         return [
@@ -269,67 +290,106 @@ class NrawOpengateFeature(Feature):
 
     def hooks(self) -> list[HookSpec]:
         specs: list[HookSpec] = []
+
+        def add_pair(
+            site: int,
+            callee: int,
+            before_fn: str,
+            after_fn: str,
+            purpose: str,
+            kind: str = "bl",
+        ) -> None:
+            specs.append(
+                HookSpec(
+                    target_va=site,
+                    orig_callee=callee,
+                    fn=before_fn,
+                    stage="before",
+                    priority=50,
+                    purpose=f"{purpose} (before)",
+                    kind=kind,
+                )
+            )
+            specs.append(
+                HookSpec(
+                    target_va=site,
+                    orig_callee=callee,
+                    fn=after_fn,
+                    stage="after",
+                    priority=50,
+                    purpose=f"{purpose} (after)",
+                    kind=kind,
+                )
+            )
+
         for site in NRAW_RATE_ROW_SITES:
-            specs.append(
-                HookSpec(
-                    target_va=site,
-                    orig_callee=NRAW_RATE_ROW_CALLEE,
-                    fn="z52_nraw_rate_row_before",
-                    stage="before",
-                    priority=50,
-                    purpose="N-RAW rate-row lookup/copy capture out_row (x1) pre-hook",
-                )
-            )
-            specs.append(
-                HookSpec(
-                    target_va=site,
-                    orig_callee=NRAW_RATE_ROW_CALLEE,
-                    fn="z52_nraw_rate_row_after",
-                    stage="after",
-                    priority=50,
-                    purpose="N-RAW rate-row lookup/copy OpenGate & tier post-hook",
-                )
-            )
+            add_pair(site, NRAW_RATE_ROW_CALLEE, "z52_nraw_rate_row_before", "z52_nraw_rate_row_after", "N-RAW rate-row OpenGate & tier")
         for site in OG_ACTIVE_GEOM_SITES:
-            specs.append(
-                HookSpec(
-                    target_va=site,
-                    orig_callee=OG_ACTIVE_GEOM_CALLEE,
-                    fn="z52_og_active_geom_before",
-                    stage="before",
-                    priority=50,
-                    purpose="OpenGate 4K/6K active geometry capture out_wh (x1) pre-hook",
-                )
-            )
-            specs.append(
-                HookSpec(
-                    target_va=site,
-                    orig_callee=OG_ACTIVE_GEOM_CALLEE,
-                    fn="z52_og_active_geom_after",
-                    stage="after",
-                    priority=50,
-                    purpose="OpenGate 4K/6K active geometry leaf post-hook",
-                )
-            )
+            add_pair(site, OG_ACTIVE_GEOM_CALLEE, "z52_og_active_geom_before", "z52_og_active_geom_after", "OpenGate 4K/6K active geometry")
         for site in OG_CODED_GEOM_SITES:
+            add_pair(site, OG_CODED_GEOM_CALLEE, "z52_og_coded_geom_before", "z52_og_coded_geom_after", "OpenGate 4K/6K coded geometry")
+        for site in OG_REDUCED_GEOM_SITES:
+            add_pair(site, OG_REDUCED_GEOM_CALLEE, "z52_og_reduced_geom_before", "z52_og_reduced_geom_after", "OpenGate sensor reduced readout")
+        for site, kind in OG_PLAN_SITES:
+            add_pair(site, OG_PLAN_CALLEE, "z52_og_plan_before", "z52_og_plan_after", "OpenGate sensor plan record", kind=kind)
+        add_pair(
+            OG_PLAN_TYPE_MOV_SITE,
+            OG_PLAN_TYPE_MOV_CALLEE,
+            "z52_og_plan_type_mov_before",
+            "z52_og_plan_type_mov_after",
+            "Native 6K N-RAW movie plan-type chooser",
+            kind="b_call",
+        )
+        for site in OG_DIMS_SITES:
+            add_pair(site, OG_DIMS_CALLEE, "z52_og_dims_before", "z52_og_dims_after", "OpenGate dims query multi-core race fix")
+        add_pair(
+            OG_SENS_COPY_SITE,
+            OG_SENS_MEMCPY_CALLEE,
+            "z52_og_sens_copy_before",
+            "z52_og_sens_copy_after",
+            "OpenGate sensor setup memcpy multi-core race fix",
+        )
+        specs.append(
+            HookSpec(
+                target_va=OG_SIZE_6K_SITE,
+                orig_callee=OG_SIZE_6K_TARGET,
+                fn="z52_og_size_6k_tail",
+                stage="before",
+                priority=50,
+                purpose="OpenGate 6K size-function block tail (w20=4040, w14=4, w16=4032)",
+                kind="b_tail_regs",
+            )
+        )
+        specs.append(
+            HookSpec(
+                target_va=OG_SIZE_4K_SITE,
+                orig_callee=OG_SIZE_4K_TARGET,
+                fn="z52_og_size_4k_tail",
+                stage="before",
+                priority=50,
+                purpose="OpenGate 4K size-function block tail (w23=4040, w20=2692, w16=2688)",
+                kind="b_tail_regs",
+            )
+        )
+        for site in OG_CLASSIFY_SITES:
+            add_pair(site, OG_CLASSIFY_CALLEE, "z52_og_cls_before", "z52_og_cls_after", "OpenGate sensor-mode classifier (type 5 FX 9 -> 8)")
+        for site in OG_NRAW_BUDGET_SITES:
             specs.append(
                 HookSpec(
                     target_va=site,
-                    orig_callee=OG_CODED_GEOM_CALLEE,
-                    fn="z52_og_coded_geom_before",
+                    orig_callee=OG_NRAW_BUDGET_CALLEE,
+                    fn="z52_og_budget_before",
                     stage="before",
                     priority=50,
-                    purpose="OpenGate 4K/6K coded geometry capture out_wh (x1) pre-hook",
+                    purpose="OpenGate N-RAW ring-slot 7,763,456 B budget cap (PASS-safe)",
                 )
             )
-            specs.append(
-                HookSpec(
-                    target_va=site,
-                    orig_callee=OG_CODED_GEOM_CALLEE,
-                    fn="z52_og_coded_geom_after",
-                    stage="after",
-                    priority=50,
-                    purpose="OpenGate 4K/6K coded geometry leaf post-hook",
-                )
+        for site in OG_NRAW_HEADER_SITES:
+            add_pair(
+                site,
+                OG_NRAW_HEADER_CALLEE,
+                "z52_og_nraw_header_before",
+                "z52_og_nraw_header_after",
+                "OpenGate NRAW box header (NRMT 0x01100101/0x0190000B/IFD 0x45)",
             )
         return specs

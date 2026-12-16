@@ -1,44 +1,12 @@
 #include "false_color.h"
+#include "z52_osd.h"
 #include "z52_persist.h"
 
-/* Display Unit LiveView Direct Input (NV12) MMIO register offsets */
-#define DISP_R_DI_CTRL       0x0100u  /* active iff (reg & 3) == 3 */
-#define DISP_R_DI_FORMAT     0x0200u  /* NV12 iff (reg & 31) == 4 */
-#define DISP_R_DI_DIM        0x0208u  /* vw = reg & 0xFFFF, vh = (reg >> 16) & 0x3FFF */
-#define DISP_R_DI_Y_LO       0x0210u  /* Y (Luma) plane bus address low 32 bits */
-#define DISP_R_DI_Y_HI       0x0214u  /* Y (Luma) plane bus address high 4 bits */
-#define DISP_R_DI_Y_STRIDE   0x0250u  /* Y plane byte stride (low 16 bits) */
-
-/* Display Unit OSD Overlay Plane (Format 6: YUVA422) MMIO register offsets */
-#define DISP_R_OSD_CTRL      0x1200u  /* active iff (reg & 3) == 3 */
-#define DISP_R_OSD_FORMAT    0x2200u  /* Format 6 iff (reg & 7) == 6 */
-#define DISP_R_OSD_ADDR0_LO  0x2440u
-#define DISP_R_OSD_ADDR0_HI  0x2444u
-#define DISP_R_OSD_ALPHA_LO  0x2500u
-#define DISP_R_OSD_ALPHA_HI  0x2504u
-#define DISP_R_OSD_STRIDE    0x2580u
-#define DISP_R_OSD_ASTRIDE   0x25C0u
-#define DISP_R_OSD_ROIEN     0x2640u
-
-typedef struct fc_lv_plane {
-    const volatile uint8_t *y;
-    uint32_t                w;
-    uint32_t                h;
-    uint32_t                ystride;
-} fc_lv_plane_t;
-
-typedef struct fc_osd_plane {
-    volatile uint8_t *color;
-    volatile uint8_t *alpha;
-    uint32_t          w;
-    uint32_t          h;
-    uint32_t          cstride;
-    uint32_t          astride;
-} fc_osd_plane_t;
-
 /*
- * Precomputed 256-entry YUV422 LUTs in .rodata (little-endian {Y0, Y1, U, V}
- * where Y0 == Y1 for 2x2 downsampled pixel pairs, BT.601 full-range YUV).
+ * Precomputed 256-entry YUV422 LUTs in .rodata (little-endian {Y0, Y1, U, V},
+ * BT.601 full-range YUV). Consumed frame-synchronously by runtime/z52_lv_pipe.c
+ * on the LiveView NV12/NV16 display submit pipeline (0x402D5C28 -> 0x402D9094),
+ * leaving Format 6 OSD 100% untouched for Nikon's native hardware-composited HUD.
  *
  * ARRI IRE bands:
  *   0.0 -  2.5 IRE (  0..  6): Purple    RGB(130,   0, 210)  underexposure clip
@@ -136,41 +104,6 @@ const uint32_t k_z52_fc_lut_smallhd[256] = {
     0xEC5C5454u, 0xEC5C5454u, 0xEC5C5454u, 0xEC5C5454u, 0xEC5C5454u, 0xEC5C5454u, 0xEC5C5454u, 0xEC5C5454u,
 };
 
-static inline uint32_t fc_disp_rd(uint64_t base, uint32_t off) {
-    return *(volatile const uint32_t *)(uintptr_t)(base + (uint64_t)off);
-}
-
-/*
- * AArch64 64-byte cache-line D-cache maintenance helpers for real Cortex-A53 HW.
- * Callers batch across rows and issue a single `dsb ish` after all lines so
- * inner-loop overhead stays minimal on both real hardware and QEMU.
- */
-static inline void fc_dcache_inv_lines(const volatile void *addr, uint64_t len) {
-    uintptr_t p   = (uintptr_t)addr & ~63ULL;
-    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
-    for (; p < end; p += 64u) {
-        __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
-    }
-}
-
-static inline void fc_dcache_clean_lines(const volatile void *addr, uint64_t len) {
-    uintptr_t p   = (uintptr_t)addr & ~63ULL;
-    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
-    for (; p < end; p += 64u) {
-        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
-    }
-}
-
-static uint64_t fc_bus_to_dram(uint64_t bus, uint64_t len) {
-    if ((bus >> 34) == 3ULL) {
-        bus -= 0x400000000ULL;
-    }
-    if (len == 0ULL || bus < FW_DRAM_BASE || bus + len > FW_DRAM_LIMIT || bus + len < bus) {
-        return 0ULL;
-    }
-    return bus;
-}
-
 static void fc_init_if_needed(volatile z52_false_color_state_t *st) {
     if (st->magic == Z52_FC_MAGIC) {
         return;
@@ -188,8 +121,9 @@ static void fc_init_if_needed(volatile z52_false_color_state_t *st) {
     st->active_disp    = 0xFFFFFFFFu;
     st->menu_hits      = 0u;
     st->clear_count    = 0u;
+    st->last_astride   = 0u;
     st->_reserved[0]   = 0u;
-    st->_reserved[1]   = 0u;
+    z52_core_ram()->lv.fc_lut_va = 0ULL;
     __asm__ volatile("dmb ishst" ::: "memory");
     st->magic = Z52_FC_MAGIC;
 }
@@ -214,209 +148,6 @@ void z52_false_color_sync_from_persist(void) {
     }
 }
 
-/* Layer 1: Acquire active LiveView NV12 Luma (Y) plane from DISP1 or DISP0 */
-static int fc_acquire_liveview(uint64_t base, fc_lv_plane_t *out) {
-    if ((fc_disp_rd(base, DISP_R_DI_CTRL) & 3u) != 3u) {
-        return 0;
-    }
-    if ((fc_disp_rd(base, DISP_R_DI_FORMAT) & 31u) != 4u) {
-        return 0;
-    }
-    uint32_t dim = fc_disp_rd(base, DISP_R_DI_DIM);
-    uint32_t vw  = dim & 0xFFFFu;
-    uint32_t vh  = (dim >> 16u) & 0x3FFFu;
-    uint32_t ys  = fc_disp_rd(base, DISP_R_DI_Y_STRIDE) & 0xFFFFu;
-    if (vw < 64u || vw > 2048u || vh < 64u || vh > 2048u || ys < vw) {
-        return 0;
-    }
-
-    uint64_t ybus = (uint64_t)fc_disp_rd(base, DISP_R_DI_Y_LO) |
-                    ((uint64_t)(fc_disp_rd(base, DISP_R_DI_Y_HI) & 0xFu) << 32u);
-    uint64_t ypa = fc_bus_to_dram(ybus, (uint64_t)ys * (uint64_t)vh);
-    if (!ypa) {
-        return 0;
-    }
-
-    out->y       = (const volatile uint8_t *)(uintptr_t)ypa;
-    out->w       = vw;
-    out->h       = vh;
-    out->ystride = ys;
-    return 1;
-}
-
-/* Acquire active Display Unit OSD YUVA422 surface on the specified display unit */
-static int fc_acquire_osd(uint64_t base, uint32_t req_w, uint32_t req_h, fc_osd_plane_t *out) {
-    if ((fc_disp_rd(base, DISP_R_OSD_CTRL) & 3u) != 3u) {
-        return 0;
-    }
-    if ((fc_disp_rd(base, DISP_R_OSD_FORMAT) & 7u) != 6u) {
-        return 0;
-    }
-    if ((fc_disp_rd(base, DISP_R_OSD_ROIEN) & 1u) == 0u) {
-        return 0;
-    }
-
-    uint32_t cstride = fc_disp_rd(base, DISP_R_OSD_STRIDE) & 0xFFFFu;
-    uint32_t astride = fc_disp_rd(base, DISP_R_OSD_ASTRIDE) & 0xFFFFu;
-    if ((cstride & 3u) != 0u || cstride < 128u || astride < 64u) {
-        return 0;
-    }
-
-    uint32_t max_w = cstride >> 1u;
-    if (max_w > astride) {
-        max_w = astride;
-    }
-    uint32_t w = (req_w < max_w) ? req_w : max_w;
-    uint32_t h = req_h;
-    w &= ~1u;
-    h &= ~1u;
-    if (w < 64u || h < 64u || h > 2048u) {
-        return 0;
-    }
-
-    uint64_t cbus = (uint64_t)fc_disp_rd(base, DISP_R_OSD_ADDR0_LO) |
-                    ((uint64_t)(fc_disp_rd(base, DISP_R_OSD_ADDR0_HI) & 0xFu) << 32u);
-    uint64_t abus = (uint64_t)fc_disp_rd(base, DISP_R_OSD_ALPHA_LO) |
-                    ((uint64_t)(fc_disp_rd(base, DISP_R_OSD_ALPHA_HI) & 0xFu) << 32u);
-
-    uint64_t cpa = fc_bus_to_dram(cbus, (uint64_t)cstride * (uint64_t)h);
-    uint64_t apa = fc_bus_to_dram(abus, (uint64_t)astride * (uint64_t)h);
-    if (!cpa || !apa || (cpa & 3ULL) != 0ULL) {
-        return 0;
-    }
-
-    out->color   = (volatile uint8_t *)(uintptr_t)cpa;
-    out->alpha   = (volatile uint8_t *)(uintptr_t)apa;
-    out->w       = w;
-    out->h       = h;
-    out->cstride = cstride;
-    out->astride = astride;
-    return 1;
-}
-
-/* Layer 2 cleanup: erase ONLY our sentinel alpha 0xD0 pixels back to 0x00 */
-static void fc_clear_sentinel(const fc_osd_plane_t *osd, uint32_t w, uint32_t h) {
-    uint32_t any_dirty = 0u;
-    for (uint32_t y = 0u; y < h; y++) {
-        volatile uint8_t *arow = osd->alpha + (uint64_t)y * osd->astride;
-        uint32_t row_dirty = 0u;
-        for (uint32_t x = 0u; x < w; x++) {
-            if (arow[x] == Z52_FC_ALPHA) {
-                arow[x] = 0u;
-                row_dirty = 1u;
-            }
-        }
-        if (row_dirty) {
-            fc_dcache_clean_lines(arow, (uint64_t)w);
-            any_dirty = 1u;
-        }
-    }
-    if (any_dirty) {
-        __asm__ volatile("dsb ish" ::: "memory");
-    } else {
-        __asm__ volatile("dmb ishst" ::: "memory");
-    }
-}
-
-static void fc_clear_active_osd(volatile z52_false_color_state_t *st) {
-    uint32_t cw = (st->last_w >= 64u && st->last_w <= 2048u) ? st->last_w : 1024u;
-    uint32_t ch = (st->last_h >= 64u && st->last_h <= 2048u) ? st->last_h : 682u;
-    uint64_t first  = (st->active_disp == 0u) ? FW_DISP0_BASE : FW_DISP1_BASE;
-    uint64_t second = (st->active_disp == 0u) ? FW_DISP1_BASE : FW_DISP0_BASE;
-    fc_osd_plane_t osd;
-
-    if (fc_acquire_osd(first, cw, ch, &osd) || fc_acquire_osd(second, cw, ch, &osd)) {
-        fc_clear_sentinel(&osd, osd.w, osd.h);
-        st->clear_count++;
-    }
-    st->overlay_dirty = 0u;
-}
-
-/* Layer 3: 4x4 center OSD alpha coverage check (>= 0xF0 hits >= 6 => menu open) */
-static uint32_t fc_count_center_menu_hits(const fc_osd_plane_t *osd, uint32_t w, uint32_t h) {
-    static const uint32_t k_x_num[4] = { 200u, 408u, 616u, 824u };
-    static const uint32_t k_y_num[4] = { 140u, 273u, 406u, 539u };
-    uint32_t hits = 0u;
-
-    for (uint32_t r = 0u; r < 4u; r++) {
-        uint32_t sy = (h * k_y_num[r]) / 682u;
-        if (sy >= h) {
-            sy = h - 1u;
-        }
-        const volatile uint8_t *arow = osd->alpha + (uint64_t)sy * osd->astride;
-        for (uint32_t c = 0u; c < 4u; c++) {
-            uint32_t sx = (w * k_x_num[c]) / 1024u;
-            if (sx >= w) {
-                sx = w - 1u;
-            }
-            if (arow[sx] >= Z52_FC_MENU_ALPHA_MIN) {
-                hits++;
-            }
-        }
-    }
-    return hits;
-}
-
-/* Layer 2 render: 2x2 downsampled False Color, never touching native HUD pixels */
-static void fc_render_2x2(
-    const fc_lv_plane_t  *lv,
-    const fc_osd_plane_t *osd,
-    uint32_t w,
-    uint32_t h,
-    const uint32_t *lut) {
-    /* Invalidate D-cache on DMA-written LiveView NV12 even luma rows before CPU reads */
-    for (uint32_t y = 0u; y + 1u < h; y += 2u) {
-        fc_dcache_inv_lines(lv->y + (uint64_t)y * lv->ystride, (uint64_t)w);
-    }
-    __asm__ volatile("dsb ish" ::: "memory");
-
-    for (uint32_t y = 0u; y + 1u < h; y += 2u) {
-        const volatile uint8_t *yrow = lv->y + (uint64_t)y * lv->ystride;
-        volatile uint32_t *crow0 = (volatile uint32_t *)(osd->color + (uint64_t)y * osd->cstride);
-        volatile uint32_t *crow1 = (volatile uint32_t *)(osd->color + (uint64_t)(y + 1u) * osd->cstride);
-        volatile uint8_t  *arow0 = osd->alpha + (uint64_t)y * osd->astride;
-        volatile uint8_t  *arow1 = osd->alpha + (uint64_t)(y + 1u) * osd->astride;
-
-        for (uint32_t x = 0u; x + 1u < w; x += 2u) {
-            uint32_t yuv422 = lut[yrow[x]];
-            uint32_t pair_i = x >> 1u;
-
-            uint8_t a00 = arow0[x];
-            uint8_t a01 = arow0[x + 1u];
-            if ((a00 == 0u || a00 == Z52_FC_ALPHA) && (a01 == 0u || a01 == Z52_FC_ALPHA)) {
-                crow0[pair_i] = yuv422;
-                arow0[x]      = Z52_FC_ALPHA;
-                arow0[x + 1u] = Z52_FC_ALPHA;
-            } else {
-                if (a00 == Z52_FC_ALPHA) arow0[x]      = 0u;
-                if (a01 == Z52_FC_ALPHA) arow0[x + 1u] = 0u;
-            }
-
-            uint8_t a10 = arow1[x];
-            uint8_t a11 = arow1[x + 1u];
-            if ((a10 == 0u || a10 == Z52_FC_ALPHA) && (a11 == 0u || a11 == Z52_FC_ALPHA)) {
-                crow1[pair_i] = yuv422;
-                arow1[x]      = Z52_FC_ALPHA;
-                arow1[x + 1u] = Z52_FC_ALPHA;
-            } else {
-                if (a10 == Z52_FC_ALPHA) arow1[x]      = 0u;
-                if (a11 == Z52_FC_ALPHA) arow1[x + 1u] = 0u;
-            }
-        }
-    }
-
-    /* Clean OSD color (YUVA422 = 2 B/px) & alpha (1 B/px) planes to PoC for Display Unit DMA */
-    uint64_t cbytes = (uint64_t)w * 2ULL;
-    uint64_t abytes = (uint64_t)w;
-    for (uint32_t y = 0u; y + 1u < h; y += 2u) {
-        fc_dcache_clean_lines(osd->color + (uint64_t)y * osd->cstride, cbytes);
-        fc_dcache_clean_lines(osd->color + (uint64_t)(y + 1u) * osd->cstride, cbytes);
-        fc_dcache_clean_lines(osd->alpha + (uint64_t)y * osd->astride, abytes);
-        fc_dcache_clean_lines(osd->alpha + (uint64_t)(y + 1u) * osd->astride, abytes);
-    }
-    __asm__ volatile("dsb ish" ::: "memory");
-}
-
 void z52_false_color_tick(void) {
     volatile z52_false_color_state_t *st = z52_false_color_state();
     fc_init_if_needed(st);
@@ -430,73 +161,42 @@ void z52_false_color_tick(void) {
         }
     }
 
-    if (target == Z52_FC_MODE_OFF) {
-        st->menu_paused = 0u;
-        if (st->overlay_dirty) {
-            fc_clear_active_osd(st);
-        }
-        return;
-    }
+    /* False Color (Custom Setting g: Video) is strictly gated to Video mode + active LiveView.
+     * Actual pixel grading executes frame-synchronously inside runtime/z52_lv_pipe.c on NV12. */
+    uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
+    uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
+    volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
 
-    uint32_t cnt = st->tick_counter + 1u;
-    if (cnt < Z52_FC_TICK_DIV) {
-        st->tick_counter = cnt;
-        return;
-    }
-    st->tick_counter = 0u;
-
-    /* Layer 1: LiveView Direct Input active gate (DISP1 rear LCD, fallback DISP0 EVF) */
-    fc_lv_plane_t lv;
-    uint32_t disp_id   = 1u;
-    uint64_t disp_base = FW_DISP1_BASE;
-    if (!fc_acquire_liveview(FW_DISP1_BASE, &lv)) {
-        if (!fc_acquire_liveview(FW_DISP0_BASE, &lv)) {
-            st->active_disp = 0xFFFFFFFFu;
-            if (st->overlay_dirty) {
-                fc_clear_active_osd(st);
-            }
-            return;
-        }
-        disp_id   = 0u;
-        disp_base = FW_DISP0_BASE;
-    }
-    st->active_disp = disp_id;
-
-    fc_osd_plane_t osd;
-    if (!fc_acquire_osd(disp_base, lv.w, lv.h, &osd)) {
-        return;
-    }
-
-    uint32_t w = (lv.w < osd.w ? lv.w : osd.w) & ~1u;
-    uint32_t h = (lv.h < osd.h ? lv.h : osd.h) & ~1u;
-    if (w < 64u || h < 64u) {
-        return;
-    }
-
-    /* Layer 3: 4x4 center OSD alpha coverage check */
-    uint32_t hits = fc_count_center_menu_hits(&osd, w, h);
-    st->menu_hits = hits;
-    if (hits >= Z52_FC_MENU_HIT_THRESH) {
-        st->menu_paused = 1u;
-        if (st->overlay_dirty) {
-            fc_clear_sentinel(&osd, w, h);
-            st->overlay_dirty = 0u;
+    if (target == Z52_FC_MODE_OFF || shoot_mode != 1u || disp_state > 1u) {
+        if (lv->fc_lut_va != 0ULL) {
+            lv->fc_lut_va = 0ULL;
+            lv->lut_gen++;
             st->clear_count++;
         }
+        z52_core_ram()->osd.active_mask &= ~Z52_OSD_OWNER_FC;
+        st->menu_paused   = 0u;
+        st->overlay_dirty = 0u;
         return;
     }
-    st->menu_paused = 0u;
 
-    /* Layer 2: 2x2 downsampled render with sentinel alpha 0xD0 */
     const uint32_t *lut = (target == Z52_FC_MODE_ARRI)
         ? k_z52_fc_lut_arri
         : k_z52_fc_lut_smallhd;
 
-    fc_render_2x2(&lv, &osd, w, h, lut);
-    st->last_w        = w;
-    st->last_h        = h;
+    uint64_t lut_va = (uint64_t)(uintptr_t)lut;
+    if (lv->fc_lut_va != lut_va) {
+        lv->fc_lut_va = lut_va;
+        lv->lut_gen++;
+    }
+    z52_core_ram()->osd.active_mask |= Z52_OSD_OWNER_FC;
+    st->menu_paused   = 0u;
     st->overlay_dirty = 1u;
-    st->active_frames++;
+    st->active_disp   = 1u;
+    st->active_frames = lv->fc_frames;
+    if (lv->last_w != 0u && lv->last_h != 0u) {
+        st->last_w = lv->last_w;
+        st->last_h = lv->last_h;
+    }
 }
 
 /* ---- Native Video Recording Menu callbacks (registered via MenuItemSpec) ---- */
@@ -528,7 +228,5 @@ void z52_false_color_menu_pick(uint32_t mode) {
     }
     z52_persist_set_field(Z52_PERSIST_FC_SHIFT, Z52_PERSIST_FC_MASK, mode);
     st->persist_saves++;
-    if (mode == Z52_FC_MODE_OFF) {
-        z52_false_color_tick();
-    }
+    z52_false_color_tick();
 }

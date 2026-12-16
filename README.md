@@ -38,7 +38,7 @@ Z52_CUSTOM_FIRMWARE/
 │   ├── display/false_color/       # 实时取景伪色监看（ARRI IRE / SmallHD IRE，自定义设定 g 区原生接入）
 │   ├── photo/photo_lut/           # 8 槽位真 .cube/.ZLUT 3D 照片 LUT（LiveView 预览 + JPEG 编码前原位烘焙）
 │   └── audio/shutter_sound/       # 自定义电子快门音（Leica M / Mech DSLR / Film Click，设定->照相机声音）
-├── tests/                         # 宿主机单元测试（63/63，覆盖工具链 + 全部功能模块）
+├── tests/                         # 宿主机单元测试（64/64，覆盖工具链 + 全部功能模块）
 ├── tools/                         # selftest / z52_ctl / prepare_wav / cube2zlut / color_eval / make_sensor_raw
 ├── qemu/                          # QEMU 仿真启动与配置脚本
 ├── docs/                          # 架构设计、固件原理、UI 逆向与测试避坑文档
@@ -60,21 +60,23 @@ Z52_CUSTOM_FIRMWARE/
 ### 2.1 四大原生菜单域分区（独立叶级子页，零串台、零乱码）
 
 - **照片拍摄菜单 (`0x01A` → 子页 `0x0BC`，绿色相机图标)**：
-  - `Photo 3D LUT`：`OFF` + **Slots 1..8**（Slots 1..3 默认内置可覆盖回退 `Cine Teal / Kodak Warm / B&W High`，放置 `LUT01..03.ZLUT` 即完整覆盖 LUT 与菜单名；Slots 4..8 为空透传，导入 `LUT04..08.ZLUT` 后立即生效；支持 EVF/LCD 实时预览 + 静态 JPEG 编码前原位烘焙；SNOR Word 2 断电记忆）。
+  - `Photo 3D LUT`：`OFF` + **Slots 1..8**（Slots 1..3 默认内置可覆盖回退 `Cine Teal / Kodak Warm / B&W High`，放置 `LUT01..03.ZLUT` 即完整覆盖 LUT 与菜单名；Slots 4..8 为空透传，导入 `LUT04..08.ZLUT` 后立即生效；LiveView 走原生 NV12/NV16 帧提交管线 + 32 KB L1D 快查表，零 OSD 冲突；静态拍照走 JPEG 编码前 17³ 完整三线性原位烘焙；SNOR Word 2 断电记忆）。
 - **视频录制菜单 (`0x105` → 子页 `0x114` 与原生 `0x111`/`0x113`，绿色摄像机图标)**：
   - `视频文件类型` (`0x111` 原生扩展)：新增 `N-RAW 12-bit 3:2 (NEV)`（与原厂 16:9 共用原生 N-RAW 管线与 `0x112` 色调模式）。
-  - `Log settings` (`0x114`)：`N-Log / S-Log3 / Log3G10`（同步切换 ISP 管线、LCD/EVF View Assist 与 NCTG 元数据）。
+  - `Log settings` (`0x114`)：`N-Log / S-Log3 / Log3G10`（同步切换 ISP 管线、LCD/EVF `IX=0` & `IX=1` 双槽位 View Assist 与 NCTG 元数据）。
   - `画面尺寸/帧频` (`0x113` 原生扩展)：在 N-RAW 下原生展示 FX `6K 30p/25p/24p` 与 `4K 30p/25p/24p`（16:9 显示 `6048x3402` / `4032x2268`，3:2 显示 `6048x4032` / `4032x2688`）。
-  - `Video quality (N-RAW)` (`0x114`)：`Normal (1.5 bpp) / Basic (1.0) / Low (0.8) / Fine (2.0)`，配合 TENC 系数表与 16 项 `before+after` 码率/几何挂钩及 NCTG 宽高/裁切元数据处理。
-  - `Video Log LUT` (`0x114`)：`OFF` + **Slot 1 内置 `1: Rec.709`** + **Slots 2..8 全部用户自定义导入**（`LUT02..08.ZLUT`，仅监看预览不烘焙进录制视频，按 Video+Log 自动门控避让内置 View Assist，SNOR Word 2 断电记忆）。
+  - `Video quality (N-RAW)` (`0x114`)：`Normal (1.5 bpp) / Basic (1.0) / Low (0.8) / Fine (2.0)`，配合 TENC 系数表、`.data` `og_sync` 尺寸表、29 项码率/几何/计划挂钩及 NCTG 宽高/裁切元数据处理。
+  - `Video Log LUT` (`0x114`)：`OFF` + **Slot 1 内置 `1: Rec.709`**（按当前 `Log settings` 自动适配 N-Log / ACES 1.3 色域压缩 S-Log3 / Log3G10 三套表）+ **Slots 2..8 全部用户自定义导入**（`LUT02..08.ZLUT`，Log 与 SDR 视频模式均可用，仅监看预览不烘焙进录制视频，走原生 NV12 管线并自动关闭 `g14` View Assist 防止双重叠加，SNOR Word 2 断电记忆）。
 - **自定义设定菜单 `g 视频` (`0x18A` → 子页 `0x23F`，铅笔图标)**：
-  - `False color`（位于 `g12 条纹图案` 正下方，复用原厂隐藏 `g` 类占位行 `0x344E` 保留原生 `g 视频` 顶栏）：`OFF / ARRI IRE / SmallHD`（实时取景伪色监看，自动避让原生 HUD 与菜单，带 D-cache 维护）。
+  - `False color`（位于 `g12 条纹图案` 正下方，复用原厂隐藏 `g` 类占位行 `0x344E` 保留原生 `g 视频` 顶栏）：`OFF / ARRI IRE / SmallHD`（走原生 NV12/NV16 帧提交管线实时伪色监看，零 Format 6 OSD 冲突，优先级高于 Video Log LUT）。
 - **设定菜单 → 照相机声音 (`0x2D5` → 子页 `0x2D7`，橙色扳手图标)**：
   - `Shutter sound`：`Stock / Leica M / Mech DSLR / Film Click`（不影响原厂 `固件版本`；支持音频管理器晚启动后的按槽懒备份与完整性自愈）。
+- **设定菜单 → 固件版本 (`0x2ED`)**：
+  - 底部第 4 行（`完成` 按钮正上方，左对齐 `[C]` 下方，完全不占用右上镜头 `[LF]` 与中间配件固件位）自动显示当前固件与补丁状态：纯加载器显示 `[WL] Loader v1 (No Patch)` / `(WL.SKIP)` / 错误码，加载补丁后显示 `[WL] Loader v1 + Patch OK (6T/32H)`，一体化静态固件显示 `[CF] Z52 CFW Full (8F)`；进入官方 SD 升级确认画面时自动隐藏以保持原厂界面完整。
 
 ### 2.2 刷一次加载器与 SD 卡目录约定 (`SD:/Z52/`)
 
-只需刷一次 `build/loader/eg2270_loader.bi`（~16.7 KB 常驻加载器，含 `.rodata` 强绑定 `loader_id` 防错配校验）；之后增删或升级功能仅需替换 SD 卡上的 `Z52/WL.PATCH`（ABI v1 不变无需重刷）：
+只需刷一次 `build/loader/eg2270_loader.bi`（~18.6 KB 常驻加载器，含 18 个 ROM 跳板槽位、固件版本页底部状态标识及 `.rodata` 强绑定 `loader_id = 0x1867c68e` 防错配校验）；之后在 18 槽范围内增删或升级功能仅需替换 SD 卡上的 `Z52/WL.PATCH`（**注：若此前刷的是旧版 10 槽加载器，本次升级需先重刷一次新版 18 槽 `eg2270_loader.bi`**）：
 
 ```text
 SD 卡根目录 (A:\ 或 B:\)
@@ -94,11 +96,12 @@ SD 卡根目录 (A:\ 或 B:\)
 ### 2.3 验证状态说明
 
 - **已在 QEMU 完整实测通过**：
-  - `tools/selftest.py` 全量通过（**63/63** 宿主机单元测试 + AArch64 编译链接 + 重打包独立校验 + 全 4 预设 dry-run）；
+  - `tools/selftest.py` 全量通过（**64/64** 宿主机单元测试 + AArch64 编译链接 + 重打包独立校验 + 全 4 预设 dry-run）；
   - Flash-Once 加载器 5 重安全门控（`NO_FILE` / `BAD_CRC` / `BAD_ID` / `WL.SKIP` / `OK`）与 `eg2270_loader.bi + WL.PATCH`、`eg2270_full.bi` 双构建形态实机启动；
   - 8 槽 Photo 3D LUT 与 8 槽 Video Log LUT 通过 `QSD2` 虚拟文件系统加载 15 份 `.ZLUT v2`（含自定义名称、CRC32 拒收损坏文件、8 槽全部 LiveView 实时调色像素差异两两可区分、OFF 哨兵像素清零、SNOR Word 2 断电持久与重启重同步、空槽安全透传）；
   - Photo 3D LUT 静态 JPEG 编码前挂钩在客体 RX BL 站位与加载器跳板已验证接线，NV16 烘焙与连续同 PA 去重复位已通过宿主机 C 行为测试验证（注：`qemu-z63` `z9lab` 的硬件 JPEG 寄存器 `0x15E20410..0x15E20434` 为只写模型）；
-  - N-RAW OpenGate `0x111` 3:2 + `0x113` 6K/4K 菜单、TENC 系数表、`4032x2688` / `6048x4032` 维度与 NCTG 替换；False Color `0x18A` 与实时 OSD 渲染；Shutter Sound `0x2D5 -> 0x2D7` 切换。
+  - Photo 3D LUT（20 FPS）、False Color（14 FPS）与 Video Log LUT 均已验证运行在原生 NV12 帧提交管线（`osd_sentinels = 0`）；Multi-Log View Assist（`IX=0 == IX=1`）及 ACES 1.3 色域压缩 Slot 1 LUT 在 N-Log / S-Log3 / Log3G10 下 SMPTE 7 彩条全部准确无死黑；
+  - N-RAW OpenGate 4K 3:2 / 6K 3:2 与原厂 N-RAW 16:9 经副 ISP1 + `D980 6064×4040` 全传感器读出进入 LiveView，0 报错停止、0 相机错误日志；Shutter Sound `0x2D5 -> 0x2D7` 切换。
 - **需实机插卡最终确认**：由于当前 `qemu-z63` 虚拟 SD 槽为空槽桩，物理 SD 卡读写与硬件 JPEG 编码器实拍成片、真实录像 `NEV` 文件写入及真机 `SNOR_USER 0x54` 音频槽位映射需在实机上做最终确认。
 
 ---
@@ -111,7 +114,7 @@ SD 卡根目录 (A:\ 或 B:\)
 # 列出所有功能模块（按领域标注）与预设组合
 python3 patch.py --list
 
-# 全套 5 阶段自检（63 项单元测试 + AArch64 链接 + 加密重打包校验 + 全预设 dry-run）
+# 全套 5 阶段自检（64 项单元测试 + AArch64 链接 + 加密重打包校验 + 全预设 dry-run）
 python3 tools/selftest.py
 
 # 构建完整一体化固件（产物位于 build/full/）
@@ -143,29 +146,97 @@ python3 tools/cube2zlut.py --gen-test-pack /tmp/z52_zlut_qa
 python3 tools/cube2zlut.py --gen-builtin
 ```
 
-### 3.3 QEMU 仿真与实时控制
+### 3.3 QEMU 仿真启动流程（一体化固件 & Loader + `WL.PATCH` 动态加载）
+
+#### A. 一体化固件直接启动（最快捷）
 
 ```bash
-# 1. 生成 24 色卡传感器输入并启动 full 固件
+# 1. 生成 24 色卡传感器输入并启动 full 固件（交互 GUI 窗口）
 python3 tools/make_sensor_raw.py --chart colorchecker -o build/colorchecker.raw
 ./qemu/run_z52.sh --fw build/full/eg2270_full.bi --raw build/colorchecker.raw --color-pipe auto
 
-# 2. 无头启动 + 唤醒 HUD + 导出截图
+# 2. 无头启动 + 唤醒 HUD + 导出截图（如需恢复出厂设置可加 --reset-settings）
 ./qemu/run_z52.sh --fw build/full/eg2270_full.bi --headless --wake-hud --timeout 40 --out-png /tmp/z52_hud.png
+```
 
-# 3. 运行时观测、QSD2 虚拟 SD 投递与控制（自动读取 build/full 或 build/sd_card 的 manifest）
+#### B. 刷一次加载器 (`eg2270_loader.bi`) + 动态补丁 (`WL.PATCH`) 启动流程
+
+因为当前 `qemu-z63` 虚拟 SD 卡槽为空槽桩，仿真测试加载器时通过 **GDB Stub (`-s`, TCP `:1234`) + QMP 邮箱 (`QSD1` / `QSD2`)** 向客体注入 `WL.PATCH` 与 `.ZLUT v2` 文件：
+
+```bash
+# 步骤 1：构建常驻加载器与动态补丁（Loader ABI 未变时仅需执行第二条）
+python3 patch.py --build-loader --out-dir build/loader
+python3 patch.py --build-patch --preset full \
+  --loader-manifest build/loader/loader_manifest.json \
+  --out-dir build/sd_card
+
+# 步骤 2（终端 1）：用加载器固件启动 QEMU（自动开启 QMP 与 -s GDB stub）
+./qemu/run_z52.sh --fw build/loader/eg2270_loader.bi \
+  --raw build/colorchecker.raw --color-pipe auto --reset-settings -s
+# （无头自动化测试可再加 --headless --timeout 120）
+
+# 步骤 3（终端 2）：等窗口出现 LiveView 后，注入 WL.PATCH 并确认加载成功
+python3 tools/z52_ctl.py loader-inject build/sd_card/Z52/WL.PATCH
+python3 tools/z52_ctl.py loader-status
+# 期望输出：loaded=true, last_status=OK (1), tick_count=6, hook_count=32
+
+# 步骤 4（可选）：投递 8 槽 Photo/Video .ZLUT v2 测试包至 QSD2 虚拟 SD（自动热重载）
+python3 tools/cube2zlut.py --gen-test-pack /tmp/z52_zlut_qa
+python3 tools/z52_ctl.py vfs-stage --dir /tmp/z52_zlut_qa
+python3 tools/z52_ctl.py vfs-status
+```
+
+> 提示：`loader-inject`、`vfs-stage` 等通过 GDB 写入内存后，`tools/z52_ctl.py` 会自动经 QMP 补发 `cont` 恢复 vCPU 运行；如在自定义脚本里复用同一个 `qmp.sock`，请遵守单客户端原则（见 [docs/DEV_TESTING_AND_PITFALLS.md](docs/DEV_TESTING_AND_PITFALLS.md)）。
+
+#### C. 运行时观测与 CLI 控制
+
+```bash
 python3 tools/z52_ctl.py status
 python3 tools/z52_ctl.py arm                                      # 激活门控
 python3 tools/z52_ctl.py persist-status                           # 查看 SNOR Word 1 (0x0F0B) & Word 2 (0x0F20)
-python3 tools/z52_ctl.py vfs-stage --dir /tmp/z52_zlut_qa         # 批量写入 QSD2 多文件虚拟 SD
-python3 tools/z52_ctl.py vfs-status                               # 查看 QSD2 目录与 generation
 python3 tools/z52_ctl.py lut-set 4 rescan && python3 tools/z52_ctl.py lut-status
 python3 tools/z52_ctl.py log-lut-set 2 force=1 rescan && python3 tools/z52_ctl.py log-lut-status
 python3 tools/z52_ctl.py fc-set arri && python3 tools/z52_ctl.py fc-status
 python3 tools/z52_ctl.py shutter-set leica && python3 tools/z52_ctl.py shutter-status
 python3 tools/z52_ctl.py nraw-set low 4k3x2 force=1 && python3 tools/z52_ctl.py nraw-status
-python3 tools/z52_ctl.py loader-inject build/sd_card/Z52/WL.PATCH && python3 tools/z52_ctl.py loader-status
 ```
+
+### 3.4 QEMU 目前支持的按键与机身控制
+
+以下映射直接对应 `qemu-z63/hw/arm/nikon-z63-mcukeys.h`（Z5 II 5×6 `GPIOF` 矩阵与 GPIO 接线）：
+
+#### GUI 窗口键盘快捷键
+
+| 键盘按键 | 机身按键 / 功能 | 对应 `mcu-keys` 名称 |
+| --- | --- | --- |
+| `↑` / `↓` / `←` / `→` | 十字方向键（菜单导航） | `up` / `down` / `left` / `right` |
+| `Enter` / 小键盘 `Enter` | `OK` 确认键 | `ok` |
+| `M` | `MENU` 主菜单 | `menu` |
+| `I` | `i` 快捷菜单 | `i` |
+| `D` | `DISP` 显示信息切换 | `disp` |
+| `P` | 回放键 (`Playback`) | `play` |
+| `Backspace` / `Delete` | 删除键 (`Delete`) | `delete` |
+| `V` | **照片 / 视频拨杆切换**（按一次在 `photo` ↔ `video` 间翻转） | `lever=photo` / `lever=video` |
+| `H` | 快门半按 (`RELEASE_HALF`) | `half` |
+| `Space` | 快门全按（自动联动半按 `RELEASE_ON`） | `full` |
+| `R` | 视频录制键 (`REC`) | `movie` |
+| `A` | `AF-ON` 键 | `af-on` |
+| `F1` / `F2` | `Fn1` / `Fn2` 自定义键 | `fn` / `fn2` |
+| `=` / `-` | 放大 (`Zoom In`) / 缩小 (`Zoom Out`) | `zoom-in` / `zoom-out` |
+| `W` / `S` / `Q` / `E` | 副选择器（摇杆）上 / 下 / 左 / 右 | `ss-up` / `ss-down` / `ss-left` / `ss-right` |
+
+#### 仅 QMP / `-machine mcu-keys` 支持的扩展按键与拨盘
+
+通过 QMP `qom-set /machine mcu-keys "<token>"` 或启动参数 `-machine ...,mcu-keys=...` 还可使用：
+
+| Token | 功能说明 |
+| --- | --- |
+| `iso` / `exp-comp` / `picture-ctrl` / `release-mode` / `ss-center` | ISO 键 / 曝光补偿键 / 优化校准键 / 释放模式键 / 摇杆中键 |
+| `dial-main=+N` / `dial-main=-N`（`N = 1..127`） | 主指令拨盘顺/逆时针转动 `N` 格 |
+| `dial-sub=+N` / `dial-sub=-N`（`N = 1..127`） | 副指令拨盘顺/逆时针转动 `N` 格 |
+| `mode=AUTO\|P\|S\|A\|M\|U1\|U2\|U3` | 拍摄模式转盘档位（也支持 `mode=<0..4095>` 原始分压值） |
+| `lever=photo\|video` | 显式设置照片 / 视频模式拨杆 |
+| `power=on\|off` | 电源开关 |
 
 ---
 

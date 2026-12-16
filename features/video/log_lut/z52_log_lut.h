@@ -3,24 +3,23 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "z52_disp_va_addrs.h"
 #include "z52_ram.h"
 #include "z52_lut_io.h"
 
 /*
- * ZR-Style 8-Slot Customizable Video Log Monitor LUT (strictly monitoring-only).
+ * ZR-Style 8-Slot Customizable Video Log Monitor LUT (strictly monitoring-only,
+ * 0% CPU via EXPEED 7 Hardware DISP View Assist).
  *
  * Menu options (9 total):
  *   0: OFF
- *   1: 1: Rec.709       (built-in 17^3 YCbCr->YCbCr table in tables/slot1_rec709.h)
+ *   1: 1: Rec.709       (EXPEED 7 HW View Assist: exact stock N-Log / Multi-Log S-Log3 / Log3G10)
  *   2..8: 2..8: <name>  (user-importable from SD Z52/LUTS/VIDEO/LUT02..08.ZLUT
- *                        or QEMU QSD2 VFS via runtime/z52_lut_io.h; default "2: Empty".."8: Empty")
+ *                        or QEMU QSD2 VFS via runtime/z52_lut_io.h; default "2: Empty".."8: Empty",
+ *                        fitted ONCE on load/select into EXPEED 7 Curve A + 3x3 + Curve B!)
  *
- * Reads active LiveView NV12 Y+UV from DISP1 (LCD) or DISP0 (EVF) when in Video
- * Log mode (or force_preview == 1 in QEMU), applies 17^3 trilinear evaluation
- * onto the matching Display Unit's YUVA422 OSD with sentinel alpha 0xD2,
- * performs Cortex-A53 D-cache maintenance, and pauses/clears automatically on
- * menu open, playback, OFF, empty slot, or photo/non-Log exit.
- * Never modifies recorded video frames or Nikon HUD (alpha 0xFF).
+ * Runs at 0% CPU, 60 FPS, 10-bit hardware precision on both LCD & EVF with zero
+ * flicker and zero OSD/HUD conflict. Never modifies recorded video frames.
  */
 
 #define Z52_LOG_LUT_MAGIC       0x5A353256u /* "Z52V" */
@@ -35,36 +34,31 @@
 /* Periodic tick runs at ~140 Hz in LiveView -> divider 14 yields ~10 Hz steady-state */
 #define Z52_LOG_LUT_TICK_DIV    14u
 
-/* Verified Z5 II C1.20 per-codec tone mode & g14 View Assist RAM addresses */
-#ifndef Z52_TONE_H265_MP4_VA
-#define Z52_TONE_H265_MP4_VA    0x0A03EA243CULL /* item 0x0f3d (u32): 0=SDR, 1=HLG, 2=N-Log */
-#endif
-#ifndef Z52_TONE_H265_MOV_VA
-#define Z52_TONE_H265_MOV_VA    0x0A03EA2440ULL /* item 0x0f3e (u32): 0=SDR, 1=HLG, 2=N-Log */
-#endif
-#ifndef Z52_TONE_NRAW_VA
-#define Z52_TONE_NRAW_VA        0x0A03EA2588ULL /* item 0x0f4c (u32): 0=SDR, 1=HLG, 2=N-Log */
-#endif
-#ifndef Z52_TONE_RAW2_VA
-#define Z52_TONE_RAW2_VA        0x0A03EA258CULL /* item 0x0f4d (u32): 0=SDR, 1=HLG, 2=N-Log */
-#endif
-#ifndef Z52_VA_G14_ITEM_VA
-#define Z52_VA_G14_ITEM_VA      0x0A03EA4F14ULL /* item 0x18c6 (u8): g14 View Assist (0=OFF, 1=ON) */
-#endif
-#define Z52_TONE_MODE_NLOG      2u
+/* Aliases to Layer-1 target constants (firmware/z52_c120/z52_disp_va_addrs.h) */
+#define Z52_TONE_H265_MP4_VA    FW_TONE_H265_MP4_VA
+#define Z52_TONE_H265_MOV_VA    FW_TONE_H265_MOV_VA
+#define Z52_TONE_NRAW_VA        FW_TONE_NRAW_VA
+#define Z52_TONE_RAW2_VA        FW_TONE_RAW2_VA
+#define Z52_VA_G14_ITEM_VA      FW_VA_G14_ITEM_VA
+#define Z52_TONE_MODE_NLOG      FW_TONE_MODE_NLOG
+
+#define Z52_LOG_LUT_HW_VA_NONE      0u
+#define Z52_LOG_LUT_HW_VA_M1_SLOT1  1u
+#define Z52_LOG_LUT_HW_VA_M1_CUSTOM 2u
+#define Z52_LOG_LUT_HW_VA_M0_CUSTOM 3u
 
 typedef struct z52_log_lut_state {
     uint32_t magic;                                                   /* +0x00: Z52_LOG_LUT_MAGIC ("Z52V") */
     uint32_t version;                                                 /* +0x04: Z52_LOG_LUT_VERSION (2) */
     uint32_t mode;                                                    /* +0x08: 0=OFF, 1=Rec.709, 2..8=User Slot */
-    uint32_t lv_frames;                                               /* +0x0C: rendered LiveView monitor frames */
+    uint32_t lv_frames;                                               /* +0x0C: always 0 (0% CPU HW View Assist) */
     uint32_t sd_slot_loaded;                                          /* +0x10: 1 if any user slot 2..8 imported */
     uint32_t last_w;                                                  /* +0x14: last LiveView render width */
     uint32_t last_h;                                                  /* +0x18: last LiveView render height */
-    uint32_t menu_paused;                                             /* +0x1C: 1 while Nikon menu is open */
+    uint32_t menu_paused;                                             /* +0x1C: 1 while paused (e.g. False Color) */
     uint32_t force_preview;                                           /* +0x20: QEMU/host override (default 0) */
-    uint32_t osd_painted;                                             /* +0x24: 1 if 0xD2 pixels currently on OSD */
-    uint32_t tick_div;                                                /* +0x28: frame throttle divider (~10 Hz) */
+    uint32_t osd_painted;                                             /* +0x24: 1 while HW View Assist active */
+    uint32_t tick_div;                                                /* +0x28: legacy field (0 in HW VA) */
     uint32_t sd_probe_done;                                           /* +0x2C: mirrors scan_done (legacy ctl field) */
     uint64_t sd_lut_va;                                               /* +0x30: active LUT table VA (0 if OFF/empty) */
     uint32_t persist_loaded;                                          /* +0x38: 1 once SNOR Word 2 mode synced */
@@ -81,7 +75,15 @@ typedef struct z52_log_lut_state {
     char     slot_shorts[Z52_LOG_LUT_SLOT_COUNT][Z52_ZLUT_SHORT_MAX]; /* +0x180: dynamic short labels (64 B) */
     uint32_t active_disp;                                             /* +0x1C0: 0=EVF, 1=LCD, 0xFFFFFFFF=none */
     uint32_t last_mode;                                               /* +0x1C4: previous mode (immediate switch) */
-    uint32_t reserved[14];                                            /* +0x1C8..+0x1FF: padded to 512 bytes */
+    uint64_t osd_alpha_ring[3];                                       /* +0x1C8..+0x1DF: legacy (unused in HW VA) */
+    uint32_t last_osd_astride;                                        /* +0x1E0: legacy (unused in HW VA) */
+    uint32_t last_log_curve;                                          /* +0x1E4: active Multi-Log curve (0=N-Log, 1=S-Log3, 2=Log3G10) */
+    uint32_t hw_va_mode;                                              /* +0x1E8: Z52_LOG_LUT_HW_VA_* active state */
+    uint32_t hw_va_slot;                                              /* +0x1EC: slot currently uploaded to HW VA */
+    uint32_t hw_va_crc;                                               /* +0x1F0: CRC32 currently uploaded to HW VA */
+    uint32_t hw_va_uploads;                                           /* +0x1F4: HW VA .data upload/restore count */
+    uint32_t g14_auto_on;                                             /* +0x1F8: 1 if we auto-enabled g14 View Assist */
+    uint32_t fit_count;                                               /* +0x1FC: one-shot .ZLUT->VA fit counter */
 } z52_log_lut_state_t;
 
 _Static_assert(sizeof(z52_log_lut_state_t) == 512u, "z52_log_lut_state_t must be 512 bytes");

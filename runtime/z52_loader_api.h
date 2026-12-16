@@ -30,18 +30,66 @@
 
 #define Z52_WL_FLAG_AUTO_ARM      (1u << 0)
 
-/* Fixed resident trampoline hook slot IDs (must match loader_manifest.json) */
-#define Z52_HOOK_JPEG_KICK_0      0u   /* 0x40C9C89C -> 0x40C0D800 */
-#define Z52_HOOK_JPEG_KICK_1      1u   /* 0x40C9C8E4 -> 0x40C0D800 */
-#define Z52_HOOK_NRAW_RATE_0      2u   /* 0x40D20224 -> 0x40D218C0 */
-#define Z52_HOOK_NRAW_RATE_1      3u   /* 0x40D215EC -> 0x40D218C0 */
-#define Z52_HOOK_NRAW_RATE_2      4u   /* 0x40D21C74 -> 0x40D218C0 */
-#define Z52_HOOK_NRAW_RATE_3      5u   /* 0x40D24468 -> 0x40D218C0 */
-#define Z52_HOOK_OG_ACTIVE_0      6u   /* 0x41034D24 -> 0x4103E994 */
-#define Z52_HOOK_OG_ACTIVE_1      7u   /* 0x41034D4C -> 0x4103E994 */
-#define Z52_HOOK_OG_CODED_0       8u   /* 0x410354FC -> 0x4103E934 */
-#define Z52_HOOK_OG_CODED_1       9u   /* 0x41035700 -> 0x4103E934 */
-#define Z52_HOOK_SLOT_COUNT       10u
+/* Fixed resident trampoline hook slot capacity & active slot IDs (must match loader_manifest.json) */
+#define Z52_LOADER_MAX_SLOTS      64u  /* Reserved slot capacity in z52_loader_ram_t */
+
+#define Z52_HOOK_JPEG_KICK_0      0u   /* 0x40C9C89C -> 0x40C0D800 [bl] */
+#define Z52_HOOK_JPEG_KICK_1      1u   /* 0x40C9C8E4 -> 0x40C0D800 [bl] */
+#define Z52_HOOK_NRAW_RATE_0      2u   /* 0x40D20224 -> 0x40D218C0 [bl] */
+#define Z52_HOOK_NRAW_RATE_1      3u   /* 0x40D215EC -> 0x40D218C0 [bl] */
+#define Z52_HOOK_NRAW_RATE_2      4u   /* 0x40D21C74 -> 0x40D218C0 [bl] */
+#define Z52_HOOK_NRAW_RATE_3      5u   /* 0x40D24468 -> 0x40D218C0 [bl] */
+#define Z52_HOOK_OG_ACTIVE_0      6u   /* 0x41034D24 -> 0x4103E994 [bl] */
+#define Z52_HOOK_OG_ACTIVE_1      7u   /* 0x41034D4C -> 0x4103E994 [bl] */
+#define Z52_HOOK_OG_CODED_0       8u   /* 0x410354FC -> 0x4103E934 [bl] */
+#define Z52_HOOK_OG_CODED_1       9u   /* 0x41035700 -> 0x4103E934 [bl] */
+#define Z52_HOOK_OG_ACTIVE_2      10u  /* 0x4103ECDC -> 0x4103E994 [bl] */
+#define Z52_HOOK_OG_REDUCED_0     11u  /* 0x41034888 -> 0x4103E8C0 [bl] */
+#define Z52_HOOK_OG_REDUCED_1     12u  /* 0x41034AB4 -> 0x4103E8C0 [bl] */
+#define Z52_HOOK_OG_REDUCED_2     13u  /* 0x41035488 -> 0x4103E8C0 [bl] */
+#define Z52_HOOK_OG_REDUCED_3     14u  /* 0x410356F0 -> 0x4103E8C0 [bl] */
+#define Z52_HOOK_OG_REDUCED_4     15u  /* 0x410368B4 -> 0x4103E8C0 [bl] */
+#define Z52_HOOK_OG_PLAN_0        16u  /* 0x4103B3BC -> 0x4103D000 [bl] */
+#define Z52_HOOK_LV_DISP_SUBMIT   17u  /* 0x402D5C28 -> 0x402D9094 [bl] */
+#define Z52_HOOK_OG_PLAN_1        18u  /* 0x4103AEB4 -> 0x4103D000 [b_call] */
+#define Z52_HOOK_OG_PLAN_TYPE_MOV 19u  /* 0x4103BB48 -> 0x4103E540 [b_call] */
+#define Z52_HOOK_OG_DIMS_0        20u  /* 0x4103B314 -> 0x4103B37C [bl] */
+#define Z52_HOOK_OG_DIMS_1        21u  /* 0x4103B414 -> 0x4103B37C [bl] */
+#define Z52_HOOK_OG_DIMS_2        22u  /* 0x4103B49C -> 0x4103B37C [bl] */
+#define Z52_HOOK_OG_DIMS_3        23u  /* 0x4103B524 -> 0x4103B37C [bl] */
+#define Z52_HOOK_OG_DIMS_4        24u  /* 0x4103B5AC -> 0x4103B37C [bl] */
+#define Z52_HOOK_OG_SENS_COPY     25u  /* 0x4108ADC0 -> 0x4124E400 [bl] */
+#define Z52_HOOK_OG_SIZE_6K       26u  /* 0x4103D638 -> 0x4103DB28 [b_tail_regs] */
+#define Z52_HOOK_OG_SIZE_4K       27u  /* 0x4103D6C8 -> 0x4103E070 [b_tail_regs] */
+#define Z52_HOOK_OG_CLS_0         28u  /* 0x41131808 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_1         29u  /* 0x41131C14 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_2         30u  /* 0x411370DC -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_3         31u  /* 0x4113A6D0 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_4         32u  /* 0x4113A7C4 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_5         33u  /* 0x4113A8D0 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_6         34u  /* 0x4113AD1C -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_7         35u  /* 0x41143DFC -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_8         36u  /* 0x4114417C -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_9         37u  /* 0x411443C4 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_10        38u  /* 0x411468D0 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_11        39u  /* 0x41146F0C -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_12        40u  /* 0x411470D4 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_13        41u  /* 0x411472C0 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_14        42u  /* 0x411476F0 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_15        43u  /* 0x41147918 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_CLS_16        44u  /* 0x41147D20 -> 0x41143EEC [bl] */
+#define Z52_HOOK_OG_BUDGET_0      45u  /* 0x40E54C74 -> 0x40E550DC [bl] */
+#define Z52_HOOK_OG_BUDGET_1      46u  /* 0x40E54DE8 -> 0x40E550DC [bl] */
+#define Z52_HOOK_OG_NRAW_HDR_0    47u  /* 0x40E66FD8 -> 0x4107C468 [bl] */
+#define Z52_HOOK_OG_NRAW_HDR_1    48u  /* 0x40E67040 -> 0x4107C468 [bl] */
+#define Z52_HOOK_MIPU_LV_S1_SINGLE 49u /* 0x40E5F74C -> 0x4102B80C [bl] */
+#define Z52_HOOK_MIPU_LV_S1_DUAL   50u /* 0x40E5F724 -> 0x4102B910 [bl] */
+#define Z52_HOOK_MIPU_LV_S2_SINGLE 51u /* 0x40E5F8FC -> 0x4102BCFC [bl] */
+#define Z52_HOOK_MIPU_LV_S2_DUAL   52u /* 0x40E5F8E0 -> 0x4102BE14 [bl] */
+#define Z52_HOOK_SLOT_COUNT       53u
+
+_Static_assert(Z52_HOOK_SLOT_COUNT <= Z52_LOADER_MAX_SLOTS,
+               "Z52_HOOK_SLOT_COUNT exceeds Z52_LOADER_MAX_SLOTS");
 
 #define Z52_HOOK_STAGE_BEFORE     0u
 #define Z52_HOOK_STAGE_AFTER      1u
@@ -91,7 +139,7 @@ typedef struct z52_loader_api {
     uint32_t abi_version;        /* Z52_LOADER_ABI_VERSION (1) */
     uint32_t struct_size;        /* sizeof(z52_loader_api_t) */
     uint32_t loader_id;          /* Resident loader ABI/trampoline ID */
-    uint32_t hook_slot_count;    /* Z52_HOOK_SLOT_COUNT (10) */
+    uint32_t hook_slot_count;    /* Z52_HOOK_SLOT_COUNT (53) */
 
     /* Dynamic registration into resident loader */
     int      (*register_tick)(z52_tick_cb_t fn);

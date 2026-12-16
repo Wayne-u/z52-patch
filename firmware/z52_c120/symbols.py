@@ -8,6 +8,8 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+from .z52_og_addrs import OG_FW_FUNCS, OG_FW_HOOKS
+
 FIRMWARE_DIR = Path(__file__).resolve().parent
 PACKAGE_JSON = FIRMWARE_DIR / "package.json"
 
@@ -34,8 +36,13 @@ STATE_RAM_CODE_VA = 0x40BF0000
 STATE_RAM_VA = 0x0A165F0000
 STATE_RAM_SIZE = 0x10000
 CORE_RAM_SIZE = 0x0100    # 0x0000..0x00FF reserved for runtime core services
-LOADER_RAM_VA = 0x0A165FF000
-LOADER_RAM_SIZE = 0x1000  # Top 4 KB reserved for resident loader z52_loader_ram_t
+ISP_MIPU_RAM_VA = STATE_RAM_VA + 0xD000   # +0xD000..+0xDFFF: 4 KB EXPEED 7 ISP MIPU_LV driver
+ISP_MIPU_RAM_SIZE = 0x1000
+DISP_VA_RAM_VA = STATE_RAM_VA + 0xE000    # +0xE000..+0xEFFF: 4 KB EXPEED 7 DISP View Assist driver
+DISP_VA_RAM_SIZE = 0x1000
+LOADER_RAM_VA = STATE_RAM_VA + 0xF000     # +0xF000..+0xFFFF: 4 KB resident loader z52_loader_ram_t
+LOADER_RAM_SIZE = 0x1000
+FEATURE_RAM_LIMIT_VA = ISP_MIPU_RAM_VA    # Feature arena strictly below +0xD000 driver slots
 
 # Fixed zero-heap 256 KB DRAM LUT pool (linear RW alias of 0x40BA0000..0x40BDFFFF)
 LUT_POOL_VA = 0x0A165A0000
@@ -96,6 +103,10 @@ FW_FUNCS: dict[str, int] = {
     "fw_text_bind":             0x40403228,  # Bind text/slot ID to widget (preserves widget text mode)
     "fw_widget_find":           0x403A71AC,  # Find widget by ID in window widget list
     "fw_widget_show":           0x40402FF0,  # Show/hide widget
+    "fw_widget_set_fg":         0x40403028,  # Set widget foreground color (w, idx, color)
+    "fw_widget_set_bg":         0x40403030,  # Set widget background color (w, idx, color)
+    "fw_fwver_entry":           0x405B07A8,  # Firmware Version page (0x2ED) stock entry handler
+    "fw_fwver_is_update":       0x403F8D2C,  # Query UI flag (0x111: non-zero on SD update confirm)
     "fw_row_enable":            0x403FE3DC,  # Enable/disable menu row widget
     "fw_entry_guard":           0x403B89FC,  # Sub-page entry cursor guard
     "fw_set_cursor":            0x403BA890,  # Set cursor position on menu item
@@ -108,11 +119,19 @@ FW_FUNCS: dict[str, int] = {
     "fw_font_size":             0x403396D4,  # Query native font size for (lang, label_id)
     "fw_font_align":            0x40339798,  # Query native font alignment for (lang, label_id)
 
-    # Hardware JPEG encoder kick & N-RAW OpenGate geometry/bitrate hooks
+    # Hardware JPEG encoder kick, LiveView display submit & N-RAW OpenGate geometry/bitrate hooks
     "fw_jpeg_kick":       0x40C0D800,  # EXPEED 7 HW JPEG encode kick
+    "fw_disp_lv_submit":  0x402D9094,  # LiveView Display Driver NV12/NV16 plane submit
     "fw_nraw_rate_row":   0x40D218C0,  # N-RAW bitrate/geometry table lookup
     "fw_og_active_geom":  0x4103E994,  # Sensor active geometry lookup
     "fw_og_coded_geom":   0x4103E934,  # Coded stream geometry lookup
+    "fw_og_reduced_geom": 0x4103E8C0,  # 4K reduced / sensor readout geometry lookup
+    "fw_og_plan":         0x4103D000,  # Sensor plan record selector (OG_REC6 / OG_REC4)
+    # EXPEED 7 ISP MIPU_LV LiveView-only color parameter builders (zero Still Capture overlap)
+    "fw_mipu_lv_s1_single": 0x4102B80C,  # MIPU_LV Stage-1 single-pipe M1 CMAT builder
+    "fw_mipu_lv_s1_dual":   0x4102B910,  # MIPU_LV Stage-1 dual-pipe M1 CMAT builder
+    "fw_mipu_lv_s2_single": 0x4102BCFC,  # MIPU_LV Stage-2 single-pipe RGB65+CPXS builder
+    "fw_mipu_lv_s2_dual":   0x4102BE14,  # MIPU_LV Stage-2 dual-pipe RGB65+CPXS builder
 
     # SD Card File I/O API (A:\ Slot 1, B:\ Slot 2; IPC wrappers around 0x402E3CD4)
     "fw_fs_open":         0x402E3E94,  # int32_t (path, flags, attr) -> fd >= 0
@@ -137,11 +156,12 @@ FW_FUNCS: dict[str, int] = {
     "fw_sd_is_mounted":      0x40883C50,  # uint32_t (flag, &mounted) -> 0x04320080 on OK
     "fw_sd_slot_is_mounted": 0x40883CEC,  # uint32_t (slot 0|1, flag, &mounted) -> 0x04320080 on OK
 }
+FW_FUNCS.update(OG_FW_FUNCS)
 
 # ---------------------------------------------------------------------------
-# Verified BL call-site hook targets: name -> (call_site_va, orig_callee_va)
+# Verified BL / B call-site hook targets: name -> (call_site_va, orig_callee_va[, kind])
 # ---------------------------------------------------------------------------
-FW_HOOKS: dict[str, tuple[int, int]] = {
+FW_HOOKS: dict[str, tuple[int, int] | tuple[int, int, str]] = {
     "periodic_tick":  (0x41013668, FW_FUNCS["fw_periodic_log"]),
     "boot_batt_temp": (0x40E86A04, FW_FUNCS["fw_set_batt_temp"]),
     "jpeg_kick_0":    (0x40C9C89C, FW_FUNCS["fw_jpeg_kick"]),
@@ -152,14 +172,30 @@ FW_HOOKS: dict[str, tuple[int, int]] = {
     "nraw_rate_3":    (0x40D24468, FW_FUNCS["fw_nraw_rate_row"]),
     "og_active_0":    (0x41034D24, FW_FUNCS["fw_og_active_geom"]),
     "og_active_1":    (0x41034D4C, FW_FUNCS["fw_og_active_geom"]),
+    "og_active_2":    (0x4103ECDC, FW_FUNCS["fw_og_active_geom"]),
     "og_coded_0":     (0x410354FC, FW_FUNCS["fw_og_coded_geom"]),
     "og_coded_1":     (0x41035700, FW_FUNCS["fw_og_coded_geom"]),
+    "og_reduced_0":   (0x41034888, FW_FUNCS["fw_og_reduced_geom"]),
+    "og_reduced_1":   (0x41034AB4, FW_FUNCS["fw_og_reduced_geom"]),
+    "og_reduced_2":   (0x41035488, FW_FUNCS["fw_og_reduced_geom"]),
+    "og_reduced_3":   (0x410356F0, FW_FUNCS["fw_og_reduced_geom"]),
+    "og_reduced_4":   (0x410368B4, FW_FUNCS["fw_og_reduced_geom"]),
+    "og_plan_0":      (0x4103B3BC, FW_FUNCS["fw_og_plan"]),
+    "lv_disp_submit": (0x402D5C28, FW_FUNCS["fw_disp_lv_submit"]),
+    "mipu_lv_s1_single": (0x40E5F74C, FW_FUNCS["fw_mipu_lv_s1_single"]),
+    "mipu_lv_s1_dual":   (0x40E5F724, FW_FUNCS["fw_mipu_lv_s1_dual"]),
+    "mipu_lv_s2_single": (0x40E5F8FC, FW_FUNCS["fw_mipu_lv_s2_single"]),
+    "mipu_lv_s2_dual":   (0x40E5F8E0, FW_FUNCS["fw_mipu_lv_s2_dual"]),
 }
+FW_HOOKS.update(OG_FW_HOOKS)
 
 # ---------------------------------------------------------------------------
 # Verified .data / .rodata / MMIO addresses grouped cleanly
 # ---------------------------------------------------------------------------
 FW_DATA = SimpleNamespace(
+    # Setup menu -> Firmware Version page (0x2ED) handler table .data entry pointer
+    FWVER_ENTRY_PTR_VA=0x0A028F1F50,  # Stock value: fw_fwver_entry (0x405B07A8)
+
     # SNOR-persisted RAM settings words (1-byte-in-4-byte; bits 0..7 stock, 8..31 patch)
     PERSIST_WORD_VA=0x0A03EA2374,   # Item 0x0F0B
     PERSIST_WORD2_VA=0x0A03EA23C8,  # Item 0x0F20 (Photo/Video 8-slot LUT persistence)
@@ -289,12 +325,20 @@ FW_DATA = SimpleNamespace(
     DATA_CPXS_VA=0x0A029CBF20,
     DATA_NODES_VA=0x0A02AD552C,
 
-    # View Assist (.data tables & cache invalidation word)
+    # View Assist (.data tables for IX=0 & IX=1, plus cache invalidation word)
     DATA_VA_MAT_LCD_VA=0x0A02810BA0,
     DATA_VA_MAT_EVF_VA=0x0A02810BB8,
+    DATA_VA_MAT_LCD1_VA=0x0A02810CA8,
+    DATA_VA_MAT_EVF1_VA=0x0A02810CC0,
     DATA_VA_CURB_LCD_VA=0x0A02811938,
     DATA_VA_CURB_EVF_VA=0x0A028119B8,
+    DATA_VA_CURB_LCD1_VA=0x0A02811E38,
+    DATA_VA_CURB_EVF1_VA=0x0A02811EB8,
     VA_CB_WORD_VA=0x0A02F8DFA0,
+    DISP_DRV_DIM_VA=0x0A02F8E13C,
+    DISP_DRV_Y_STRIDE_VA=0x0A02F8E140,
+    DISP_DRV_UV_STRIDE_VA=0x0A02F8E142,
+    DISP_DRV_Y_OFF_VA=0x0A02F8E146,
     DISP_VA_STATE_VA=0x0A02F8E154,
     DISP_VA_MODE_VA=0x0A02F8E158,
     DISP_VA_HDR_VA=0x0A02F8E15C,
@@ -339,6 +383,16 @@ FW_DATA = SimpleNamespace(
     JPEG_KICK_SITE_0=0x40C9C89C,
     JPEG_KICK_SITE_1=0x40C9C8E4,
     JPEG_KICK_FN=0x40C0D800,
+
+    # EXPEED 7 ISP MIPU_LV LiveView-only Color Parameter Builder Hooks
+    MIPU_LV_S1_SINGLE_SITE=0x40E5F74C,
+    MIPU_LV_S1_SINGLE_FN=0x4102B80C,
+    MIPU_LV_S1_DUAL_SITE=0x40E5F724,
+    MIPU_LV_S1_DUAL_FN=0x4102B910,
+    MIPU_LV_S2_SINGLE_SITE=0x40E5F8FC,
+    MIPU_LV_S2_SINGLE_FN=0x4102BCFC,
+    MIPU_LV_S2_DUAL_SITE=0x40E5F8E0,
+    MIPU_LV_S2_DUAL_FN=0x4102BE14,
 
     # EXPEED 7 TENC N-RAW Compression Factor Tables (.data, 9 x u32)
     TENC_FACTOR_TBL0_VA=0x0A02AF52C0,

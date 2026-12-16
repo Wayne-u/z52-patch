@@ -73,15 +73,27 @@
 #define FW_DATA_M2_NLOG_VA        0x0A029CB52EULL /* 9 x int16_t (Q9), row 1 */
 #define FW_DATA_CPXS_VA           0x0A029CBF20ULL /* 32 x 6 x int16_t (Q8) */
 
-/* ---- View Assist display pipeline (.data + cache invalidation word) ---- */
-#define FW_DATA_VA_MAT_LCD_VA     0x0A02810BA0ULL /* 24 B */
-#define FW_DATA_VA_MAT_EVF_VA     0x0A02810BB8ULL /* 24 B */
-#define FW_DATA_VA_CURB_LCD_VA    0x0A02811938ULL /* 128 B */
-#define FW_DATA_VA_CURB_EVF_VA    0x0A028119B8ULL /* 128 B */
+/* ---- View Assist display pipeline (.data IX=0 & IX=1 + cache invalidation word) ---- */
+#define FW_DATA_VA_MAT_LCD_VA     0x0A02810BA0ULL /* 24 B (IX=0 LCD) */
+#define FW_DATA_VA_MAT_EVF_VA     0x0A02810BB8ULL /* 24 B (IX=0 EVF) */
+#define FW_DATA_VA_MAT_LCD1_VA    0x0A02810CA8ULL /* 24 B (IX=1 LCD) */
+#define FW_DATA_VA_MAT_EVF1_VA    0x0A02810CC0ULL /* 24 B (IX=1 EVF) */
+#define FW_DATA_VA_CURB_LCD_VA    0x0A02811938ULL /* 128 B (IX=0 LCD) */
+#define FW_DATA_VA_CURB_EVF_VA    0x0A028119B8ULL /* 128 B (IX=0 EVF) */
+#define FW_DATA_VA_CURB_LCD1_VA   0x0A02811E38ULL /* 128 B (IX=1 LCD) */
+#define FW_DATA_VA_CURB_EVF1_VA   0x0A02811EB8ULL /* 128 B (IX=1 EVF) */
 #define FW_VA_CB_WORD_VA          0x0A02F8DFA0ULL /* Cache byte CB at byte 1 (0x0A02F8DFA1) */
+#define FW_DISP_DRV_DIM_VA        0x0A02F8E13CULL /* u32: w | (h << 16) */
+#define FW_DISP_DRV_Y_STRIDE_VA   0x0A02F8E140ULL /* u16: Y plane byte stride */
+#define FW_DISP_DRV_UV_STRIDE_VA  0x0A02F8E142ULL /* u16: UV plane byte stride */
+#define FW_DISP_DRV_Y_OFF_VA      0x0A02F8E146ULL /* int16_t: Y row offset */
 #define FW_DISP_VA_STATE_VA       0x0A02F8E154ULL
 #define FW_DISP_VA_MODE_VA        0x0A02F8E158ULL
 #define FW_DISP_VA_HDR_VA         0x0A02F8E15CULL
+#define FW_DISP_LV_SUBMIT_SITE    0x402D5C28ULL   /* bl 0x402D9094 (LiveView display submit) */
+#define FW_DISP_LV_SUBMIT_FN      0x402D9094ULL
+#define FW_SHOOT_MODE_VA          0x0A03EB4A24ULL /* item 0x0003 (u32): 0=Photo, 1=Video */
+#define FW_PROP_VIEW_ASSIST_G14   0x040018C6u     /* Custom Setting g14 View Assist */
 
 /* ---- Display Units (EVF=DISP0, LCD=DISP1) MMIO & DRAM bounds ---- */
 #define FW_DISP0_BASE             0x15480000ULL
@@ -109,7 +121,7 @@
 #define FW_JPEG_KICK_SITE_1       0x40C9C8E4ULL
 #define FW_JPEG_KICK_FN           0x40C0D800ULL
 
-/* ---- EXPEED 7 TENC N-RAW Compression Factor Tables (.data, 9 x u32) ---- */
+/* ---- EXPEED 7 TENC N-RAW Compression Factor Tables (.data) ---- */
 #define FW_TENC_FACTOR_TBL0_VA    0x0A02AF52C0ULL
 #define FW_TENC_FACTOR_TBL1_VA    0x0A02AF5310ULL
 #define FW_VIDEO_FILE_TYPE_VA     0x0A03EA2360ULL /* 6 == N-RAW */
@@ -166,6 +178,21 @@ extern void     fw_widget_set_text_mode(void *widget, uint32_t mode, uint32_t id
 extern void     fw_text_bind(void *widget, uint32_t slot);
 extern void    *fw_widget_find(uint32_t id, void *list);
 extern void     fw_widget_show(void *widget, uint32_t on);
+extern void     fw_widget_set_fg(void *widget, uint32_t idx, uint32_t color);
+extern void     fw_widget_set_bg(void *widget, uint32_t idx, uint32_t color);
+extern uint64_t fw_fwver_entry(void *window);
+extern uint32_t fw_fwver_is_update(uint32_t flag_id);
+
+/* Firmware Version page (0x2ED) bottom-row widgets (Row 4, right above Done button;
+ * never collides with top-left [C] 0x1037/0x1038 or top-right [LF] Lens 0x1039/0x103A). */
+#define FW_FWVER_ENTRY_PTR_VA     0x0A028F1F50ULL
+#define FW_FWVER_BADGE_WID        0x0CFEu  /* (143,254)-(183,290): aligned under [C] */
+#define FW_FWVER_TEXT_WID         0x105Cu  /* (236,262)-(652,290): 416px wide status line */
+#define FW_FWVER_STYLE_BADGE      0x0208u  /* Compact white-box badge font */
+#define FW_FWVER_STYLE_TEXT       0x0228u  /* Compact status text font */
+#define FW_FWVER_PROP_UPDATE      0x0111u  /* Non-zero only on SD update confirm screen */
+#define FW_FWVER_COLOR_BLACK      0x00u
+#define FW_FWVER_COLOR_WHITE      0x3Au
 extern void     fw_row_enable(void *row, uint32_t disabled);
 extern uint32_t fw_entry_guard(void);
 extern void     fw_set_cursor(void *window, uint32_t item);
@@ -211,8 +238,29 @@ extern uint32_t fw_sd_slot_is_mounted(uint32_t slot, uint32_t flag, uint8_t *out
 
 /* Resident trampoline original callee symbols (resolved via FW_FUNCS) */
 extern void     fw_jpeg_kick(void);
+extern void     fw_disp_lv_submit(void);
 extern void     fw_nraw_rate_row(void);
 extern void     fw_og_active_geom(void);
 extern void     fw_og_coded_geom(void);
+extern void     fw_og_reduced_geom(void);
+extern void     fw_og_plan(void);
+extern void     fw_og_plan_type_mov(void);
+extern void     fw_og_dims(void);
+extern void     fw_memcpy(void);
+extern void     fw_og_size_6k_target(void);
+extern void     fw_og_size_4k_target(void);
+extern void     fw_og_classify(void);
+extern void     fw_og_nraw_budget(void);
+extern void     fw_og_nraw_header(void);
+extern void     fw_mipu_lv_s1_single(void);
+extern void     fw_mipu_lv_s1_dual(void);
+extern void     fw_mipu_lv_s2_single(void);
+extern void     fw_mipu_lv_s2_dual(void);
+
+/* Layer-1 subsystem address headers (MMU, DISP View Assist, ISP MIPU_LV, OpenGate) */
+#include "z52_mmu_addrs.h"
+#include "z52_disp_va_addrs.h"
+#include "z52_isp_mipu_addrs.h"
+#include "z52_og_addrs.h"
 
 #endif /* Z52_FW_API_H */

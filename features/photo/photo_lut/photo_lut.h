@@ -66,7 +66,11 @@ typedef struct z52_photo_lut_state {
     uint32_t last_mode;                                            /* +0x1C8: last observed mode (detects external switches) */
     uint32_t jpeg_dedup_ttl;                                       /* +0x1CC: ticks remaining before JPEG PA dedup resets */
     uint32_t jpeg_dedup_mode;                                      /* +0x1D0: mode active when last_graded_{y,uv} baked */
-    uint32_t reserved[11];                                         /* +0x1D4..+0x1FF: padded to 512 bytes */
+    uint32_t last_osd_astride;                                     /* +0x1D4: alpha stride of recorded OSD ring */
+    uint64_t osd_alpha_ring[3];                                    /* +0x1D8..+0x1EF: triple-buffered OSD alpha PAs */
+    uint32_t last_jpeg_w;                                          /* +0x1F0: last baked still JPEG width (separate from LV last_w) */
+    uint32_t last_jpeg_h;                                          /* +0x1F4: last baked still JPEG height (separate from LV last_h) */
+    uint32_t reserved[2];                                          /* +0x1F8..+0x1FF: padded to 512 bytes */
 } z52_photo_lut_state_t;
 
 _Static_assert(sizeof(z52_photo_lut_state_t) == 512u, "z52_photo_lut_state_t must be 512 bytes");

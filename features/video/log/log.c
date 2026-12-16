@@ -1,6 +1,13 @@
 #include "log.h"
+#include "z52_disp_va.h"
 #include "z52_persist.h"
 #include "z52_log_tables.h"
+
+/*
+ * Layer 3 — Multi-Log (N-Log / S-Log3 / Log3G10) Feature Policy.
+ * Owns ISP recording pipeline swap + NCTG metadata tags + Video Menu callbacks;
+ * delegates all DISP View Assist hardware writes and arbitration to Layer-2 runtime/z52_disp_va.
+ */
 
 static void z52_log_init_if_needed(volatile z52_log_state_t *st) {
     if (st->magic == Z52_LOG_MAGIC) {
@@ -41,7 +48,7 @@ void z52_log_sync_from_persist(void) {
     }
 }
 
-/* ---- .data colour pipeline copy helpers ---- */
+/* ---- ISP recording pipeline .data copy helpers ---- */
 static void copy_i16(volatile int16_t *dst, const int16_t *src, uint32_t n) {
     for (uint32_t i = 0u; i < n; i++) dst[i] = src[i];
 }
@@ -54,54 +61,29 @@ static void copy_u16(volatile uint16_t *dst, const uint16_t *src, uint32_t n) {
 static void copy_u16_from_vol(uint16_t *dst, volatile const uint16_t *src, uint32_t n) {
     for (uint32_t i = 0u; i < n; i++) dst[i] = src[i];
 }
-static void copy_u8(volatile uint8_t *dst, const uint8_t *src, uint32_t n) {
-    for (uint32_t i = 0u; i < n; i++) dst[i] = src[i];
-}
-static void copy_u8_from_vol(uint8_t *dst, volatile const uint8_t *src, uint32_t n) {
-    for (uint32_t i = 0u; i < n; i++) dst[i] = src[i];
-}
 
-/* Invalidate View Assist hardware cache byte CB (byte 1 of FW_VA_CB_WORD_VA) -> 0xFF */
-static void z52_va_invalidate_cache(void) {
-    uint32_t *slot = (uint32_t *)(uintptr_t)FW_VA_CB_WORD_VA;
-    uint32_t old_w = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    for (uint32_t tries = 0u; tries < 8u; tries++) {
-        uint32_t new_w = old_w | 0xFF00u;
-        if (new_w == old_w) {
-            break;
-        }
-        if (__atomic_compare_exchange_n(slot, &old_w, new_w, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-            break;
-        }
-    }
-}
-
-static void z52_log_backup_stock(void) {
+static void z52_log_backup_stock_isp(void) {
     z52_log_backup_t *bk = z52_log_backup();
-    copy_i16_from_vol(bk->m1_nlog,    (volatile const int16_t *)(uintptr_t)FW_DATA_M1_NLOG_VA,     9u);
-    copy_u16_from_vol(bk->rgb15,      (volatile const uint16_t *)(uintptr_t)FW_DATA_RGB15_NLOG_VA, 3u * 229u);
-    copy_u16_from_vol(bk->nlg12,      (volatile const uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG_VA, 229u);
-    copy_i16_from_vol(bk->m2_nlog,    (volatile const int16_t *)(uintptr_t)FW_DATA_M2_NLOG_VA,     9u);
-    copy_i16_from_vol(bk->cpxs,       (volatile const int16_t *)(uintptr_t)FW_DATA_CPXS_VA,        32u * 6u);
-    copy_u8_from_vol(bk->va_mat_lcd,  (volatile const uint8_t *)(uintptr_t)FW_DATA_VA_MAT_LCD_VA,  24u);
-    copy_u8_from_vol(bk->va_mat_evf,  (volatile const uint8_t *)(uintptr_t)FW_DATA_VA_MAT_EVF_VA,  24u);
-    copy_u8_from_vol(bk->va_curb_lcd, (volatile const uint8_t *)(uintptr_t)FW_DATA_VA_CURB_LCD_VA, 128u);
-    copy_u8_from_vol(bk->va_curb_evf, (volatile const uint8_t *)(uintptr_t)FW_DATA_VA_CURB_EVF_VA, 128u);
+    copy_i16_from_vol(bk->m1_nlog, (volatile const int16_t *)(uintptr_t)FW_DATA_M1_NLOG_VA,     9u);
+    copy_u16_from_vol(bk->rgb15,   (volatile const uint16_t *)(uintptr_t)FW_DATA_RGB15_NLOG_VA, 3u * 229u);
+    copy_u16_from_vol(bk->nlg12,   (volatile const uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG_VA, 229u);
+    copy_i16_from_vol(bk->m2_nlog, (volatile const int16_t *)(uintptr_t)FW_DATA_M2_NLOG_VA,     9u);
+    copy_i16_from_vol(bk->cpxs,    (volatile const int16_t *)(uintptr_t)FW_DATA_CPXS_VA,        32u * 6u);
+    /* Layer-2 DISP VA driver owns stock View Assist backup */
+    z52_disp_va_ensure_backup();
 }
 
 static void z52_log_restore_stock(void) {
     const z52_log_backup_t *bk = z52_log_backup();
-    copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_M1_NLOG_VA,     bk->m1_nlog,    9u);
-    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_RGB15_NLOG_VA, bk->rgb15,      3u * 229u);
-    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG_VA, bk->nlg12,      229u);
-    copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_M2_NLOG_VA,     bk->m2_nlog,    9u);
-    copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_CPXS_VA,        bk->cpxs,       32u * 6u);
-    copy_u8((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_LCD_VA,   bk->va_mat_lcd, 24u);
-    copy_u8((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_EVF_VA,   bk->va_mat_evf, 24u);
-    copy_u8((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_LCD_VA,  bk->va_curb_lcd, 128u);
-    copy_u8((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_EVF_VA,  bk->va_curb_evf, 128u);
+    copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_M1_NLOG_VA,     bk->m1_nlog, 9u);
+    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_RGB15_NLOG_VA, bk->rgb15,   3u * 229u);
+    copy_u16((volatile uint16_t *)(uintptr_t)FW_DATA_NLG12_NLOG_VA, bk->nlg12,   229u);
+    copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_M2_NLOG_VA,     bk->m2_nlog, 9u);
+    copy_i16((volatile int16_t *)(uintptr_t)FW_DATA_CPXS_VA,        bk->cpxs,    32u * 6u);
     __asm__ volatile("dmb ishst" ::: "memory");
-    z52_va_invalidate_cache();
+
+    /* Register Stock N-Log baseline with Layer-2 DISP VA driver (arbitrated safely) */
+    z52_disp_va_set_m1_baseline(Z52_LOG_MODE_NLOG, NULL, NULL, NULL, NULL);
 }
 
 static void z52_log_apply_custom(uint32_t mode) {
@@ -127,14 +109,10 @@ static void z52_log_apply_custom(uint32_t mode) {
             cpxs[node * 6u + k] = k_z52_cpxs_const[k];
         }
     }
-
-    /* 2. View Assist display pipeline: LCD & EVF matrices + Curve B */
-    copy_u8((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_LCD_VA,  va_mlcd, 24u);
-    copy_u8((volatile uint8_t *)(uintptr_t)FW_DATA_VA_MAT_EVF_VA,  va_mevf, 24u);
-    copy_u8((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_LCD_VA, va_blcd, 128u);
-    copy_u8((volatile uint8_t *)(uintptr_t)FW_DATA_VA_CURB_EVF_VA, va_bevf, 128u);
     __asm__ volatile("dmb ishst" ::: "memory");
-    z52_va_invalidate_cache();
+
+    /* 2. Register S-Log3 / Log3G10 View Assist baseline via Layer-2 DISP VA driver */
+    z52_disp_va_set_m1_baseline(mode, va_mlcd, va_mevf, va_blcd, va_bevf);
 }
 
 void z52_log_tick(void) {
@@ -156,16 +134,20 @@ void z52_log_tick(void) {
                 z52_log_restore_stock();
                 st->restore_count++;
             }
-            st->applied_mode     = Z52_LOG_MODE_NLOG;
-            st->view_assist_mode = Z52_LOG_MODE_NLOG;
+            st->applied_mode = Z52_LOG_MODE_NLOG;
+            if (z52_disp_va_get_m1_override() == 0u) {
+                st->view_assist_mode = Z52_LOG_MODE_NLOG;
+            }
         } else {
             if (!st->backup_ready) {
-                z52_log_backup_stock();
+                z52_log_backup_stock_isp();
                 st->backup_ready = 1u;
             }
             z52_log_apply_custom(target);
-            st->applied_mode     = target;
-            st->view_assist_mode = target;
+            st->applied_mode = target;
+            if (z52_disp_va_get_m1_override() == 0u) {
+                st->view_assist_mode = target;
+            }
             st->apply_count++;
         }
     }

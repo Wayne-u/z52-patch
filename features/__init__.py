@@ -18,9 +18,9 @@ from .video.nraw_opengate.feature import NrawOpengateFeature
 ALL_FEATURES: tuple[type[Feature], ...] = (
     GateFeature,
     LogFeature,
+    FalseColorFeature,
     VideoLogLutFeature,
     UiZhFeature,
-    FalseColorFeature,
     ShutterSoundFeature,
     PhotoLutFeature,
     NrawOpengateFeature,
@@ -33,7 +33,7 @@ PRESETS: dict[str, tuple[str, ...]] = {
     "base":    ("gate",),
     "log":     ("gate", "log"),
     "default": ("gate", "log", "ui_zh"),
-    "full":    ("gate", "log", "log_lut", "ui_zh", "false_color", "shutter_sound", "photo_lut", "nraw_opengate"),
+    "full":    ("gate", "log", "false_color", "log_lut", "ui_zh", "shutter_sound", "photo_lut", "nraw_opengate"),
 }
 
 

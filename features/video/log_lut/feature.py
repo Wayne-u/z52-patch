@@ -28,15 +28,16 @@ class VideoLogLutFeature(Feature):
     name = "log_lut"
     domain = "video"
     description = (
-        "ZR-style 8-Slot Customizable Video Log Monitor LUT (Slot 1 built-in Rec.709 + "
-        "Slots 2..8 user-importable from SD Z52/LUTS/VIDEO/LUT02..08.ZLUT or QSD2 VFS, "
-        "strictly monitoring-only with SNOR Word 2 persistence)"
+        "ZR-style 8-Slot Customizable Video Log Monitor LUT (0%-CPU EXPEED 7 Hardware DISP "
+        "View Assist: Slot 1 exact stock/Multi-Log Rec.709 + Slots 2..8 user .ZLUT fitted "
+        "once into Curve A + 3x3 Matrix + Curve B, monitoring-only with SNOR Word 2 persistence)"
     )
     requires = ("gate", "log")
     c_sources = (
         ROOT / "runtime" / "z52_fs.c",
         ROOT / "runtime" / "z52_lut_io.c",
         ROOT / "runtime" / "z52_osd.c",
+        ROOT / "runtime" / "z52_disp_va.c",
         FEAT_DIR / "z52_log_lut.c",
     )
     include_dirs = (FEAT_DIR,)

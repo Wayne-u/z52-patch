@@ -12,6 +12,8 @@ from z52patch.linker import _parse_elf
 from z52patch.wl_patch import (
     LOADER_ABI_VERSION,
     LOADER_HOOK_SLOTS,
+    LOADER_MAX_SLOTS,
+    LOADER_MAX_SUBS,
     WL_CODE_MAX,
     WL_DATA_SAFE_LIMIT,
     WL_DATA_VA,
@@ -146,8 +148,10 @@ class TestLoaderReflashDetection(unittest.TestCase):
             self.assertIn("missing trampoline slot", banner)
 
     def test_canonical_hook_slots(self) -> None:
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 10)
-        self.assertEqual([s["id"] for s in LOADER_HOOK_SLOTS], list(range(10)))
+        self.assertEqual(LOADER_MAX_SLOTS, 64)
+        self.assertEqual(LOADER_MAX_SUBS, 3)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 53)
+        self.assertEqual([s["id"] for s in LOADER_HOOK_SLOTS], list(range(53)))
 
     def test_runtime_data_patcher_safety_and_codegen(self) -> None:
         stock_eg = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
@@ -187,6 +191,8 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
             RUNTIME_DIR / "z52_persist.c",
             RUNTIME_DIR / "z52_osd.c",
             RUNTIME_DIR / "z52_gate.c",
+            RUNTIME_DIR / "z52_disp_va.c",
+            RUNTIME_DIR / "z52_isp_mipu.c",
             LOG_LUT_DIR / "z52_log_lut.c",
         ]
         with tempfile.TemporaryDirectory() as td:
@@ -286,10 +292,11 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
                     "z52_fs_read_file": 0x408D5000,
                     "z52_gate_arm_from_menu": 0x408D5100,
                     "z52_is_armed": 0x408D5200,
+                    "z52_feature_enabled": 0x408D5300,
                 }
             )
             patch_bytes, hdr, syms = build_wl_patch(
-                [entry_c, RUNTIME_DIR / "z52_lut_io.c", LOG_LUT_DIR / "z52_log_lut.c"],
+                [entry_c, RUNTIME_DIR / "z52_lut_io.c", RUNTIME_DIR / "z52_disp_va.c", LOG_LUT_DIR / "z52_log_lut.c"],
                 include_dirs=[RUNTIME_DIR, FW_DIR, LOG_LUT_DIR],
                 external_symbols=ext_syms,
                 loader_id=0x11223344,

@@ -39,6 +39,7 @@ from z52patch.menu_gen import (  # noqa: E402
 from z52patch.wl_patch import (  # noqa: E402
     LOADER_ABI_VERSION,
     LOADER_HOOK_SLOTS,
+    LOADER_MAX_SUBS,
     WL_LOAD_VA,
     RuntimeDataPatcher,
     SymbolicSymMap,
@@ -87,13 +88,15 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
     )
 
     # Resident loader stays strictly minimal and menu-agnostic: when Z52/WL.PATCH is absent
-    # or Z52/WL.SKIP is present, zero .data tables or menu hooks are modified (100% stock UI).
+    # or Z52/WL.SKIP is present, zero feature menus are modified (only the Firmware Version
+    # page 0x2ED bottom status row identifies the Loader / WL.PATCH state).
     sources = [
         RUNTIME_DIR / "z52_gate.c",
         RUNTIME_DIR / "z52_persist.c",
         RUNTIME_DIR / "z52_fs.c",
         RUNTIME_DIR / "z52_loader.c",
         RUNTIME_DIR / "z52_osd.c",
+        RUNTIME_DIR / "z52_fwver.c",
         dispatch_c,
     ]
 
@@ -125,7 +128,9 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
     struct.pack_into("<I", blob_ba, id_off, loader_id)
     blob = bytes(blob_ba)
 
-    cave_va = builder.cave.reserve(len(blob), "resident loader runtime + 10 trampolines", align=64)
+    cave_va = builder.cave.reserve(
+        len(blob), f"resident loader runtime + {len(LOADER_HOOK_SLOTS)} trampolines", align=64
+    )
     if cave_va != CAVE_CODE_START:
         raise RuntimeError(f"Expected loader at {CAVE_CODE_START:#x}, got {cave_va:#x}")
     builder.img.put(cave_va, blob, "resident flash-once loader code & rodata", expected=bytes(len(blob)))
@@ -139,19 +144,26 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         expected=movz(8, 0x3458) + movk(8, 0x408D, 16),
     )
 
-    # Core gate heartbeat + early boot hooks
+    # Core gate heartbeat + early boot hooks + Firmware Version page (0x2ED) status badge
     p_va, p_orig = FW_HOOKS["periodic_tick"]
     builder.hook_bl(p_va, p_orig, syms["z52_gate_periodic_trampoline"], "loader periodic heartbeat")
     b_va, b_orig = FW_HOOKS["boot_batt_temp"]
     builder.hook_bl(b_va, b_orig, syms["z52_gate_boot_trampoline"], "loader early boot init")
+    builder.img.put(
+        FW_DATA.FWVER_ENTRY_PTR_VA,
+        struct.pack("<Q", syms["z52_fwver_entry"]),
+        "loader Firmware Version page (0x2ED) entry -> z52_fwver_entry",
+        expected=struct.pack("<Q", FW_FUNCS["fw_fwver_entry"]),
+    )
 
-    # Install all 10 fixed resident trampolines (100% pass-through when WL.PATCH not loaded)
+    # Install all fixed resident trampolines (100% pass-through when WL.PATCH not loaded)
     for slot in LOADER_HOOK_SLOTS:
         builder.hook_bl(
             int(slot["call_va"]),
             int(slot["orig_callee"]),
             syms[str(slot["tramp_sym"])],
-            f"loader trampoline slot {slot['id']} ({slot['name']})",
+            f"loader trampoline slot {slot['id']} ({slot['name']}, {slot['kind']})",
+            link=bool(slot["link"]),
         )
 
     exported_loader_syms = {
@@ -220,9 +232,9 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
         loader_hash = str(ldoc.get("loader_hash", ""))
         loader_syms = {k: int(v, 16) for k, v in ldoc.get("loader_symbols", {}).items()}
 
-    # Reserve feature RAM slots in STATE_RAM_VA + CORE_RAM_SIZE
+    # Reserve feature RAM slots in STATE_RAM_VA + CORE_RAM_SIZE (including gate's NV12 fast_lut cache)
     ram = RamAllocator()
-    for feat in dyn_features:
+    for feat in resolved:
         if feat.ram_bytes > 0:
             ram.reserve(feat.name, feat.ram_bytes, align=feat.ram_align)
 
@@ -280,7 +292,7 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
     hook_entries: list[tuple[int, int, int, int, str]] = []  # (slot_id, stage_id, priority, order_idx, fn)
     slot_stage_counts: dict[tuple[int, int], int] = {}
     order_idx = 0
-    for feat in dyn_features:
+    for feat in resolved:
         for hs in feat.hooks():
             if hs.target_va not in slot_by_va:
                 raise SystemExit(
@@ -294,6 +306,12 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
                     f"Feature '{feat.name}' HookSpec at {hs.target_va:#x} has orig_callee "
                     f"{hs.orig_callee:#x}, but loader trampoline '{slot['name']}' expects {expected_callee:#x}."
                 )
+            expected_kind = str(slot["kind"])
+            if hs.kind != expected_kind:
+                raise SystemExit(
+                    f"Feature '{feat.name}' HookSpec at {hs.target_va:#x} has kind '{hs.kind}', "
+                    f"but loader trampoline '{slot['name']}' expects '{expected_kind}'."
+                )
             sname = str(slot["name"])
             if sname not in used_slots:
                 used_slots.append(sname)
@@ -301,9 +319,10 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
             stage_id = 0 if hs.stage == "before" else 1
             key = (sid, stage_id)
             slot_stage_counts[key] = slot_stage_counts.get(key, 0) + 1
-            if slot_stage_counts[key] > 4:
+            if slot_stage_counts[key] > LOADER_MAX_SUBS:
                 raise SystemExit(
-                    f"Loader trampoline slot '{sname}' stage={hs.stage} exceeded Z52_LOADER_MAX_SUBS (4)."
+                    f"Loader trampoline slot '{sname}' stage={hs.stage} exceeded "
+                    f"Z52_LOADER_MAX_SUBS ({LOADER_MAX_SUBS})."
                 )
             hook_entries.append((sid, stage_id, hs.priority, order_idx, hs.fn))
             order_idx += 1
@@ -352,20 +371,28 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
     entry_c = gen_dir / "z52_wl_entry.c"
     entry_c.write_text("\n".join(entry_lines), encoding="utf-8")
 
-    # Collect unique C sources (z52_menu_kit.c lives inside WL.PATCH so loader stays menu-agnostic!)
-    resident_names = {"z52_gate.c", "z52_persist.c", "z52_fs.c", "z52_loader.c", "z52_osd.c"}
+    # Collect unique C sources (z52_menu_kit.c & Layer-2 drivers live inside WL.PATCH so loader stays minimal!)
+    resident_names = {"z52_gate.c", "z52_persist.c", "z52_fs.c", "z52_loader.c", "z52_osd.c", "z52_fwver.c"}
     c_sources: list[Path] = [entry_c]
+    seen_c_sources: set[Path] = {entry_c.resolve()}
     if menu_specs:
-        c_sources.append(RUNTIME_DIR / "z52_menu_kit.c")
+        mk = RUNTIME_DIR / "z52_menu_kit.c"
+        c_sources.append(mk)
+        seen_c_sources.add(mk.resolve())
     inc_dirs: list[Path] = [gen_dir, RUNTIME_DIR, FW_DIR]
-    for feat in dyn_features:
+    seen_inc_dirs: set[Path] = {p.resolve() for p in inc_dirs}
+    for feat in resolved:
         for src in feat.c_sources:
             if src.name in resident_names:
                 continue
-            if src not in c_sources:
+            rsrc = src.resolve()
+            if rsrc not in seen_c_sources:
+                seen_c_sources.add(rsrc)
                 c_sources.append(src)
         for inc in feat.include_dirs:
-            if inc not in inc_dirs:
+            rinc = inc.resolve()
+            if rinc not in seen_inc_dirs:
+                seen_inc_dirs.add(rinc)
                 inc_dirs.append(inc)
 
     ext_syms = dict(FW_FUNCS)

@@ -52,10 +52,12 @@ R_AARCH64_MOVW_UABS_G2 = 267
 R_AARCH64_MOVW_UABS_G2_NC = 268
 R_AARCH64_MOVW_UABS_G3 = 269
 
-# Constants matching runtime/z52_loader_api.h
+# Constants matching runtime/z52_loader_api.h & runtime/z52_loader.h
 WL_MAGIC = b"WL52"
 WL_MAGIC_U32 = 0x32354C57
 LOADER_ABI_VERSION = 1
+LOADER_MAX_SLOTS = 64
+LOADER_MAX_SUBS = 3
 
 WL_LOAD_VA = 0x40900000
 WL_CODE_MAX = 0x00280000       # 2.5 MB: 0x40900000..0x40B7FFFF
@@ -70,7 +72,7 @@ WL_FLAG_AUTO_ARM = 1 << 0
 WL_HEADER_STRUCT = struct.Struct("<4sIIIIIQIIIII12s")
 assert WL_HEADER_STRUCT.size == 64
 
-# Canonical 10 fixed resident trampoline slots (sourced from firmware/z52_c120/symbols.py)
+# Canonical fixed resident trampoline slots (capacity LOADER_MAX_SLOTS = 64; sourced from Layer-1 tables)
 _LOADER_SLOT_NAMES: tuple[str, ...] = (
     "jpeg_kick_0",
     "jpeg_kick_1",
@@ -82,15 +84,72 @@ _LOADER_SLOT_NAMES: tuple[str, ...] = (
     "og_active_1",
     "og_coded_0",
     "og_coded_1",
+    "og_active_2",
+    "og_reduced_0",
+    "og_reduced_1",
+    "og_reduced_2",
+    "og_reduced_3",
+    "og_reduced_4",
+    "og_plan_0",
+    "lv_disp_submit",
+    "og_plan_1",
+    "og_plan_type_mov",
+    "og_dims_0",
+    "og_dims_1",
+    "og_dims_2",
+    "og_dims_3",
+    "og_dims_4",
+    "og_sens_copy",
+    "og_size_6k",
+    "og_size_4k",
+    "og_cls_0",
+    "og_cls_1",
+    "og_cls_2",
+    "og_cls_3",
+    "og_cls_4",
+    "og_cls_5",
+    "og_cls_6",
+    "og_cls_7",
+    "og_cls_8",
+    "og_cls_9",
+    "og_cls_10",
+    "og_cls_11",
+    "og_cls_12",
+    "og_cls_13",
+    "og_cls_14",
+    "og_cls_15",
+    "og_cls_16",
+    "og_budget_0",
+    "og_budget_1",
+    "og_nraw_hdr_0",
+    "og_nraw_hdr_1",
+    "mipu_lv_s1_single",
+    "mipu_lv_s1_dual",
+    "mipu_lv_s2_single",
+    "mipu_lv_s2_dual",
 )
+assert len(_LOADER_SLOT_NAMES) <= LOADER_MAX_SLOTS
+
+
+def _resolve_hook_entry(name: str) -> tuple[int, int, str]:
+    entry = FW_HOOKS[name]
+    if len(entry) >= 3:
+        return int(entry[0]), int(entry[1]), str(entry[2])
+    return int(entry[0]), int(entry[1]), "bl"
+
+
 LOADER_HOOK_SLOTS: tuple[dict[str, object], ...] = tuple(
-    {
-        "id": idx,
-        "name": sname,
-        "call_va": FW_HOOKS[sname][0],
-        "orig_callee": FW_HOOKS[sname][1],
-        "tramp_sym": f"z52_tramp_{sname}",
-    }
+    (
+        lambda idx, sname, resolved: {
+            "id": idx,
+            "name": sname,
+            "call_va": resolved[0],
+            "orig_callee": resolved[1],
+            "kind": resolved[2],
+            "link": (resolved[2] == "bl"),
+            "tramp_sym": f"z52_tramp_{sname}",
+        }
+    )(idx, sname, _resolve_hook_entry(sname))
     for idx, sname in enumerate(_LOADER_SLOT_NAMES)
 )
 

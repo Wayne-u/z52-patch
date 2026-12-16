@@ -1,4 +1,4 @@
-"""Unit tests for features/video/nraw_opengate (OpenGate + Low-Bitrate V60 N-RAW)."""
+"""Unit & binary verification tests for features/video/nraw_opengate (OpenGate 6K/4K 3:2)."""
 from __future__ import annotations
 
 import re
@@ -15,12 +15,35 @@ from features.video.nraw_opengate.feature import (
     NRAW_RATE_ROW_SITES,
     OG_ACTIVE_GEOM_CALLEE,
     OG_ACTIVE_GEOM_SITES,
+    OG_CLASSIFY_CALLEE,
+    OG_CLASSIFY_SITES,
     OG_CODED_GEOM_CALLEE,
     OG_CODED_GEOM_SITES,
+    OG_DIMS_CALLEE,
+    OG_DIMS_SITES,
+    OG_NRAW_BUDGET_CALLEE,
+    OG_NRAW_BUDGET_SITES,
+    OG_NRAW_HEADER_CALLEE,
+    OG_NRAW_HEADER_SITES,
+    OG_PLAN_CALLEE,
+    OG_PLAN_SITES,
+    OG_PLAN_TYPE_MOV_CALLEE,
+    OG_PLAN_TYPE_MOV_SITE,
+    OG_REDUCED_GEOM_CALLEE,
+    OG_REDUCED_GEOM_SITES,
+    OG_SENS_COPY_SITE,
+    OG_SENS_MEMCPY_CALLEE,
+    OG_SIZE_4K_SITE,
+    OG_SIZE_4K_TARGET,
+    OG_SIZE_6K_SITE,
+    OG_SIZE_6K_TARGET,
     estimate_nraw_bitrate,
     generate_vft_fsfr_header,
 )
+from z52patch.hooks import generate_hooks_source
 from z52patch.image import Image
+from z52patch.linker import _parse_elf
+from z52patch.wl_patch import LOADER_HOOK_SLOTS, LOADER_MAX_SLOTS, LOADER_MAX_SUBS
 
 ROOT = Path(__file__).resolve().parent.parent
 NRAW_DIR = ROOT / "features" / "video" / "nraw_opengate"
@@ -41,7 +64,7 @@ class TestNrawOpengateFeature(unittest.TestCase):
         self.assertEqual(feat.domain, "video")
         self.assertEqual(feat.requires, ("gate",))
         self.assertEqual(feat.tick_fn, "z52_nraw_opengate_tick")
-        self.assertEqual(feat.ram_bytes, 192)
+        self.assertEqual(feat.ram_bytes, 768)
 
         items = feat.menu_items()
         self.assertEqual(len(items), 1)
@@ -53,12 +76,10 @@ class TestNrawOpengateFeature(unittest.TestCase):
         self.assertEqual(items[0].after_stock_row, 9)
 
     def test_v60_bitrate_math(self) -> None:
-        # 4K 16:9 @ 24p: Basic (1.0) & Low (0.8) & Normal (1.5) fit V60 (<= 60 MB/s)
         _, mb_basic_4k, safe_basic_4k = estimate_nraw_bitrate(4032, 2268, 10, fps=24)
         self.assertTrue(safe_basic_4k)
         self.assertLessEqual(mb_basic_4k, 40)
 
-        # 4K 3:2 OpenGate (4032x2688) @ 24p & 30p: Basic (1.0) and Low (0.8) are strictly V60 safe!
         _, mb_og4k_24_basic, safe_og4k_24_basic = estimate_nraw_bitrate(4032, 2688, 10, fps=24)
         _, mb_og4k_30_basic, safe_og4k_30_basic = estimate_nraw_bitrate(4032, 2688, 10, fps=30)
         _, mb_og4k_30_low, safe_og4k_30_low = estimate_nraw_bitrate(4032, 2688, 8, fps=30)
@@ -69,42 +90,70 @@ class TestNrawOpengateFeature(unittest.TestCase):
         self.assertLessEqual(mb_og4k_30_basic, 50)
         self.assertLessEqual(mb_og4k_30_low, 40)
 
-        # 6K 16:9 (6048x3402) @ 24p Low (0.8 bpp) fits V60 (<= 60 MB/s)
         _, mb_6k_24_low, safe_6k_24_low = estimate_nraw_bitrate(6048, 3402, 8, fps=24)
         self.assertTrue(safe_6k_24_low)
         self.assertLessEqual(mb_6k_24_low, 60)
 
-        # 6K 3:2 OpenGate (6048x4032) @ 24p Normal (1.5) & Fine (2.0) exceed V60
         _, mb_og6k_norm, safe_og6k_norm = estimate_nraw_bitrate(6048, 4032, 15, fps=24)
         self.assertFalse(safe_og6k_norm)
         self.assertGreater(mb_og6k_norm, 100)
 
-    def test_hooks_count_before_after_pairs_and_alignment(self) -> None:
+    def test_hooks_count_kinds_and_loader_slot_coverage(self) -> None:
         feat = NrawOpengateFeature()
         specs = feat.hooks()
-        unique_sites = list(NRAW_RATE_ROW_SITES) + list(OG_ACTIVE_GEOM_SITES) + list(OG_CODED_GEOM_SITES)
-        self.assertEqual(len(unique_sites), 8)
-        self.assertEqual(len(specs), 16)
+        unique_sites = (
+            list(NRAW_RATE_ROW_SITES)
+            + list(OG_ACTIVE_GEOM_SITES)
+            + list(OG_CODED_GEOM_SITES)
+            + list(OG_REDUCED_GEOM_SITES)
+            + [site for site, _kind in OG_PLAN_SITES]
+            + [OG_PLAN_TYPE_MOV_SITE]
+            + list(OG_DIMS_SITES)
+            + [OG_SENS_COPY_SITE]
+            + [OG_SIZE_6K_SITE, OG_SIZE_4K_SITE]
+            + list(OG_CLASSIFY_SITES)
+            + list(OG_NRAW_BUDGET_SITES)
+            + list(OG_NRAW_HEADER_SITES)
+        )
+        self.assertEqual(len(unique_sites), 46)
+        self.assertEqual(len(set(unique_sites)), 46)
+        self.assertEqual(len(specs), 88)
 
-        by_site: dict[int, dict[str, tuple[int, str]]] = {}
+        # Verify every OpenGate hook site is covered by a matching resident loader slot
+        self.assertEqual(LOADER_MAX_SLOTS, 64)
+        self.assertEqual(LOADER_MAX_SUBS, 3)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 53)
+        slot_by_va = {int(s["call_va"]): s for s in LOADER_HOOK_SLOTS}
+
+        by_site: dict[int, dict[str, tuple[int, str, str]]] = {}
         for s in specs:
             self.assertIn(s.stage, ("before", "after"))
+            self.assertIn(s.kind, ("bl", "b_call", "b_tail_regs"))
             self.assertEqual(s.target_va & 3, 0)
             self.assertEqual(s.orig_callee & 3, 0)
-            by_site.setdefault(s.target_va, {})[s.stage] = (s.orig_callee, s.fn)
+            self.assertIn(s.target_va, slot_by_va, f"Missing loader slot for {s.target_va:#x}")
+            slot = slot_by_va[s.target_va]
+            self.assertEqual(int(slot["orig_callee"]), s.orig_callee)
+            self.assertEqual(str(slot["kind"]), s.kind)
+            self.assertEqual(bool(slot["link"]), s.link)
+            by_site.setdefault(s.target_va, {})[s.stage] = (s.orig_callee, s.fn, s.kind)
 
         self.assertEqual(set(by_site.keys()), set(unique_sites))
-        for site in NRAW_RATE_ROW_SITES:
-            self.assertEqual(by_site[site]["before"], (NRAW_RATE_ROW_CALLEE, "z52_nraw_rate_row_before"))
-            self.assertEqual(by_site[site]["after"], (NRAW_RATE_ROW_CALLEE, "z52_nraw_rate_row_after"))
-        for site in OG_ACTIVE_GEOM_SITES:
-            self.assertEqual(by_site[site]["before"], (OG_ACTIVE_GEOM_CALLEE, "z52_og_active_geom_before"))
-            self.assertEqual(by_site[site]["after"], (OG_ACTIVE_GEOM_CALLEE, "z52_og_active_geom_after"))
-        for site in OG_CODED_GEOM_SITES:
-            self.assertEqual(by_site[site]["before"], (OG_CODED_GEOM_CALLEE, "z52_og_coded_geom_before"))
-            self.assertEqual(by_site[site]["after"], (OG_CODED_GEOM_CALLEE, "z52_og_coded_geom_after"))
+        self.assertEqual(by_site[0x4103AEB4]["after"], (OG_PLAN_CALLEE, "z52_og_plan_after", "b_call"))
+        self.assertEqual(by_site[OG_PLAN_TYPE_MOV_SITE]["after"], (OG_PLAN_TYPE_MOV_CALLEE, "z52_og_plan_type_mov_after", "b_call"))
+        self.assertEqual(by_site[OG_SIZE_6K_SITE]["before"], (OG_SIZE_6K_TARGET, "z52_og_size_6k_tail", "b_tail_regs"))
+        self.assertEqual(by_site[OG_SIZE_4K_SITE]["before"], (OG_SIZE_4K_TARGET, "z52_og_size_4k_tail", "b_tail_regs"))
+        self.assertEqual(by_site[OG_SENS_COPY_SITE]["after"], (OG_SENS_MEMCPY_CALLEE, "z52_og_sens_copy_after", "bl"))
+        for site in OG_DIMS_SITES:
+            self.assertEqual(by_site[site]["after"], (OG_DIMS_CALLEE, "z52_og_dims_after", "bl"))
+        for site in OG_CLASSIFY_SITES:
+            self.assertEqual(by_site[site]["after"], (OG_CLASSIFY_CALLEE, "z52_og_cls_after", "bl"))
+        for site in OG_NRAW_BUDGET_SITES:
+            self.assertEqual(by_site[site]["before"], (OG_NRAW_BUDGET_CALLEE, "z52_og_budget_before", "bl"))
+        for site in OG_NRAW_HEADER_SITES:
+            self.assertEqual(by_site[site]["after"], (OG_NRAW_HEADER_CALLEE, "z52_og_nraw_header_after", "bl"))
 
-    def test_nctg_output_record_a1_fix_and_hook_implementations(self) -> None:
+    def test_layer_decoupling_and_nctg_safety(self) -> None:
         src = (NRAW_DIR / "nraw_opengate.c").read_text(encoding="utf-8")
 
         # All 4 NCTG wrappers must write to output record `a1` (never corrupting input context `a0`)
@@ -119,7 +168,11 @@ class TestNrawOpengateFeature(unittest.TestCase):
             "NCTG wrapper must NEVER write to input context a0",
         )
 
-        # Dual-stage before+after callbacks must capture regs[1] and patch active/coded/rate outputs
+        # Must gate on FW_OG_SHOOT_MODE_VA (Photo mode restore) and must NOT redirect 6K rows 75..77 to 4K
+        self.assertIn("FW_OG_SHOOT_MODE_VA", src)
+        self.assertNotIn("row + 12u", src)
+
+        # Verify all callback symbols exist
         for sym in (
             "z52_nraw_rate_row_before",
             "z52_nraw_rate_row_after",
@@ -127,26 +180,42 @@ class TestNrawOpengateFeature(unittest.TestCase):
             "z52_og_active_geom_after",
             "z52_og_coded_geom_before",
             "z52_og_coded_geom_after",
+            "z52_og_reduced_geom_before",
+            "z52_og_reduced_geom_after",
+            "z52_og_plan_before",
+            "z52_og_plan_after",
+            "z52_og_plan_type_mov_before",
+            "z52_og_plan_type_mov_after",
+            "z52_og_dims_before",
+            "z52_og_dims_after",
+            "z52_og_sens_copy_before",
+            "z52_og_sens_copy_after",
+            "z52_og_size_6k_tail",
+            "z52_og_size_4k_tail",
+            "z52_og_cls_before",
+            "z52_og_cls_after",
+            "z52_og_budget_before",
+            "z52_og_nraw_header_before",
+            "z52_og_nraw_header_after",
         ):
             self.assertIn(f"void {sym}(uint64_t *regs)", src)
-        self.assertIn("saved_rate_row_ptr", src)
-        self.assertIn("saved_active_geom_ptr", src)
-        self.assertIn("saved_coded_geom_ptr", src)
 
     @unittest.skipUnless(STOCK_MAIN_BI.exists(), "unpacked stock eg2270_0120i0.bi not present")
-    def test_stock_binary_hooks_and_data_tables(self) -> None:
+    def test_stock_binary_all_46_branch_sites_and_data_tables(self) -> None:
         fw = STOCK_MAIN_BI.read_bytes()
 
-        # 1. Verify all 8 BL hook call sites match expected AArch64 BL encoding
+        # 1. Verify all 46 BL and B hook call sites match exact AArch64 instruction encoding in stock ROM
         feat = NrawOpengateFeature()
         for spec in feat.hooks():
             actual = struct.unpack_from("<I", fw, _va_to_off(spec.target_va))[0]
             imm = ((spec.orig_callee - spec.target_va) >> 2) & 0x3FFFFFF
-            expected = 0x94000000 | imm
+            opcode = 0x94000000 if spec.link else 0x14000000
+            expected = opcode | imm
             self.assertEqual(
                 actual,
                 expected,
-                f"BL mismatch at {spec.target_va:#x} -> {spec.orig_callee:#x}",
+                f"{'BL' if spec.link else 'B'} mismatch at {spec.target_va:#x} -> {spec.orig_callee:#x} "
+                f"(actual={actual:#010x}, expected={expected:#010x})",
             )
 
         # 2. Verify both TENC factor tables in .data
@@ -155,12 +224,33 @@ class TestNrawOpengateFeature(unittest.TestCase):
             vals = struct.unpack_from("<9I", fw, _va_to_off(tbl_va))
             self.assertEqual(vals, expected_tenc, f"TENC table mismatch at {tbl_va:#x}")
 
-        # 3. Verify FX 4K N-RAW .data mode dimensions (30p/25p/24p = 4032x2268)
+        # 3. Verify N-RAW ring slot plan (7,763,456 B x 174)
+        total, slot, cnt = struct.unpack_from("<3I", fw, _va_to_off(0x0A02B47A1C))
+        self.assertEqual((total, slot, cnt), (1350841344, 7763456, 174))
+
+        # 4. Verify all 10 static og_sync .data u16 words match exact stock values
+        expected_og_u16 = (
+            (0x0A02BB28D6, 3432),
+            (0x0A02BB2902, 3432),
+            (0x0A02BB292E, 3402),
+            (0x0A02BB30DE, 3432),
+            (0x0A02BB30E2, 14),
+            (0x0A02BB30E6, 3402),
+            (0x0A02BB3112, 10),
+            (0x0A029844D6, 3432),
+            (0x0A02984672, 3432),
+            (0x0A029846C8, 2288),
+        )
+        for va, val in expected_og_u16:
+            got = struct.unpack_from("<H", fw, _va_to_off(va))[0]
+            self.assertEqual(got, val, f"og_sync .data mismatch at {va:#x}: got {got}, expected {val}")
+
+        # 5. Verify FX 4K N-RAW .data mode dimensions (30p/25p/24p = 4032x2268)
         for i, fps in enumerate((30, 25, 24)):
-            pad, f, h, w = struct.unpack_from("<4H", fw, _va_to_off(0x0A02996190 + i * 8))
+            _pad, f, h, w = struct.unpack_from("<4H", fw, _va_to_off(0x0A02996190 + i * 8))
             self.assertEqual((f, h, w), (fps, 2268, 4032))
 
-        # 4. Verify all 4 NCTG .data function pointer slots (width, height, proxy, crop)
+        # 6. Verify all 4 NCTG .data function pointer slots (width, height, proxy, crop)
         for ptr_va, stock_fn in (
             (0x0A02987CB0, 0x406DB514),
             (0x0A02987CF0, 0x406DB594),
@@ -171,30 +261,47 @@ class TestNrawOpengateFeature(unittest.TestCase):
             self.assertEqual(actual_fn, stock_fn, f"NCTG slot mismatch at {ptr_va:#x}")
 
     @unittest.skipUnless(STOCK_MAIN_BI.exists() and shutil.which("clang"), "stock EG and clang required")
-    def test_aarch64_clang_compile_clean(self) -> None:
+    def test_aarch64_clang_compile_clean_and_pure_ro(self) -> None:
         img = Image(STOCK_MAIN_BI.read_bytes()[:-2])
+        feat = NrawOpengateFeature()
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             generate_vft_fsfr_header(img, td_path / "z52_nraw_vft_fsfr_gen.h", vft_slot=292, fsfr_slot_base=293)
-            obj = td_path / "nraw_opengate.o"
-            cmd = [
-                "clang",
-                "--target=aarch64-none-elf",
-                "-ffreestanding",
-                "-O2",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-DZ52_RAM_NRAW_OPENGATE_SIZE=192u",
-                "-I", str(ROOT / "firmware" / "z52_c120"),
-                "-I", str(ROOT / "runtime"),
-                "-I", str(NRAW_DIR),
-                "-I", str(td_path),
-                "-c", str(NRAW_DIR / "nraw_opengate.c"),
-                "-o", str(obj),
-            ]
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            self.assertEqual(res.returncode, 0, f"clang failed:\n{res.stderr}")
+            hooks_c = td_path / "z52_hooks.c"
+            records = generate_hooks_source(feat.hooks(), hooks_c)
+            self.assertEqual(len(records), 46)
+
+            for src_path in (NRAW_DIR / "nraw_opengate.c", ROOT / "runtime" / "z52_loader.c", hooks_c):
+                obj = td_path / f"{src_path.stem}.o"
+                cmd = [
+                    "clang",
+                    "--target=aarch64-none-elf",
+                    "-ffreestanding",
+                    "-fno-pic",
+                    "-fno-asynchronous-unwind-tables",
+                    "-fno-unwind-tables",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DZ52_RAM_NRAW_OPENGATE_SIZE=768u",
+                    "-I", str(ROOT / "firmware" / "z52_c120"),
+                    "-I", str(ROOT / "runtime"),
+                    "-I", str(NRAW_DIR),
+                    "-I", str(td_path),
+                    "-c", str(src_path),
+                    "-o", str(obj),
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f"clang failed for {src_path.name}:\n{res.stderr}")
+
+                # Confirm zero writable PROGBITS (.data/.data.rel.ro) or NOBITS (.bss) sections
+                sections, _strtab, _syms = _parse_elf(obj.read_bytes())
+                for s in sections:
+                    sh_type, sh_flags, sh_size = s[1], s[2], s[5]
+                    if (sh_flags & 2) and sh_size > 0:
+                        self.assertEqual(sh_type, 1, f"{src_path.name} has non-PROGBITS alloc section (.bss)")
+                        self.assertEqual(sh_flags & 1, 0, f"{src_path.name} has writable section (.data/.data.rel.ro)")
 
 
 if __name__ == "__main__":

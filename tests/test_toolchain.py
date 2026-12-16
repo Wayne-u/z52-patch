@@ -13,6 +13,11 @@ from firmware.z52_c120.symbols import (
     CAVE_CODE_START,
     CAVE_COPY_END,
     CORE_RAM_SIZE,
+    DISP_VA_RAM_SIZE,
+    DISP_VA_RAM_VA,
+    FEATURE_RAM_LIMIT_VA,
+    ISP_MIPU_RAM_SIZE,
+    ISP_MIPU_RAM_VA,
     LOADER_RAM_SIZE,
     LOADER_RAM_VA,
     LUT_POOL_SIZE,
@@ -130,18 +135,25 @@ class TestAllocators(unittest.TestCase):
         with self.assertRaises(ValueError):
             ram.reserve("feat2", 0x300)
 
-        # Default RamAllocator MUST reserve the top 4 KB (0x0A165FF000..0x0A165FFFFF)
-        # for resident loader z52_loader_ram_t so feature state never collides with it
+        # Default RamAllocator MUST reserve the top 12 KB (+0xD000..+0xFFFF) for fixed
+        # Layer-2 driver slots (ISP_MIPU +0xD000, DISP_VA +0xE000) and resident loader (+0xF000)
+        self.assertEqual(ISP_MIPU_RAM_VA, 0x0A165FD000)
+        self.assertEqual(ISP_MIPU_RAM_SIZE, 0x1000)
+        self.assertEqual(DISP_VA_RAM_VA, 0x0A165FE000)
+        self.assertEqual(DISP_VA_RAM_SIZE, 0x1000)
         self.assertEqual(LOADER_RAM_VA, STATE_RAM_VA + STATE_RAM_SIZE - LOADER_RAM_SIZE)
         self.assertEqual(LOADER_RAM_VA, 0x0A165FF000)
         self.assertEqual(LOADER_RAM_SIZE, 0x1000)
+        self.assertEqual(FEATURE_RAM_LIMIT_VA, ISP_MIPU_RAM_VA)
         default_ram = RamAllocator()
         self.assertEqual(default_ram.start_va, STATE_RAM_VA + CORE_RAM_SIZE)
-        self.assertEqual(default_ram.limit_va, LOADER_RAM_VA)
-        avail = LOADER_RAM_VA - (STATE_RAM_VA + CORE_RAM_SIZE)
+        self.assertEqual(default_ram.limit_va, FEATURE_RAM_LIMIT_VA)
+        avail = FEATURE_RAM_LIMIT_VA - (STATE_RAM_VA + CORE_RAM_SIZE)
         default_ram.reserve("max_fit", avail, align=64)
         with self.assertRaises(ValueError):
-            default_ram.reserve("spills_into_loader_ram", 64, align=64)
+            default_ram.reserve("spills_into_driver_ram", 64, align=64)
+        with self.assertRaises(ValueError):
+            RamAllocator(limit_va=LOADER_RAM_VA)
 
     @unittest.skipUnless(shutil.which("clang"), "clang is required for loader_id compile check")
     def test_loader_id_const_in_rodata_and_overridable(self) -> None:

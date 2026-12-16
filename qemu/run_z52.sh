@@ -24,10 +24,11 @@ MCU="$ROOT_DIR/unpacked_z52/ex2270_010000.bi"
 SNOR="$ROOT_DIR/qemu/snor_user_z52.bin"
 
 RAW_FILE="$RUN_DIR/bars.raw"
-COLOR_PIPE="off"
+COLOR_PIPE="auto"
 HEADLESS=0
 WAKE_HUD=0
 RESET_SETTINGS=0
+VERBOSE=0
 TIMEOUT_SEC=0
 TRACE_CALLS=""
 OUT_PNG="$RUN_DIR/frame.png"
@@ -47,6 +48,7 @@ Options:
   --timeout <sec>     Stop QEMU automatically after <sec> seconds (default: 22 in --headless, 0 in GUI)
   --trace <addrs>     Enable libz63log.so with optional colon-separated A53 call hooks (e.g. 0x408d4000:0x40c8f574)
   --out-png <path>    Output PNG path in --headless mode (default: $Z52_RUN_DIR/frame.png)
+  --verbose           Show unfiltered QEMU stderr (including per-frame Z9_152C/1530_CONFIG logs)
   -h, --help          Show this help
 
 Interactive GUI keys:
@@ -66,6 +68,7 @@ while [[ $# -gt 0 ]]; do
     --timeout)       TIMEOUT_SEC="$2"; shift 2 ;;
     --trace)         TRACE_CALLS="$2"; shift 2 ;;
     --out-png)       OUT_PNG="$2"; shift 2 ;;
+    --verbose)       VERBOSE=1; shift ;;
     -h|--help)       usage; exit 0 ;;
     *)               EXTRA_QEMU_ARGS+=("$1"); shift ;;
   esac
@@ -187,5 +190,9 @@ else
   echo "[*] Launching Z5 II interactive QEMU..."
   echo "    FW:  $FW"
   echo "    QMP: $RUN_DIR/qmp.sock"
-  exec "${CMD[@]}"
+  if [[ "$VERBOSE" -eq 1 ]]; then
+    exec "${CMD[@]}"
+  else
+    exec "${CMD[@]}" 2> >(grep --line-buffered -vE '^(Z9_152C_CONFIG|Z9_1530_CONFIG) ' >&2)
+  fi
 fi

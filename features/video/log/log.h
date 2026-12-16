@@ -17,7 +17,7 @@ typedef struct z52_log_state {
     uint32_t requested_mode;   /* +0x08: 0=N-Log, 1=S-Log3, 2=Log3G10 */
     uint32_t applied_mode;     /* +0x0C: currently active mode in .data */
     uint32_t view_assist_mode; /* +0x10: active View Assist LUT mode */
-    uint32_t backup_ready;     /* +0x14: 1 once stock .data tables are backed up */
+    uint32_t backup_ready;     /* +0x14: 1 once stock ISP .data tables are backed up */
     uint32_t apply_count;      /* +0x18: number of custom Log swaps applied */
     uint32_t restore_count;    /* +0x1C: number of restorations back to stock */
     uint32_t persist_loaded;   /* +0x20: 1 once SNOR-persisted setting has been synced */
@@ -34,8 +34,12 @@ typedef struct z52_log_backup {
     int16_t  cpxs[32 * 6];
     uint8_t  va_mat_lcd[24];
     uint8_t  va_mat_evf[24];
+    uint8_t  va_mat_lcd1[24];
+    uint8_t  va_mat_evf1[24];
     uint8_t  va_curb_lcd[128];
     uint8_t  va_curb_evf[128];
+    uint8_t  va_curb_lcd1[128];
+    uint8_t  va_curb_evf1[128];
 } z52_log_backup_t;
 
 typedef struct z52_log_ram {
