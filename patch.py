@@ -6,15 +6,17 @@ Examples:
   python3 patch.py --preset default
   python3 patch.py --preset full
   python3 patch.py --build-loader
-  python3 patch.py --build-patch
-  python3 patch.py --build-patch --features log,log_lut,photo_lut
+  python3 patch.py --build-patch --loader-manifest build/loader/loader_manifest.json
+  python3 patch.py --build-patch --loader-manifest build/loader/loader_manifest.json --features log,log_lut,photo_lut
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -40,12 +42,17 @@ from z52patch.wl_patch import (  # noqa: E402
     LOADER_ABI_VERSION,
     LOADER_HOOK_SLOTS,
     LOADER_MAX_SUBS,
+    LOADER_TARGET,
+    WL_DATA_SAFE_LIMIT,
     WL_LOAD_VA,
     RuntimeDataPatcher,
     SymbolicSymMap,
+    atomic_write_bytes,
     build_wl_patch,
     check_loader_reflash_needed,
     compute_loader_abi_hash,
+    verify_loader_manifest,
+    verify_wl_patch_against_manifest,
     write_loader_manifest,
 )
 
@@ -190,9 +197,12 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         },
     )
 
-    doc = write_loader_manifest(manifest_path, loader_hash=loader_hash, loader_id=loader_id)
-    doc["loader_symbols"] = exported_loader_syms
-    manifest_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    write_loader_manifest(
+        manifest_path,
+        loader_hash=loader_hash,
+        loader_id=loader_id,
+        loader_symbols=exported_loader_syms,
+    )
 
     print(json.dumps(result["verification"], indent=2))
     print(f"\n[+] Built & verified loader: {result['eg_output']}")
@@ -205,11 +215,37 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         print("    (Existing camera loader already matches this ABI & binary.)")
 
 
+def _publish_wl_patch_outputs(
+    *,
+    out_dir: Path,
+    patch_bytes: bytes,
+    patch_manifest_bytes: bytes,
+    stage_gen_dir: Path,
+) -> tuple[Path, Path]:
+    """Atomically publish verified WL.PATCH, patch_manifest.json, and gen/ files into out_dir."""
+    out_patch = out_dir / "Z52" / "WL.PATCH"
+    out_manifest = out_dir / "patch_manifest.json"
+    out_gen = out_dir / "gen"
+
+    # Publish generated headers/sources first, then metadata, then WL.PATCH atomically.
+    for src_file in sorted(stage_gen_dir.rglob("*")):
+        if src_file.is_file():
+            rel = src_file.relative_to(stage_gen_dir)
+            atomic_write_bytes(out_gen / rel, src_file.read_bytes())
+
+    atomic_write_bytes(out_manifest, patch_manifest_bytes)
+    atomic_write_bytes(out_patch, patch_bytes)
+    return out_patch, out_manifest
+
+
 def cmd_build_patch(args: argparse.Namespace) -> None:
-    loader_manifest_path = args.loader_manifest or (DEFAULT_LOADER_DIR / "loader_manifest.json")
+    if args.loader_manifest is None:
+        raise SystemExit(
+            "ERROR: --build-patch requires explicit --loader-manifest <path> for the target resident loader "
+            "(refusing to auto-select build/loader/loader_manifest.json or build with loader_id=0)."
+        )
+    loader_manifest_path = args.loader_manifest
     out_dir = args.out_dir or DEFAULT_SD_DIR
-    gen_dir = out_dir / "gen"
-    gen_dir.mkdir(parents=True, exist_ok=True)
 
     requested: list[str] = []
     if args.preset:
@@ -225,70 +261,7 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
     if not dyn_features:
         raise SystemExit("No dynamic C features selected for WL.PATCH.")
 
-    loader_id = 0
-    loader_hash = ""
-    loader_syms: dict[str, int] = {}
-    if loader_manifest_path.exists():
-        ldoc = json.loads(loader_manifest_path.read_text(encoding="utf-8"))
-        loader_id = int(str(ldoc.get("loader_id", "0")), 16)
-        loader_hash = str(ldoc.get("loader_hash", ""))
-        loader_syms = {k: int(v, 16) for k, v in ldoc.get("loader_symbols", {}).items()}
-
-    # Reserve feature RAM slots in STATE_RAM_VA + CORE_RAM_SIZE (including gate's NV12 fast_lut cache)
-    ram = RamAllocator()
-    for feat in resolved:
-        if feat.ram_bytes > 0:
-            ram.reserve(feat.name, feat.ram_bytes, align=feat.ram_align)
-
-    ram_lines = ["/* Auto-generated feature RAM slots for WL.PATCH. */", "#ifndef Z52_RAM_SLOTS_H", "#define Z52_RAM_SLOTS_H", ""]
-    for fname, info in ram.slots.items():
-        macro = f"Z52_RAM_{fname.upper()}_VA"
-        sz_macro = f"Z52_RAM_{fname.upper()}_SIZE"
-        ram_lines.append(f"#define {macro:<32} {info['va']:#012x}ULL")
-        ram_lines.append(f"#define {sz_macro:<32} {info['size']:#x}u")
-    ram_lines.extend(["", "#endif /* Z52_RAM_SLOTS_H */", ""])
-    (gen_dir / "z52_ram_slots.h").write_text("\n".join(ram_lines), encoding="utf-8")
-
-    # Collect declarative menu specs from selected dynamic features
-    menu_specs = []
-    for feat in dyn_features:
-        menu_specs.extend(feat.menu_items())
-
-    # Generate multi-domain menu tables & feature headers sharing ctx.text_slots
-    builder = PatchBuilder()
-    ctx = BuildContext(
-        builder=builder,
-        gen_dir=gen_dir,
-        enabled_features=tuple(f.name for f in dyn_features),
-        ram_slots=dict(ram.slots),
-    )
-    if menu_specs:
-        ctx.menu_items = generate_menu_tables_header(
-            builder.img,
-            menu_specs,
-            gen_dir / "z52_menu_gen.h",
-            slot_allocator=ctx.text_slots,
-        )
-    for feat in dyn_features:
-        feat.generate_headers(ctx)
-
-    # Record verified runtime .data hooks (menus + feature apply_hooks) via RuntimeDataPatcher
-    recorder = RuntimeDataPatcher(builder.img)
-    rec_ctx = BuildContext(
-        builder=recorder,  # type: ignore[arg-type]
-        gen_dir=gen_dir,
-        enabled_features=ctx.enabled_features,
-        ram_slots=ctx.ram_slots,
-        text_slots=ctx.text_slots,
-        menu_items=ctx.menu_items,
-        symbols=SymbolicSymMap(),
-    )
-    if menu_specs:
-        apply_menu_hooks(recorder, rec_ctx, menu_specs)  # type: ignore[arg-type]
-    for feat in dyn_features:
-        feat.apply_hooks(rec_ctx)
-
-    # Map HookSpec call sites to resident LOADER_HOOK_SLOTS (validating orig_callee & sorting by priority)
+    # Map HookSpec call sites to resident LOADER_HOOK_SLOTS BEFORE touching disk or building
     slot_by_va = {int(s["call_va"]): s for s in LOADER_HOOK_SLOTS}
     used_slots: list[str] = []
     hook_entries: list[tuple[int, int, int, int, str]] = []  # (slot_id, stage_id, priority, order_idx, fn)
@@ -332,95 +305,234 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
     hook_entries.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
     hook_regs: list[tuple[int, int, str]] = [(sid, st, fn) for sid, st, _prio, _ord, fn in hook_entries]
 
-    # Generate gen/z52_wl_entry.c with wl_patch_init(const z52_loader_api_t *api)
-    entry_lines = [
-        "/* Auto-generated WL.PATCH entry point (registers ticks, hooks, and runtime .data tables). */",
-        '#include "z52_loader_api.h"',
-        '#include "z52_menu_kit.h"',
-        "",
-    ]
-    tick_fns: list[str] = []
-    for feat in dyn_features:
-        if feat.tick_fn:
-            tick_fns.append(feat.tick_fn)
-            entry_lines.append(f"extern void {feat.tick_fn}(void);")
-    seen_hooks: set[str] = set()
-    for _sid, _st, hfn in hook_regs:
-        if hfn not in seen_hooks:
-            seen_hooks.add(hfn)
-            entry_lines.append(f"extern void {hfn}(uint64_t *regs);")
-    entry_lines.extend(recorder.emit_c_decls())
+    # Strict pre-build manifest pairing validation (NEVER touch out_dir if this fails!)
+    try:
+        validated = verify_loader_manifest(
+            loader_manifest_path,
+            expected_abi=LOADER_ABI_VERSION,
+            expected_target=LOADER_TARGET,
+            expected_slots=LOADER_HOOK_SLOTS,
+            required_slots=used_slots,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: Loader manifest pairing check failed: {exc}")
 
-    entry_lines.extend([
-        "",
-        '__attribute__((section(".text.entry")))',
-        "int wl_patch_init(const z52_loader_api_t *api) {",
-        "    if (!api || api->abi_version != Z52_LOADER_ABI_VERSION) return -1;",
-    ])
-    for tfn in tick_fns:
-        entry_lines.append(f"    if (api->register_tick({tfn}) != 0) return -2;")
-    for sid, stage_id, hfn in hook_regs:
-        entry_lines.append(f"    if (api->register_hook({sid}u, {stage_id}u, {hfn}) != 0) return -3;")
-    # Apply .data patches LAST so any earlier registration failure leaves stock .data untouched
-    entry_lines.extend(recorder.emit_c_apply_stmts())
-    if menu_specs:
-        entry_lines.append("    z52_menu_refresh_all_texts();")
-    entry_lines.extend([
-        "    return 0;",
-        "}",
-        "",
-    ])
-    entry_c = gen_dir / "z52_wl_entry.c"
-    entry_c.write_text("\n".join(entry_lines), encoding="utf-8")
+    # Stage ALL generated headers, C entry code, WL.PATCH, and patch_manifest.json in a temp dir first
+    build_tag = args.name or "z52-sd"
+    with tempfile.TemporaryDirectory(prefix="z52_wl_stage_") as stage_td:
+        stage_dir = Path(stage_td)
+        stage_gen = stage_dir / "gen"
+        stage_gen.mkdir(parents=True, exist_ok=True)
 
-    # Collect unique C sources (z52_menu_kit.c & Layer-2 drivers live inside WL.PATCH so loader stays minimal!)
-    resident_names = {"z52_gate.c", "z52_persist.c", "z52_fs.c", "z52_loader.c", "z52_osd.c", "z52_fwver.c"}
-    c_sources: list[Path] = [entry_c]
-    seen_c_sources: set[Path] = {entry_c.resolve()}
-    if menu_specs:
-        mk = RUNTIME_DIR / "z52_menu_kit.c"
-        c_sources.append(mk)
-        seen_c_sources.add(mk.resolve())
-    inc_dirs: list[Path] = [gen_dir, RUNTIME_DIR, FW_DIR]
-    seen_inc_dirs: set[Path] = {p.resolve() for p in inc_dirs}
-    for feat in resolved:
-        for src in feat.c_sources:
-            if src.name in resident_names:
-                continue
-            rsrc = src.resolve()
-            if rsrc not in seen_c_sources:
-                seen_c_sources.add(rsrc)
-                c_sources.append(src)
-        for inc in feat.include_dirs:
-            rinc = inc.resolve()
-            if rinc not in seen_inc_dirs:
-                seen_inc_dirs.add(rinc)
-                inc_dirs.append(inc)
+        # Reserve feature RAM slots in STATE_RAM_VA + CORE_RAM_SIZE (including gate's NV12 fast_lut cache)
+        ram = RamAllocator()
+        for feat in resolved:
+            if feat.ram_bytes > 0:
+                ram.reserve(feat.name, feat.ram_bytes, align=feat.ram_align)
 
-    ext_syms = dict(FW_FUNCS)
-    ext_syms.update(loader_syms)
+        ram_lines = [
+            "/* Auto-generated feature RAM slots for WL.PATCH. */",
+            "#ifndef Z52_RAM_SLOTS_H",
+            "#define Z52_RAM_SLOTS_H",
+            "",
+        ]
+        for fname, info in ram.slots.items():
+            macro = f"Z52_RAM_{fname.upper()}_VA"
+            sz_macro = f"Z52_RAM_{fname.upper()}_SIZE"
+            ram_lines.append(f"#define {macro:<32} {info['va']:#012x}ULL")
+            ram_lines.append(f"#define {sz_macro:<32} {info['size']:#x}u")
+        ram_lines.extend(["", "#endif /* Z52_RAM_SLOTS_H */", ""])
+        (stage_gen / "z52_ram_slots.h").write_text("\n".join(ram_lines), encoding="utf-8")
 
-    out_patch = out_dir / "Z52" / "WL.PATCH"
-    patch_bytes, hdr, _syms = build_wl_patch(
-        c_sources,
-        include_dirs=inc_dirs,
-        external_symbols=ext_syms,
-        entry="wl_patch_init",
-        loader_id=loader_id,
-        feature_mask=0xFFFFFFFF,
-        build_tag=args.name or "z52-sd",
-        out_path=out_patch,
-    )
+        # Collect declarative menu specs from selected dynamic features
+        menu_specs = []
+        for feat in dyn_features:
+            menu_specs.extend(feat.menu_items())
 
-    reflash_needed, banner = check_loader_reflash_needed(
-        loader_manifest_path,
-        loader_hash,
-        required_slots=used_slots,
-    )
+        # Generate multi-domain menu tables & feature headers sharing ctx.text_slots
+        builder = PatchBuilder()
+        ctx = BuildContext(
+            builder=builder,
+            gen_dir=stage_gen,
+            enabled_features=tuple(f.name for f in dyn_features),
+            ram_slots=dict(ram.slots),
+        )
+        if menu_specs:
+            ctx.menu_items = generate_menu_tables_header(
+                builder.img,
+                menu_specs,
+                stage_gen / "z52_menu_gen.h",
+                slot_allocator=ctx.text_slots,
+            )
+        for feat in dyn_features:
+            feat.generate_headers(ctx)
+
+        # Record verified runtime .data hooks (menus + feature apply_hooks) via RuntimeDataPatcher
+        recorder = RuntimeDataPatcher(builder.img)
+        rec_ctx = BuildContext(
+            builder=recorder,  # type: ignore[arg-type]
+            gen_dir=stage_gen,
+            enabled_features=ctx.enabled_features,
+            ram_slots=ctx.ram_slots,
+            text_slots=ctx.text_slots,
+            menu_items=ctx.menu_items,
+            symbols=SymbolicSymMap(),
+        )
+        if menu_specs:
+            apply_menu_hooks(recorder, rec_ctx, menu_specs)  # type: ignore[arg-type]
+        for feat in dyn_features:
+            feat.apply_hooks(rec_ctx)
+
+        # Generate gen/z52_wl_entry.c with wl_patch_init(const z52_loader_api_t *api)
+        entry_lines = [
+            "/* Auto-generated WL.PATCH entry point (registers ticks, hooks, and runtime .data tables). */",
+            '#include "z52_loader_api.h"',
+            '#include "z52_menu_kit.h"',
+            "",
+        ]
+        tick_fns: list[str] = []
+        for feat in dyn_features:
+            if feat.tick_fn:
+                tick_fns.append(feat.tick_fn)
+                entry_lines.append(f"extern void {feat.tick_fn}(void);")
+        seen_hooks: set[str] = set()
+        for _sid, _st, hfn in hook_regs:
+            if hfn not in seen_hooks:
+                seen_hooks.add(hfn)
+                entry_lines.append(f"extern void {hfn}(uint64_t *regs);")
+        entry_lines.extend(recorder.emit_c_decls())
+
+        entry_lines.extend([
+            "",
+            '__attribute__((section(".text.entry")))',
+            "int wl_patch_init(const z52_loader_api_t *api) {",
+            "    if (!api || api->abi_version != Z52_LOADER_ABI_VERSION) return -1;",
+        ])
+        for tfn in tick_fns:
+            entry_lines.append(f"    if (api->register_tick({tfn}) != 0) return -2;")
+        for sid, stage_id, hfn in hook_regs:
+            entry_lines.append(f"    if (api->register_hook({sid}u, {stage_id}u, {hfn}) != 0) return -3;")
+        # Apply .data patches LAST so any earlier registration failure leaves stock .data untouched
+        entry_lines.extend(recorder.emit_c_apply_stmts())
+        if menu_specs:
+            entry_lines.append("    z52_menu_refresh_all_texts();")
+        entry_lines.extend([
+            "    return 0;",
+            "}",
+            "",
+        ])
+        entry_c = stage_gen / "z52_wl_entry.c"
+        entry_c.write_text("\n".join(entry_lines), encoding="utf-8")
+
+        # Collect unique C sources (z52_menu_kit.c & Layer-2 drivers live inside WL.PATCH so loader stays minimal!)
+        resident_names = {"z52_gate.c", "z52_persist.c", "z52_fs.c", "z52_loader.c", "z52_osd.c", "z52_fwver.c"}
+        c_sources: list[Path] = [entry_c]
+        seen_c_sources: set[Path] = {entry_c.resolve()}
+        if menu_specs:
+            mk = RUNTIME_DIR / "z52_menu_kit.c"
+            c_sources.append(mk)
+            seen_c_sources.add(mk.resolve())
+        inc_dirs: list[Path] = [stage_gen, RUNTIME_DIR, FW_DIR]
+        seen_inc_dirs: set[Path] = {p.resolve() for p in inc_dirs}
+        for feat in resolved:
+            for src in feat.c_sources:
+                if src.name in resident_names:
+                    continue
+                rsrc = src.resolve()
+                if rsrc not in seen_c_sources:
+                    seen_c_sources.add(rsrc)
+                    c_sources.append(src)
+            for inc in feat.include_dirs:
+                rinc = inc.resolve()
+                if rinc not in seen_inc_dirs:
+                    seen_inc_dirs.add(rinc)
+                    inc_dirs.append(inc)
+
+        ext_syms = dict(FW_FUNCS)
+        ext_syms.update(validated.symbols)
+
+        stage_patch = stage_dir / "Z52" / "WL.PATCH"
+        patch_bytes, _hdr, _syms = build_wl_patch(
+            c_sources,
+            include_dirs=inc_dirs,
+            external_symbols=ext_syms,
+            entry="wl_patch_init",
+            loader_id=validated.loader_id,
+            feature_mask=0xFFFFFFFF,
+            build_tag=build_tag,
+            out_path=stage_patch,
+            load_va=validated.load_va,
+            code_max=validated.code_max,
+            data_va=validated.data_va,
+            data_max=min(WL_DATA_SAFE_LIMIT, validated.data_max),
+        )
+
+        # Re-read staged artifact and verify WL header/CRC/bounds against the validated loader manifest
+        staged_bytes = stage_patch.read_bytes()
+        hdr = verify_wl_patch_against_manifest(staged_bytes, validated)
+
+        patch_manifest_doc = {
+            "mode": "wl_patch",
+            "target": validated.target,
+            "build_tag": hdr.build_tag,
+            "features": [f.name for f in dyn_features],
+            "resolved_features": [f.name for f in resolved],
+            "wl_patch_file": "Z52/WL.PATCH",
+            "wl_patch_bytes": len(staged_bytes),
+            "wl_patch_sha256": hashlib.sha256(staged_bytes).hexdigest(),
+            "header": {
+                "magic": hdr.magic.decode("ascii"),
+                "abi_version": hdr.abi_version,
+                "loader_id": f"{hdr.loader_id:#010x}",
+                "flags": f"{hdr.flags:#x}",
+                "load_va": f"{hdr.load_va:#010x}",
+                "entry_va": f"{hdr.entry_va:#010x}",
+                "data_va": f"{hdr.data_va:#012x}",
+                "code_size": hdr.code_size,
+                "data_size": hdr.data_size,
+                "bss_size": hdr.bss_size,
+                "crc32": f"{hdr.crc32:#010x}",
+                "feature_mask": f"{hdr.feature_mask:#010x}",
+                "build_tag": hdr.build_tag,
+            },
+            "pairing": {
+                "baseline_source": validated.baseline_source,
+                "loader_manifest": str(validated.manifest_path),
+                "loader_abi_version": validated.abi_version,
+                "loader_id": f"{validated.loader_id:#010x}",
+                "loader_hash": validated.loader_hash,
+                "loader_slot_count": len(validated.hook_slots),
+                "used_slots": list(used_slots),
+                "verified_against_loader_main": validated.verified_loader_main,
+                "loader_main_sha256": validated.loader_main_sha256,
+                "camera_installed_state": "unknown",
+            },
+            "ram_slots": ram.slots,
+            "ticks": tick_fns,
+            "hooks": [
+                {"slot_id": sid, "stage": "before" if st == 0 else "after", "fn": hfn}
+                for sid, st, hfn in hook_regs
+            ],
+            "runtime_data_patch_count": len(recorder.ops),
+            "menu_count": len(menu_specs),
+        }
+        stage_manifest_bytes = (json.dumps(patch_manifest_doc, indent=2) + "\n").encode("utf-8")
+        # Sanity-verify serialized metadata before publishing
+        if json.loads(stage_manifest_bytes.decode("utf-8"))["wl_patch_sha256"] != patch_manifest_doc["wl_patch_sha256"]:
+            raise RuntimeError("Staged patch_manifest.json serialization round-trip failed")
+
+        # Atomically publish into out_dir ONLY after every check passes
+        out_patch, out_manifest = _publish_wl_patch_outputs(
+            out_dir=out_dir,
+            patch_bytes=staged_bytes,
+            patch_manifest_bytes=stage_manifest_bytes,
+            stage_gen_dir=stage_gen,
+        )
 
     print(f"[*] Mode:     Dynamic SD Patch (Z52/WL.PATCH)")
     print(f"[*] Features: {', '.join(f.name for f in dyn_features)}")
-    print(f"[+] Built:    {out_patch} ({len(patch_bytes)} bytes)")
+    print(f"[+] Built:    {out_patch} ({len(staged_bytes)} bytes)")
+    print(f"    Manifest: {out_manifest}")
     print(f"    Header:   magic={hdr.magic.decode()} abi=v{hdr.abi_version} loader_id={hdr.loader_id:#010x}")
     print(f"    Layout:   load_va={hdr.load_va:#x} entry_va={hdr.entry_va:#x} data_va={hdr.data_va:#x}")
     print(f"    Sizes:    code={hdr.code_size}B data={hdr.data_size}B bss={hdr.bss_size}B crc32={hdr.crc32:#010x}")
@@ -428,9 +540,11 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
         f"    Dynamic:  {len(tick_fns)} ticks, {len(hook_regs)} hooks, "
         f"{len(menu_specs)} menus, {len(recorder.ops)} runtime .data patches"
     )
-    print(f"\n{banner}")
-    if reflash_needed and not loader_manifest_path.exists():
-        print("    Tip: run `python3 patch.py --build-loader` first to generate build/loader/loader_manifest.json.")
+    print(
+        f"    Pairing:  baseline={validated.baseline_source} loader_id={validated.loader_id:#010x} "
+        f"abi=v{validated.abi_version} slots={len(validated.hook_slots)} "
+        f"(file pairing verified; camera installed state unknown)"
+    )
 
 
 def main() -> None:
