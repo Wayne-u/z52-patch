@@ -7,6 +7,8 @@
 | 选择模块、分配 RAM、注册挂点 | [功能与架构](FEATURES_AND_ARCH.md) | `features/__init__.py`、`runtime/z52_ram.h`、`z52patch/wl_patch.py` |
 | 核对 Loader、运行 QEMU、排查卡死 | [测试与排障](DEV_TESTING_AND_PITFALLS.md) | 同一构建的 manifest、`tools/selftest.py`、`tools/z52_ctl.py` |
 | 查传感器计划、读出尺寸和码率表 | [IMX410 与 N-RAW](Z52_IMX410_SENSOR_MODES.md) | `firmware/z52_c120/z52_og_addrs.h`、原厂 MAIN |
+| 核对 RAW 预拍与 Loader v2 设计 | [正式版交互与文件结果](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md#01-正式版交互与文件结果) | 参考交互、原厂证据、资源所有权、候选架构 |
+| 接手 RAW 预拍研究与后续开发 | [Agent 交接与任务卡](RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md) | 任务依赖、验收与回退、[当前验证记录](DEV_TESTING_AND_PITFALLS.md#raw-预拍只读复核) |
 | 调整拍照或视频色彩、伪色和 JPEG | [ISP 与 DISP](Z52_ISP_DISP_COLOR_RE.md) | `runtime/z52_isp_mipu.c`、`z52_disp_va.c`、`z52_lv_pipe.c` |
 | 修改菜单、事件、文本或版本页 | [原生菜单](Z52_UI_AND_MENU_RE.md) | `firmware/z52_c120/menu_catalog.py`、`z52patch/menu_gen.py`、`runtime/z52_menu_kit.c` |
 | 查包格式、代码洞、MMU 和外设 | [底层技术参考](Z52_TECHNICAL_NOTES.md) | `firmware/z52_c120/package.json`、`symbols.py`、`runtime/z52_mem.h` |

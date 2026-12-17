@@ -221,6 +221,29 @@ QEMU 通过 QSD1 注入 WL.PATCH，从原厂菜单依次切换以下 30p 模式�
 
 本次文档复核另跑了静态 full 无头启动，日志进入 NV12 取景并生成 1024×682 截图。上表沿用此前动态测试记录。物理卡 FAT32/exFAT 读写、持续录制、时序和散热仍需实机确认。
 
+## RAW 预拍只读复核
+
+2026-12-17，见 [RAW 预拍与 Loader v2 设计评审](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md)。在仓库根目录执行。第一条只依赖仓库和 Python，后面三条为可选的 Unicorn 指令切片验证。
+
+```bash
+python3 -B tools/research/verify_raw_precapture.py
+deps=$(mktemp -d)
+python3 -m pip install --target "$deps" --only-binary=:all: unicorn==2.1.4
+PYTHONPATH="$deps" python3 -B tools/research/verify_raw_precapture.py --emulate
+```
+
+**宿主静态复核通过**。用 `Image` 校验 C1.20 MAIN 去除末尾 CRC16 的工作副本。原厂常规与 TDEC 表分别查到 76 和 48 个不同的回调地址，共有 45 个。核对当前 63 处原始分支和 97 种非空、依赖解析去重后的功能组合。9 个候选共享组内的订阅序列一致，连同 22 个独立槽共 31 槽。full 的注册数按此方案从 109 降到 46。该检查不生成跳板，也未执行 v2。
+
+**宿主指令切片通过**。Unicorn 2.1.4 执行原厂代码，合成内存及文件 ID，成员大小估算、日志、文件服务和释放调用使用桩。FX 条件下 TENC 配置为 9,186,816 B。SDR 模式 0、1、3 分别产生类型 [0,2]、[2]、[0]。单独执行 PID 0x3E 预算和布局指令，在类别 3、模式 0 下有 RAW 容量但两个描述符头仍为零。沿用类别 3、模式 3 的 JPEG 布局，路由 0、1、2 分别触发 2、2、4 次准备，RAW 条带描述符保持全零。+0x131 置位后两组均跳过准备。分别模拟提前释放和跳过释放，再强制进入析构切片，两例都只调用一次释放桩。未验证真实任务顺序。
+
+**现有工程自检通过**。`PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py` 的 77 个宿主用例及五阶段检查通过，含临时包校验和各预设 dry-run。上述专项脚本单独运行。
+
+**本地 v1 清单差异**。本次检查时，`build/loader/loader_manifest.json` 为 54 槽、ID `0x019df2e6`，槽 5 为 `nraw_rate_3`。`build/nraw-safe/loader/loader_manifest.json` 与 `build/architecture-cleanup/loader/manifest.json` 对应的基线为 63 槽、ID `0x2bad793d`，槽 5 为 `lv_window_0`，常驻代码洞使用 23,528 B。未覆盖这些清单，无法由此推定机身版本。
+
+**QEMU 未运行**。无固件改动。SD、JPEG 桩及 TCG 计时不能验证硬件码流和写卡背压。
+
+**实机未运行**。未刷机、未写卡、未生成 NEF。实际模式、每帧编码长度、异步消费者、卡速、回放和解码仍待验证。
+
 ## 复核 ROM 调用点
 
 以下示例从仓库根目录的 Python 环境执行。用 `Image` 读取 VA，再封装带可执行节的 ELF64，便于 llvm-objdump 显示正确的分支目标。

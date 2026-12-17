@@ -231,14 +231,16 @@ C1.20 的 N-RAW 码率复制函数为 `0x40D2167C`，在 `0x40D20214`、`0x40D21
 
 ### 内存池与单帧预算
 
-下表前三项按原厂 MAIN 中的小端 `<III` 读取，顺序为总字节数、每槽字节数、槽数。第四项只核对到大小常量，条带的内容和生命周期需要单独跟踪。
+下表按原厂 MAIN 中的小端 `<III` 读取，顺序为总字节数、每槽字节数、槽数。各行来自不同布局，不能累加。
 
 | 池或用途 | VA | 单槽或条带大小 | 数量 | 总字节数 |
 | --- | --- | ---: | ---: | ---: |
 | H.265 输入帧面 0x49 | 0x0A02B4757C | 0xFC0000 | 42 | 693,633,024 |
 | H.265 码流环 0x50 | 0x0A02B476BC | 0x9F3400 | 5 | 52,167,680 |
 | N-RAW 环形缓冲 | 0x0A02B47A1C | 0x767600 | 174 | 1,350,841,344 |
-| 预拍 HE 条带候选 0x3F | 0x0A02B46264、0x0A02B46D40 | 0x8E0800 | 待核 | 待核 |
+| Mode 1 预拍 HE 候选池 0x3F | 0x0A02B4741C | 0x470400 | 450 | 2,094,336,000 |
+
+静照 FX 的分配表 `0x0A02B46264`、`0x0A02B46D40` 给出 0x8E0800（9,308,160 B），相当于两个 0x3F 物理槽。请求类型 12 在合成 FX 输入下得出向下对齐的 9,186,816 B 配置长度，每帧有效长度仍须核对。
 
 `z52_og_budget_before()` 检查电影 N-RAW 请求类型 10，避开静照 HE 类型 12。按 `factor × 编码宽 × 编码高 / 80` 取整并向上对齐 512 B。6060×4040 在 factor 25 时需要 7,650,816 B，factor 30 则需要 9,181,184 B，超过单槽 7,763,456 B。超限时改用索引 8。环形池总容量无法抵消单槽溢出。
 
@@ -288,7 +290,7 @@ C1.20 的 N-RAW 码率复制函数为 `0x40D2167C`，在 `0x40D20214`、`0x40D21
 
 ### C15 / C30 连拍和预拍 RAW（NEF）
 
-0x44017DCB 有 `PreReleaseBurst` 字符串，拍照池存在 9,308,160 B 的条带大小。参考 [precapture.c](https://github.com/RdWing/z63patch/blob/bf6874f/native/arm_time/groups/precapture.c) 的 JPEG-only 模式字、HE 条带 E 和 TDEC 释放路径，先确认本机是否保留可封装的完整 RAW 数据。原设想是 0.5–1 秒短预拍。先验证单次 RAW+JPEG、取消和连续两轮的缓冲归还，再评估 RAW-only、连拍深度及 SD 回写。
+0x44017DCB 有 `PreReleaseBurst` 字符串。参考 [precapture.c](https://github.com/RdWing/z63patch/blob/bf6874f/native/arm_time/groups/precapture.c) 复核了本机前端条带 E、预拍环、TDEC 释放和文件准备路径。高速类别下仅改文件模式仍可能缺少 RAW 和预览描述符头。正式目标见[原生画质联动设计](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md#01-正式版交互与文件结果)，验证顺序见[交接稿 §8](RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md#8-观测和功能实施任务)。当前尚未通过实机验证。
 
 ### ProRes 422 HQ、422、LT、Proxy 与 RAW HQ
 
