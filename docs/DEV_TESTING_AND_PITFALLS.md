@@ -244,6 +244,46 @@ PYTHONPATH="$deps" python3 -B tools/research/verify_raw_precapture.py --emulate
 
 **实机未运行**。未刷机、未写卡、未生成 NEF。实际模式、每帧编码长度、异步消费者、卡速、回放和解码仍待验证。
 
+### B0 + R1–R5 + D0 离线研究与架构评审复核（2026-12-18）
+
+基线：Git `HEAD = 1a60de7`（父提交 `558d22e`），原厂 `unpacked_z52/eg2270_0120i0.bi` 只读未改（整文件 SHA-256 `b00b635f2d62d025545aec7dcaa2e9ef3a2ba866a6b937188ce67c8a535027d8`）。综合结论与独立常驻变更评审包见 [D0 综合决策报告](research/raw_precapture/D0.md)，五项分报告见 [R1](research/raw_precapture/R1.md)、[R2](research/raw_precapture/R2.md)、[R3](research/raw_precapture/R3.md)、[R4](research/raw_precapture/R4.md)、[R5](research/raw_precapture/R5.md)。
+
+**复现命令**（仓库根目录执行；`--emulate` 需在隔离临时目录安装 `unicorn==2.1.4`，不污染工作区）：
+
+```bash
+python3 -B tools/research/verify_raw_precapture.py
+python3 -B tools/research/r1_verify.py
+python3 -B tools/research/r2_he_length_verify.py
+python3 -B tools/research/r3_verify_lifecycle.py
+python3 -B tools/research/r3_interleaving_model.py
+python3 -B tools/research/r4_nef_desc.py
+python3 -B tools/research/r5_pool_audit.py
+python3 -B tools/research/r5_backpressure_sim.py
+python3 -B tools/research/r5_hook_abi_audit.py
+PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
+
+# 含 Unicorn 2.1.4 指令切片（隔离依赖）
+deps=$(mktemp -d)
+python3 -m pip install --quiet --target "$deps" --only-binary=:all: unicorn==2.1.4
+PYTHONPATH="$deps" python3 -B tools/research/verify_raw_precapture.py --emulate
+PYTHONPATH="$deps" python3 -B tools/research/r1_verify.py --emulate
+PYTHONPATH="$deps" python3 -B tools/research/r2_he_length_verify.py --emulate
+PYTHONPATH="$deps" python3 -B tools/research/r3_verify_lifecycle.py --emulate
+PYTHONPATH="$deps" python3 -B tools/research/r4_nef_desc.py --emulate
+rm -rf "$deps"
+```
+
+- **宿主（静态 + Unicorn 2.1.4 切片 + 宿主模型）—— 全部通过**：
+  - **B0 基线 & 清单审计**：`verify_raw_precapture.py --emulate` 通过（常规/TDEC/共用 `76/48/45`、Loader `63` 物理点/`31` 候选逻辑槽/`97` 去重组合/`full` `109 → 46`）；`selftest.py` 77/77 单测与五阶段自检通过。`build/loader/loader_manifest.json` 仍为 54 槽旧文件 `0x019df2e6`（`slot 5 = nraw_rate_3`），`build/nraw-safe/loader/loader_manifest.json` 与 `build/architecture-cleanup/loader/manifest.json` 匹配当前 63 槽源码 `0x2bad793d`（`slot 5 = lv_window_0`）；**物理机身已安装版本未知**。
+  - **R1（驱动/属性/预约/UI）**：`r1_verify.py --emulate` 全部静态断言（12 属性、34 分支、调用者集、d3/速度表、UI `0x01A→0x02D`/Flag `0x1B`/拨轮/i 菜单/HUD）与 8/8 Unicorn 切片通过。纠偏 `A+0x4C`（`prop[0x2026]=3..6`）为 HSFC+ 速度 `C30/C120/C60/C15`（真画幅为 `prop[0x2024]→M+0x26C`）；证实 `0x06000502/03/04` 不被高速模式覆写、局部 `Q` 同步无逃逸、照片画质叶页为 `0x02D`。
+  - **R2（条带长度/完成/边界）**：`r2_he_length_verify.py --emulate` 全部 35 分支、21 指令、7 组 Unicorn 切片与 23/23 正反例通过。证实无逐帧硬件/DMA 字节数写回（`E+0x48==0`、`B+0x88` 帧 1 清零）、`121,344 B` 精确等于 `30×4040 + 144`（10/10 匹配常规表 `0x0A02B46254`）。
+  - **R3（文件服务/最后读/回收）**：`r3_verify_lifecycle.py --emulate`（68 静态断言 + 6 组切片）与 `r3_interleaving_model.py`（9/9 并发交错场景）通过。证实 G1 = 双 SD 槽 0/1、G2 = `"P:"` 联机/PTP（含 `rc=2` 100 ms 重试、跨 G1/G2 无回滚）、VFS `w5=2` 零拷贝由 Close `TWF_ANDW(0xE)` 收拢、50 ms 延迟刷盘、`E`/PID `0x3F` 无原厂引用计数（`0x4101F65C(NULL)` 崩溃）、`J+0x6560` 为 40 B 描述符指针、12 处 `0x40E7190C` 调用者、`0x40E7EAE4`/`F108` 丢弃准备返回值。
+  - **R4（NEF 描述符/预览/元数据）**：`r4_nef_desc.py --emulate` 全部 45 处 BL、22 vs 18 阶段差异与 4 组 Unicorn 切片（含 `NormalBaseline` vs `BadA/B/C/GoodD/GoodE/AuxCheck` 完整 TIFF 解析及双组 `0x40E7EAE0`/`F104` `before` 交接窗口）通过。证实保持 `M+0x294==3` 杜绝二次 TENC、HSFC+ Normal（`M+0x290=1`）下 `PID 0x3E` 为 `8,601,088 B`（2 块，63 帧上限）、修复 `M+0x2AC=2` 与 `0x41032324` CropArea 后与正常基线逐标签一致（内嵌 Normal 预览使单张 NEF 增至 ~13.5–14.0 MB）。
+  - **R5（IMB/背压/ABI/挂点）**：`r5_pool_audit.py`、`r5_backpressure_sim.py`（18 组离散事件场景零泄露）、`r5_hook_abi_audit.py`（63 处/26 被调函数/97 组合/`RuntimeDataPatcher`/14 候选点）全部通过。证实 `PID 0x35` 为 Type-0 固定 8×512 KiB 池、State RAM 余 `6,208 B`（`+0xB7C0..+0xD000`）、`RuntimeDataPatcher` 直改 `0x0A02BE8518` 有 4 项硬缺陷。
+  - **D0 架构决策**：否定方案 A（v1 无原厂 `E` refcount 且不可表达 `0x40E765D4..E4`），当前决策为**暂停实写**；允许继续离线工作（如获授权后的 H1 配对检查与 `[vol+0x28]` SDHC DMA 静态闭合）；四项实写前提均标注阻塞项。
+- **QEMU —— 未运行（不适用离线 D0 阶段）**：本轮严格禁止修改固件代码、Loader、ABI、槽表或生成刷机包，未启动 QEMU；且 QEMU 的 SD/JPEG 桩与 TCG 计时无法替代真实硬件 TENC/TDEC、SDHC DMA 与 UHS-II 写卡背压验证。
+- **实机 —— 未运行（阻塞实写）**：未刷机、未写卡、未生成 NEF。实机 TICO HE 有效字节数与头尾边界、C15/C30 真实位深（12b vs 14b）与 NX Studio/Lightroom 真解码、G1 SDHC `[vol+0x28]` DMA 同步与 50 ms 刷盘休眠顺序、UHS-II 长尾停顿、Photo 3D LUT C15/C30 耗时与 LV HUD 实际刷新通道均待后续获批 O1/T1 分级验证。
+
 ## 复核 ROM 调用点
 
 以下示例从仓库根目录的 Python 环境执行。用 `Image` 读取 VA，再封装带可执行节的 ELF64，便于 llvm-objdump 显示正确的分支目标。
