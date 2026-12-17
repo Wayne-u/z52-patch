@@ -13,7 +13,7 @@
  *   - 0x0A165A0000..0x0A165BFFFF (128 KB) : Photo LUT Slots 1..8 (stride 16 KB, 14,739 B each)
  *   - 0x0A165C0000..0x0A165DBFFF (112 KB) : Video LUT Slots 2..8 (stride 16 KB, 14,739 B each)
  *   - 0x0A165DC000..0x0A165DFFFB (16380 B): Shared .ZLUT read/verify scratch buffer
- *   - 0x0A165DFFFC..0x0A165DFFFF (4 B)    : Atomic try-lock guarding the shared scratch buffer
+ *   - 0x0A165F0098..0x0A165F009B (4 B)    : Atomic try-lock in z52_core_ram_t (zeroed on boot/resume)
  *
  * Pure read-only code module: ZERO writable .data/.bss sections.
  * Accepts both .ZLUT v1 (14,755 B) and .ZLUT v2 (14,803 B, 64B header + IEEE CRC32 + ASCII names).
@@ -34,7 +34,10 @@
 
 #define Z52_LUT_SCRATCH_VA        0x0A165DC000ULL
 #define Z52_LUT_SCRATCH_SIZE      0x00003FFCu  /* 16,380 B (>= 14,803 B .ZLUT v2) */
-#define Z52_LUT_SCRATCH_LOCK_VA   0x0A165DFFFCULL
+/* Placed in zeroed-on-boot/resume core state RAM (z52_core_ram_t.lut_scratch_lock at +0x98),
+ * because Loader-mode cold boot only copies ROM up to 0x40900000 and leaves 0x0A165A0000..0x0A165DFFFF
+ * uninitialized on real LPDDR4 hardware. */
+#define Z52_LUT_SCRATCH_LOCK_VA   (Z52_STATE_RAM_VA + 0x98ULL)
 
 /* ---- .ZLUT v1 / v2 Binary Container Constants ---- */
 #define Z52_ZLUT_MAGIC            0x54554C5Au  /* "ZLUT" LE */

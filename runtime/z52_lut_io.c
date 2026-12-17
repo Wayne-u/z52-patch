@@ -1,4 +1,8 @@
 #include "z52_lut_io.h"
+#include "z52_ram.h"
+
+_Static_assert(Z52_LUT_SCRATCH_LOCK_VA == Z52_STATE_RAM_VA + offsetof(z52_core_ram_t, lut_scratch_lock),
+               "Z52_LUT_SCRATCH_LOCK_VA must match z52_core_ram_t.lut_scratch_lock");
 
 /* Pure-RO module: zero writable .data/.bss sections. All mutable state lives in
  * the fixed 256 KB DRAM pool at Z52_LUT_POOL_VA (0x0A165A0000..0x0A165DFFFF). */

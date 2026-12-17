@@ -150,6 +150,7 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 | QMP 无响应 | qmp.sock 同时只服务一个客户端。释放已有连接后再运行 z52_ctl.py。GDB 写入后用 QMP cont 恢复，工具默认自动发送。 |
 | 按键无效、截图不变 | qom-set 写 /machine 的 mcu-keys，如 menu 保持 360–450 ms 后写空串释放。轮询 menu-status 和 gate 状态，切换拨杆用 lever=video 或 lever=photo，连续截图用 screendump。 |
 | 实机找不到补丁 | 检查 Z52 目录、WL.SKIP 和 8.3 短名 WL~1.PAT / WL.PAT、WL~1.SKI / WL.SKI。BAD_ID 先查配对。 |
+| 实机 Loader 模式下 LUT 槽位全显示 Empty | 除检查路径 `Z52/LUTS/{VIDEO,PHOTO}/LUT02..08.ZLUT`（无下划线）外，旧版将 `Z52_LUT_SCRATCH_LOCK_VA` 放在 `0x0A165DFFFC`，Loader 冷启动仅拷贝到 `0x40900000` 未清零该段 LPDDR4，实机随机非零值会导致 `z52_lut_load_slot()` 永久返回 `Z52_LUT_ERR_BUSY`。已移至 `z52_core_ram_t.lut_scratch_lock` (`0x0A165F0098`)，随 `z52_gate_early_reset_trampoline` 在冷启动与唤醒时自动清零，仅替换 `WL.PATCH` 即可，无需重刷 Loader。 |
 | 子页黑屏、OK 无效、标题不更新 | 查[视口、事件与文本绑定](Z52_UI_AND_MENU_RE.md)。中文界面 ASCII 异常时检查英文字库。快门音灰显先查静音模式。 |
 | 伪色闪烁、实机掉帧、JPEG 重复套色 | 查[格式、裁剪、防重复处理与缓存维护](Z52_ISP_DISP_COLOR_RE.md)。QEMU 无法复现实机 NC 访存代价，JPEG 寄存器桩无法验证成片。 |
 | 返回取景卡死 | 以 4K 16:9 为对照，记录画幅、帧率、切换顺序及停机阶段。查下方回归记录。 |

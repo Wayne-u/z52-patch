@@ -106,7 +106,8 @@ typedef struct z52_core_ram {
     z52_menu_state_t    menu;             /* +0x60 (32 B) */
     uint64_t            _pad_font_pre;    /* +0x80 (8 B) -> aligns menu_font_rec to +0x88 */
     uint64_t            menu_font_rec[2]; /* +0x88 (16 B): ((va - FW_FONT_CACHE_VA) & 15) == 0 */
-    uint64_t            _pad_font_post;   /* +0x98 (8 B) */
+    uint32_t            lut_scratch_lock; /* +0x98 (4 B): atomic try-lock for LUT scratch (zeroed on boot/resume) */
+    uint32_t            _pad_font_post;   /* +0x9C (4 B) */
     z52_osd_state_t     osd;              /* +0xA0 (32 B) */
     z52_lv_pipe_ctrl_t  lv;               /* +0xC0..+0xFF (64 B) */
 } z52_core_ram_t;
