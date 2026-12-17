@@ -779,26 +779,28 @@ def validate_wl_patch(
     *,
     expected_abi: int = LOADER_ABI_VERSION,
     expected_loader_id: int = 0,
-    require_nonzero_loader_id: bool | None = None,
     expected_load_va: int = WL_LOAD_VA,
     expected_data_va: int = WL_DATA_VA,
     max_code_size: int = WL_CODE_MAX,
     max_data_size: int = WL_DATA_MAX,
     max_file_size: int = WL_FILE_MAX,
 ) -> WlPatchHeader:
-    """Validate `WL52` header, ABI version, strict non-zero loader_id (v2), bounds, and IEEE CRC32."""
+    """Validate `WL52` header, strict Loader v2 ABI, non-zero loader_id, bounds, and IEEE CRC32."""
+    if expected_abi != LOADER_ABI_VERSION:
+        raise ValueError(
+            f"Unsupported expected_abi={expected_abi} (only Loader ABI v{LOADER_ABI_VERSION} is supported)"
+        )
     hdr, code_bytes, data_bytes = unpack_wl_patch(raw)
     if hdr.magic != WL_MAGIC:
         raise ValueError(f"Bad WL.PATCH magic: {hdr.magic!r} (expected {WL_MAGIC!r})")
-    if hdr.abi_version != expected_abi:
+    if hdr.abi_version != LOADER_ABI_VERSION:
         raise ValueError(
             f"WL.PATCH ABI version mismatch: patch has v{hdr.abi_version}, "
-            f"resident loader requires v{expected_abi} (reflash loader)"
+            f"resident loader requires v{LOADER_ABI_VERSION} (reflash loader)"
         )
-    enforce_nonzero = (expected_abi >= 2) if require_nonzero_loader_id is None else require_nonzero_loader_id
-    if enforce_nonzero and hdr.loader_id == 0:
-        raise ValueError("WL.PATCH loader_id must be non-zero in ABI v2 / paired builds")
-    if expected_loader_id != 0 and (enforce_nonzero or hdr.loader_id != 0) and hdr.loader_id != expected_loader_id:
+    if hdr.loader_id == 0:
+        raise ValueError("WL.PATCH loader_id must be non-zero in Loader v2")
+    if expected_loader_id != 0 and hdr.loader_id != expected_loader_id:
         raise ValueError(
             f"WL.PATCH loader_id mismatch: patch={hdr.loader_id:#010x}, "
             f"resident={expected_loader_id:#010x} (reflash loader)"
@@ -1032,6 +1034,14 @@ def build_wl_patch(
 ) -> tuple[bytes, WlPatchHeader, dict[str, int]]:
     """Compile C feature sources and emit a ready-to-copy `Z52/WL.PATCH` binary."""
     require(len(c_sources) > 0, "No C sources supplied to build_wl_patch")
+    require(
+        abi_version == LOADER_ABI_VERSION,
+        f"Unsupported WL.PATCH abi_version={abi_version} (only Loader ABI v{LOADER_ABI_VERSION} is supported)",
+    )
+    require(
+        0 < loader_id <= 0xFFFFFFFF,
+        f"WL.PATCH loader_id must be a non-zero uint32 in Loader v2, got {loader_id:#x}",
+    )
     with tempfile.TemporaryDirectory() as td:
         raws: list[bytes] = []
         for idx, sp in enumerate(c_sources):
@@ -1092,7 +1102,6 @@ def build_wl_patch(
             patch_bytes,
             expected_abi=abi_version,
             expected_loader_id=loader_id,
-            require_nonzero_loader_id=(loader_id != 0),
             expected_load_va=load_va,
             expected_data_va=data_va,
             max_code_size=eff_code_max,
@@ -1214,14 +1223,14 @@ def _validate_structured_v2_slots(
             f"expected {expected_valid_mask:#018x}"
         )
 
-    got_before_only_mask = expected_before_only_mask
-    if "before_only_mask" in doc:
-        got_before_only_mask = _parse_uint(doc["before_only_mask"], "before_only_mask")
-        if got_before_only_mask != expected_before_only_mask:
-            raise ValueError(
-                f"Loader manifest before_only_mask mismatch: got {got_before_only_mask:#018x}, "
-                f"expected {expected_before_only_mask:#018x}"
-            )
+    if "before_only_mask" not in doc:
+        raise ValueError("Loader v2 manifest missing required 'before_only_mask'")
+    got_before_only_mask = _parse_uint(doc["before_only_mask"], "before_only_mask")
+    if got_before_only_mask != expected_before_only_mask:
+        raise ValueError(
+            f"Loader manifest before_only_mask mismatch: got {got_before_only_mask:#018x}, "
+            f"expected {expected_before_only_mask:#018x}"
+        )
 
     seen_names: set[str] = set()
     dups = [s for s in got_names if s in seen_names or seen_names.add(s)]  # type: ignore[func-returns-value]
@@ -1247,12 +1256,15 @@ def _validate_structured_v2_slots(
             raise ValueError(f"Duplicate slot id {eid} in manifest")
         seen_ids.add(eid)
 
-        for field, exp_val in (("mode", exp.mode), ("tramp_kind", exp.tramp_kind), ("orig_sym", exp.orig_sym)):
+        for field, exp_val in (
+            ("mode", exp.mode),
+            ("tramp_kind", exp.tramp_kind),
+            ("tramp_sym", exp.tramp_sym),
+            ("orig_sym", exp.orig_sym),
+        ):
             if entry.get(field) != exp_val:
                 raise ValueError(f"{ctx} {field} mismatch: got {entry.get(field)!r}, expected {exp_val!r}")
-        if "tramp_sym" in entry and entry.get("tramp_sym") != exp.tramp_sym:
-            raise ValueError(f"{ctx} tramp_sym mismatch: got {entry.get('tramp_sym')!r}, expected {exp.tramp_sym!r}")
-        if "orig_callee" in entry and _parse_uint(entry["orig_callee"], f"slots[{idx}].orig_callee") != exp.orig_callee:
+        if _parse_uint(entry.get("orig_callee"), f"slots[{idx}].orig_callee") != exp.orig_callee:
             raise ValueError(f"{ctx} orig_callee mismatch")
         if exp.tramp_kind == "cond_skip":
             assert exp.skip_va is not None and exp.orig_insn is not None and exp.skip_sym is not None
@@ -1328,6 +1340,11 @@ def _verify_companion_loader_artifacts(
             build_doc = raw_bdoc
 
     if build_doc is not None:
+        if build_doc.get("schema_version") != LOADER_MANIFEST_SCHEMA_VERSION:
+            raise ValueError(
+                f"Companion manifest.json schema_version ({build_doc.get('schema_version')!r}) "
+                f"disagrees with Loader v2 schema ({LOADER_MANIFEST_SCHEMA_VERSION})"
+            )
         if build_doc.get("abi_version") != abi_version:
             raise ValueError(
                 f"Companion manifest.json abi_version ({build_doc.get('abi_version')!r}) "
@@ -1339,13 +1356,11 @@ def _verify_companion_loader_artifacts(
                 f"Companion manifest.json loader_id ({b_lid:#010x}) disagrees with "
                 f"loader_manifest.json ({loader_id:#010x})"
             )
-        b_hash = build_doc.get("pre_backfill_sha256", build_doc.get("loader_hash"))
-        if b_hash != pre_backfill_sha256:
+        if build_doc.get("pre_backfill_sha256") != pre_backfill_sha256:
             raise ValueError("Companion manifest.json pre_backfill_sha256 disagrees with loader_manifest.json")
-        if "slots" in build_doc:
-            b_names, _ = _extract_v2_slots(build_doc)
-            if tuple(b_names) != hook_slots:
-                raise ValueError("Companion manifest.json slots disagrees with loader_manifest.json")
+        b_names, _ = _extract_v2_slots(build_doc)
+        if tuple(b_names) != hook_slots:
+            raise ValueError("Companion manifest.json slots disagrees with loader_manifest.json")
         b_syms = build_doc.get("symbols")
         if isinstance(b_syms, dict):
             for k, v in b_syms.items():
@@ -1481,7 +1496,11 @@ def verify_loader_manifest(
     if not isinstance(doc, dict):
         raise ValueError(f"Loader manifest must be a JSON object: {path}")
 
-    # 1. ABI version (checked early so v1/v2 mismatch yields an unmistakable ABI error)
+    # 1. ABI version (strictly Loader v2 only; reject non-v2 immediately with unmistakable ABI error)
+    if expected_abi != LOADER_ABI_VERSION:
+        raise ValueError(
+            f"Unsupported expected_abi={expected_abi} (only Loader ABI v{LOADER_ABI_VERSION} is supported)"
+        )
     if "abi_version" not in doc:
         raise ValueError("Loader manifest missing required 'abi_version'")
     abi_val = doc["abi_version"]
@@ -1490,7 +1509,7 @@ def verify_loader_manifest(
     if abi_val != expected_abi:
         raise ValueError(
             f"Loader manifest ABI version mismatch: manifest has v{abi_val}, expected v{expected_abi} "
-            "(strict v1/v2 mutual rejection; reflash matching eg2270_loader.bi)"
+            "(only Loader v2 is supported; reflash matching eg2270_loader.bi)"
         )
 
     # 2. Schema version (must be 2 for Loader v2)
@@ -1561,17 +1580,14 @@ def verify_loader_manifest(
 
     # 7. Memory layout & size bounds (strict v2 canonical fields)
     fixed_vas: dict[str, int] = {}
-    for field, expected_va, required in (
-        ("load_va", WL_LOAD_VA, True),
-        ("data_va", WL_DATA_VA, True),
-        ("state_ram_va", STATE_RAM_VA, True),
-        ("loader_ram_va", LOADER_RAM_VA, False),
+    for field, expected_va in (
+        ("load_va", WL_LOAD_VA),
+        ("data_va", WL_DATA_VA),
+        ("state_ram_va", STATE_RAM_VA),
+        ("loader_ram_va", LOADER_RAM_VA),
     ):
         if field not in doc:
-            if required:
-                raise ValueError(f"Loader v2 manifest missing required '{field}'")
-            fixed_vas[field] = expected_va
-            continue
+            raise ValueError(f"Loader v2 manifest missing required '{field}'")
         val = _parse_uint(doc[field], field)
         if val != expected_va:
             raise ValueError(f"Loader manifest {field} out of bounds: got {val:#x}, expected {expected_va:#x}")
@@ -1702,7 +1718,6 @@ def verify_wl_patch_against_manifest(
         patch_bytes,
         expected_abi=manifest.abi_version,
         expected_loader_id=manifest.loader_id,
-        require_nonzero_loader_id=True,
         expected_load_va=manifest.load_va,
         expected_data_va=manifest.data_va,
         max_code_size=manifest.code_max,
@@ -1829,7 +1844,7 @@ def check_loader_reflash_needed(
         return True, _reflash_banner("[ACTION REQUIRED] Resident loader manifest is not a JSON object.", *reflash_steps)
 
     reasons: list[str] = []
-    if "target" in doc and doc.get("target") != expected_target:
+    if doc.get("target") != expected_target:
         reasons.append(f"target mismatch ({doc.get('target')!r} != {expected_target!r})")
 
     raw_abi = doc.get("abi_version", -1)
@@ -1850,7 +1865,7 @@ def check_loader_reflash_needed(
     except ValueError as exc:
         reasons.append(str(exc))
 
-    prev_hash = str(doc.get("pre_backfill_sha256", doc.get("loader_hash", "")))
+    prev_hash = str(doc.get("pre_backfill_sha256", ""))
     if prev_hash != current_loader_hash:
         reasons.append(f"loader hash changed ({prev_hash[:12]} -> {current_loader_hash[:12]})")
 

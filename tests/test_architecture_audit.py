@@ -1,7 +1,6 @@
 """Comprehensive regression tests for Loader boundary, persistence, N-RAW safe save, and module isolation."""
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 import tempfile
@@ -28,8 +27,6 @@ from z52patch.wl_patch import (
 )
 
 ROOT = Path(__file__).resolve().parent.parent
-BASELINE_LOADER_DIR = ROOT / "build" / "nraw-safe" / "loader"
-BASELINE_LOADER_MANIFEST = BASELINE_LOADER_DIR / "loader_manifest.json"
 STOCK_MAIN_BI = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
 
 
@@ -103,12 +100,6 @@ class TestLoaderBoundary(unittest.TestCase):
         # Verify before_only_mask covers exactly tail_regs (26, 27, 59, 60) + cond_skip (30, 31)
         expected_bom = (1 << 26) | (1 << 27) | (1 << 30) | (1 << 31) | (1 << 59) | (1 << 60)
         self.assertEqual(LOADER_BEFORE_ONLY_MASK, expected_bom)
-
-        # Archived v1 baseline (nraw-safe) must remain untouched as historical v1 reference (strictly rejected by v2)
-        if BASELINE_LOADER_MANIFEST.exists():
-            doc = json.loads(BASELINE_LOADER_MANIFEST.read_text(encoding="utf-8"))
-            self.assertEqual(doc["abi_version"], 1)
-            self.assertEqual(doc["loader_id"], "0x2bad793d")
 
     def test_loader_contains_no_feature_policy_and_preserves_fat32_fallbacks(self) -> None:
         loader_c = (ROOT / "runtime" / "z52_loader.c").read_text(encoding="utf-8")

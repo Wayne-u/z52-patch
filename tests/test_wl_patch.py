@@ -123,11 +123,11 @@ class TestWlPatchFormat(unittest.TestCase):
         corrupt_crc[-1] ^= 0x01
         cases: list[tuple[str, bytes, dict[str, object], str]] = [
             ("crc", bytes(corrupt_crc), {"expected_loader_id": 0x12345678}, "CRC32 mismatch"),
-            ("v1_on_v2", self._pack(abi_version=1, loader_id=0x2BAD793D), {"expected_abi": 2, "expected_loader_id": 0x2BAD793D}, "ABI version mismatch"),
-            ("v2_on_v1", self._pack(abi_version=2), {"expected_abi": 1, "expected_loader_id": 0x12345678}, "ABI version mismatch"),
-            ("bad_id", self._pack(loader_id=0xAABBCCDD), {"expected_abi": 2, "expected_loader_id": 0x11223344}, "loader_id mismatch"),
-            ("zero_id_bound", self._pack(abi_version=2, loader_id=0), {"expected_abi": 2, "expected_loader_id": 0x11223344}, "non-zero"),
-            ("zero_id_unbound", self._pack(abi_version=2, loader_id=0), {"expected_abi": 2}, "non-zero"),
+            ("v1_rejected", self._pack(abi_version=1, loader_id=0x2BAD793D), {"expected_loader_id": 0x2BAD793D}, "ABI version mismatch"),
+            ("expected_v1_rejected", self._pack(abi_version=2), {"expected_abi": 1, "expected_loader_id": 0x12345678}, "Unsupported expected_abi"),
+            ("bad_id", self._pack(loader_id=0xAABBCCDD), {"expected_loader_id": 0x11223344}, "loader_id mismatch"),
+            ("zero_id_bound", self._pack(abi_version=2, loader_id=0), {"expected_loader_id": 0x11223344}, "non-zero"),
+            ("zero_id_unbound", self._pack(abi_version=2, loader_id=0), {}, "non-zero"),
             ("bad_magic", b"NOPE" + base[4:], {}, "Bad WL.PATCH magic"),
             ("truncated", base[:-4], {}, "size mismatch"),
         ]
@@ -508,6 +508,10 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
                 "}\n",
                 encoding="utf-8",
             )
+            with self.assertRaisesRegex(ValueError, "non-zero uint32"):
+                build_wl_patch([sample_c], include_dirs=[td_p, RUNTIME_DIR, FW_DIR], loader_id=0)
+            with self.assertRaisesRegex(ValueError, "only Loader ABI v2"):
+                build_wl_patch([sample_c], include_dirs=[td_p, RUNTIME_DIR, FW_DIR], abi_version=1, loader_id=0x12345678)
             out_patch = td_p / "SD" / "Z52" / "WL.PATCH"
             patch_bytes, hdr, syms = build_wl_patch(
                 [sample_c],
@@ -627,6 +631,8 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             verify_loader_manifest(p)
 
     def test_valid_v2_structured_manifest_and_v1_rejection(self) -> None:
+        import tools.z52_ctl as z52_ctl
+
         with tempfile.TemporaryDirectory() as td:
             p_v2 = self._write_doc(td, _make_valid_v2_manifest_dict(), "v2.json")
             res = verify_loader_manifest(p_v2, required_slots=["jpeg_kick_0", "og_cls", "tdec_e_rel", "settings_save"])
@@ -634,16 +640,20 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
                 (res.schema_version, res.abi_version, res.api_size, res.slot_count, res.slot_valid_mask, res.baseline_source),
                 (2, 2, LOADER_API_STRUCT_SIZE, 38, LOADER_VALID_SLOT_MASK, "manifest_only"),
             )
+            ctl_meta = z52_ctl._read_loader_manifest_meta(p_v2)
+            self.assertIsNotNone(ctl_meta)
+            assert ctl_meta is not None
+            self.assertEqual((ctl_meta[1], ctl_meta[2]), (2, res.loader_id))
 
-            # Real stale v1 manifests on disk (read-only!) MUST be rejected cleanly by v2
-            for v1_path in (
-                ROOT / "build" / "loader" / "loader_manifest.json",
-                ROOT / "build" / "nraw-safe" / "loader" / "loader_manifest.json",
-            ):
-                if v1_path.is_file():
-                    with self.subTest(v1_manifest=str(v1_path)):
-                        with self.assertRaisesRegex(ValueError, "ABI version mismatch"):
-                            verify_loader_manifest(v1_path)
+            # Non-v2 (abi_version=1 / stale 54-slot) manifest MUST be cleanly rejected by both wl_patch and z52_ctl
+            stale_v1 = ROOT / "build" / "loader" / "loader_manifest.json"
+            v1_target = stale_v1 if stale_v1.is_file() else self._write_doc(
+                td, {"abi_version": 1, "loader_id": "0x2bad793d", "hook_slots": ["jpeg_kick_0"] * 54}, "v1.json"
+            )
+            with self.assertRaisesRegex(ValueError, "ABI version mismatch"):
+                verify_loader_manifest(v1_target)
+            with self.assertRaisesRegex(ValueError, "only Loader v2 is supported"):
+                z52_ctl._read_loader_manifest_meta(v1_target)
 
     def test_reject_tampered_invalid_and_oob_manifests(self) -> None:
         with tempfile.TemporaryDirectory() as td:

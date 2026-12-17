@@ -40,6 +40,8 @@ GATE_STATE_VA = STATE_RAM_VA + 0x00
 PERSIST_STATE_VA = STATE_RAM_VA + 0x40
 MENU_STATE_VA = STATE_RAM_VA + 0x60
 LOADER_STATE_VA = 0x0A165FF000
+LOADER_ABI_VERSION = 2
+LOADER_MANIFEST_SCHEMA_VERSION = 2
 
 # QEMU SD mailboxes ("QSD1" single-file & "QSD2" multi-file VFS)
 QEMU_STAGING_VA = 0x0A165E0000
@@ -677,15 +679,39 @@ def resolve_feature_ram_va(manifest_path: Path | None, feature_name: str) -> int
     )
 
 
-def _read_loader_manifest_meta(path: Path | None) -> tuple[dict[str, Any], int | None, int] | None:
-    if path is None or not path.exists():
+def _read_loader_manifest_meta(path: Path | None) -> tuple[dict[str, Any], int, int] | None:
+    if path is None:
         return None
+    if not path.exists():
+        raise ValueError(f"Loader manifest not found: {path}")
     mdoc = json.loads(path.read_text(encoding="utf-8"))
-    if "abi_version" not in mdoc or ("slots" not in mdoc and "hook_slots" not in mdoc):
-        return None
+    if not isinstance(mdoc, dict):
+        raise ValueError(f"Loader manifest must be a JSON object: {path}")
+    abi = mdoc.get("abi_version")
+    if isinstance(abi, bool) or not isinstance(abi, int) or abi != LOADER_ABI_VERSION:
+        raise ValueError(
+            f"Unsupported loader manifest abi_version={abi!r} in {path} "
+            f"(only Loader v{LOADER_ABI_VERSION} is supported)"
+        )
+    schema = mdoc.get("schema_version")
+    if isinstance(schema, bool) or not isinstance(schema, int) or schema != LOADER_MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported loader manifest schema_version={schema!r} in {path} "
+            f"(expected {LOADER_MANIFEST_SCHEMA_VERSION})"
+        )
+    raw_slots = mdoc.get("slots")
+    if not isinstance(raw_slots, list) or not raw_slots or not all(isinstance(s, dict) for s in raw_slots):
+        raise ValueError(f"Loader v2 manifest {path} missing required structured 'slots' list")
     lid_raw = mdoc.get("loader_id")
-    lid = int(lid_raw, 0) if isinstance(lid_raw, str) else int(lid_raw or 0)
-    return mdoc, mdoc.get("abi_version"), lid
+    if isinstance(lid_raw, bool) or lid_raw is None:
+        raise ValueError(f"Loader v2 manifest {path} missing valid non-zero 'loader_id'")
+    try:
+        lid = int(lid_raw, 0) if isinstance(lid_raw, str) else int(lid_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Loader v2 manifest {path} has invalid 'loader_id': {lid_raw!r}") from exc
+    if lid <= 0 or lid > 0xFFFFFFFF:
+        raise ValueError(f"Loader v2 manifest {path} requires non-zero uint32 'loader_id', got {lid_raw!r}")
+    return mdoc, abi, lid
 
 
 def _decode_cstr(buf: bytes) -> str:
@@ -1237,7 +1263,7 @@ def main(argv: list[str] | None = None) -> None:
         qmp = QmpClient(sock)
         try:
             words = read_words(qmp, LOADER_STATE_VA, 16)
-            api_words = read_words(qmp, LOADER_STATE_VA + 0xD40, 8) if words[1] >= 2 else None
+            api_words = read_words(qmp, LOADER_STATE_VA + 0xD40, 8)
         finally:
             qmp.close()
         (
@@ -1245,6 +1271,13 @@ def main(argv: list[str] | None = None) -> None:
             feature_mask, tick_cnt, hook_cnt, menu_cnt, load_errs,
             last_status, probe_ticks, done, loader_id_word, active_slots_word,
         ) = words
+        if magic == 0x5A353244 and abi_ver != LOADER_ABI_VERSION:
+            print(
+                f"ERROR: Unsupported live loader ABI v{abi_ver} "
+                f"(only Loader v{LOADER_ABI_VERSION} is supported; reflash eg2270_loader.bi).",
+                file=sys.stderr,
+            )
+            sys.exit(2)
         info: dict[str, Any] = {
             "ram_va": hex(LOADER_STATE_VA),
             "magic": hex(magic),
@@ -1263,28 +1296,31 @@ def main(argv: list[str] | None = None) -> None:
             "probe_ticks": probe_ticks,
             "done": bool(done),
         }
-        if abi_ver >= 2:
+        if magic == 0x5A353244:
             info["loader_id"] = f"{loader_id_word:#010x}"
             info["active_slots"] = active_slots_word
-            if api_words is not None:
-                api_abi, api_sz, api_lid, api_slots, vm_lo, vm_hi, bom_lo, bom_hi = api_words
-                info["api_abi_version"] = api_abi
-                info["api_size"] = api_sz
-                info["api_loader_id"] = f"{api_lid:#010x}"
-                info["api_hook_slot_count"] = api_slots
-                info["slot_valid_mask"] = f"{((vm_hi << 32) | vm_lo):#018x}"
-                info["before_only_mask"] = f"{((bom_hi << 32) | bom_lo):#018x}"
-        meta = _read_loader_manifest_meta(ns.manifest)
+            api_abi, api_sz, api_lid, api_slots, vm_lo, vm_hi, bom_lo, bom_hi = api_words
+            info["api_abi_version"] = api_abi
+            info["api_size"] = api_sz
+            info["api_loader_id"] = f"{api_lid:#010x}"
+            info["api_hook_slot_count"] = api_slots
+            info["slot_valid_mask"] = f"{((vm_hi << 32) | vm_lo):#018x}"
+            info["before_only_mask"] = f"{((bom_hi << 32) | bom_lo):#018x}"
+        try:
+            meta = _read_loader_manifest_meta(ns.manifest)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(2)
         if meta is not None:
             mdoc, m_abi, m_lid = meta
             mismatches: list[str] = []
             if m_abi != abi_ver:
                 mismatches.append(f"abi_version live=v{abi_ver} != manifest=v{m_abi}")
-            if abi_ver >= 2 and m_lid != loader_id_word:
+            if m_lid != loader_id_word:
                 mismatches.append(f"loader_id live={loader_id_word:#010x} != manifest={m_lid:#010x}")
-            if abi_ver >= 2 and "slot_count" in mdoc and int(mdoc["slot_count"]) != active_slots_word:
+            if "slot_count" in mdoc and int(mdoc["slot_count"]) != active_slots_word:
                 mismatches.append(f"slot_count live={active_slots_word} != manifest={mdoc['slot_count']}")
-            info["manifest_schema_version"] = mdoc.get("schema_version", 1)
+            info["manifest_schema_version"] = mdoc["schema_version"]
             info["manifest_match"] = len(mismatches) == 0
             if mismatches:
                 info["manifest_mismatch_reasons"] = mismatches
@@ -1302,10 +1338,14 @@ def main(argv: list[str] | None = None) -> None:
             )
             if p_magic == b"WL52":
                 hdr_summary = f" [WL52 abi=v{p_abi} loader_id={p_lid:#010x} code={p_csz}B data={p_dsz}B crc={p_crc:#010x}]"
-                meta = _read_loader_manifest_meta(ns.manifest)
+                try:
+                    meta = _read_loader_manifest_meta(ns.manifest)
+                except ValueError as exc:
+                    print(f"ERROR: {exc}", file=sys.stderr)
+                    sys.exit(2)
                 if meta is not None:
                     _mdoc, m_abi, m_lid = meta
-                    if m_abi != p_abi or (m_lid != 0 and p_lid != m_lid):
+                    if p_abi != LOADER_ABI_VERSION or p_lid == 0 or m_abi != p_abi or p_lid != m_lid:
                         print(
                             f"ERROR: WL.PATCH header (abi=v{p_abi}, loader_id={p_lid:#010x}) does not match "
                             f"manifest {ns.manifest} (abi=v{m_abi}, loader_id={m_lid:#010x}). "
