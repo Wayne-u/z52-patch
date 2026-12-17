@@ -205,8 +205,12 @@ def convert_wav_to_pcm(
     return pcm, meta
 
 
-def _remove_dc_and_pack_mono_to_stereo(mono: list[float], peak_target: float = 0.88) -> bytes:
-    """DC-remove, normalize to peak_target, and pack 1,928 mono floats into L==R 16-bit stereo PCM."""
+def _remove_dc_and_pack_mono_to_stereo(
+    mono: list[float],
+    peak_target: float = 0.88,
+    drive: float = 1.0,
+) -> bytes:
+    """DC-remove, optionally soft-saturate for loudness, normalize to peak_target, and pack L==R stereo PCM."""
     if len(mono) != SLOT8_MAX_FRAMES:
         raise ValueError(f"Expected {SLOT8_MAX_FRAMES} samples, got {len(mono)}")
     mean = sum(mono) / len(mono)
@@ -216,6 +220,11 @@ def _remove_dc_and_pack_mono_to_stereo(mono: list[float], peak_target: float = 0
         gain = (15 - i) / 15.0
         centered[-16 + i] *= gain
     peak = max(abs(x) for x in centered)
+    if peak > 1e-6 and drive > 1.0:
+        inv_peak = 1.0 / peak
+        norm = 1.0 / math.tanh(drive)
+        centered = [math.tanh((x * inv_peak) * drive) * norm for x in centered]
+        peak = max(abs(x) for x in centered)
     scale = (peak_target / peak) if peak > 1e-6 else 1.0
     buf = bytearray(SLOT8_MAX_BYTES)
     for i, x in enumerate(centered):
@@ -251,7 +260,7 @@ def synthesize_leica_m() -> bytes:
         # Smooth attack ramp (0.4 ms) so it sounds damped rather than harsh
         attack = min(1.0, t / 0.0004)
         out[i] = attack * (body + click1 + curtain2)
-    return _remove_dc_and_pack_mono_to_stereo(out, peak_target=0.82)
+    return _remove_dc_and_pack_mono_to_stereo(out, peak_target=0.98, drive=2.6)
 
 
 def synthesize_mech_dslr() -> bytes:
@@ -283,7 +292,7 @@ def synthesize_mech_dslr() -> bytes:
             )
 
         out[i] = slap_thud * 0.90 + slap_ring + slap_snap + stage2
-    return _remove_dc_and_pack_mono_to_stereo(out, peak_target=0.92)
+    return _remove_dc_and_pack_mono_to_stereo(out, peak_target=0.98, drive=3.0)
 
 
 def synthesize_film_click() -> bytes:
@@ -316,7 +325,7 @@ def synthesize_film_click() -> bytes:
                 + bright * math.exp(-t2 / 0.0009) * 0.55
             )
         out[i] = tick + body + click2
-    return _remove_dc_and_pack_mono_to_stereo(out, peak_target=0.88)
+    return _remove_dc_and_pack_mono_to_stereo(out, peak_target=0.98, drive=3.2)
 
 
 def _format_c_byte_array(symbol: str, data: bytes, indent: str = "    ") -> list[str]:

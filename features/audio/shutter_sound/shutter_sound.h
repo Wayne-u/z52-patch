@@ -3,10 +3,11 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "fw_api.h"
 #include "z52_gate.h"
 
 #define Z52_SHUTTER_MAGIC         0x5A353253u  /* "Z52S" */
-#define Z52_SHUTTER_VERSION       1u
+#define Z52_SHUTTER_VERSION       2u
 
 /* Shutter sound preset modes */
 #define Z52_SHUTTER_MODE_STOCK    0u  /* Stock Nikon Z5 II shutter sound */
@@ -14,6 +15,10 @@
 #define Z52_SHUTTER_MODE_DSLR     2u  /* Mech DSLR (crisp mirror-slap + dual-curtain) */
 #define Z52_SHUTTER_MODE_FILM     3u  /* Film Click (sharp rangefinder click) */
 #define Z52_SHUTTER_MODE_MAX      Z52_SHUTTER_MODE_FILM
+
+/* Target hardware shutter volume (1..5; 5 = maximum gain for small body speaker) */
+#define Z52_SHUTTER_DEFAULT_VOL   5u
+#define Z52_SHUTTER_PCM_BUF_BYTES 7712u
 
 /* Feature gate bitmask fallback (if not yet defined in runtime/z52_gate.h) */
 #ifndef Z52_FEAT_SHUTTER_SOUND
@@ -29,46 +34,46 @@
 #endif
 
 /*
- * Verified Nikon Z5 II (C1.20) Audio Manager (AudApEv6 / SHTSND) layout:
- *   - Dynamic slots 0..7 at FW_AUDIO_SLOTS_VA (0x0A03A587B0..0x0A03A5882F):
- *     populated asynchronously by 0x40E31958 from SNOR_USER resource 0x54.
- *     Disassembly of 0x40E2E130 (bitmask 0x03FFFCFF) confirms ALL 8 slots 0..7
- *     use Shutter Sound Volume (0x40E2F798, levels 1..5), NOT Beep Volume
- *     (0x40E2F780, levels 1..3 used by sound_id 8 & 9). Note: 0x40E31BA4 maps
- *     sound_id 6 -> slot index 7 (+0x70) and sound_id 7 -> slot index 6 (+0x60).
- *   - sound_id 26 (0x0A1C31B680, 0x4280 = 17,024 B from 0x43E7C128) is a flat
- *     89 ms warning/test tone routed via a separate non-shutter path (0x40E2FCC8)
- *     and is intentionally left untouched.
+ * Verified Nikon Z5 II (C1.20) Electronic Shutter Sound path:
+ *   1. CaptureService.c (0x40F51FB0 / 0x40F406A8) checks setting 0x220A
+ *      (FW_SHUTTER_SND_EN_VA = 0x0A03EB4EF0). Stock Z5 II locks this to 0
+ *      because the mechanical-shutter body hides Camera Sounds rows 0..2.
+ *   2. CaptureShutterSound.c (0x40F6FD5C) reads setting 0x02001BBA
+ *      (FW_SHUTTER_SND_TYPE_VA = 0x0A03EA8E90, 0..4) -> sound_id (6,13,17,21,25).
+ *      On Z5 II, 0x40E31BA4 only serves sound_id 0..7 (10..25 return NULL),
+ *      so type must be 0 (sound_id 6 -> dynamic slot index 7 at +0x70).
+ *   3. Audio Manager (0x40E2E148) checks shutter volume FW_SHUTTER_VOL_VA
+ *      (0x0A03A586A4, levels 1..5; 0 = muted). Stock syncs this to Beep volume
+ *      so turning Beep OFF mutes electronic shutter sound unless overridden.
+ *   4. Silent mode (setting 0x06001BB2, FW_SILENT_MODE_VA = 0x0A03EA8E70)
+ *      must always be respected: when silent == 1, shutter_en stays 0.
+ *   5. Stock DRAM slots 8 & 9 (0x0A1C317980 / 0x0A1C319800) are Beep tones
+ *      (AF/UI beeps) and are NOT overwritten; custom PCM lives in our own
+ *      64B-aligned DMA-clean buffer inside Z52_STATE_RAM_VA (0x0A165Fxxxx, WB).
  */
-#ifndef FW_AUDIO_SLOTS_VA
-#define FW_AUDIO_SLOTS_VA         0x0A03A587B0ULL /* 8 x 16B dynamic shutter slot descriptors */
+#ifndef Z52_SHUTTER_SLOTS_VA
+#define Z52_SHUTTER_SLOTS_VA      FW_SHUTTER_SLOTS_VA
 #endif
-#ifndef FW_AUDIO_SLOT_COUNT
-#define FW_AUDIO_SLOT_COUNT       8u
+#ifndef Z52_SHUTTER_SLOT_COUNT
+#define Z52_SHUTTER_SLOT_COUNT    FW_SHUTTER_SLOT_COUNT
 #endif
-#ifndef FW_DRAM_SHUTTER1_VA
-#define FW_DRAM_SHUTTER1_VA       0x0A1C317980ULL /* Slot 8 DRAM PCM buffer (7,712 B) */
+#ifndef Z52_SHUTTER_VOL_VA
+#define Z52_SHUTTER_VOL_VA        FW_SHUTTER_VOL_VA
 #endif
-#ifndef FW_DRAM_SHUTTER2_VA
-#define FW_DRAM_SHUTTER2_VA       0x0A1C319800ULL /* Slot 9 DRAM PCM buffer (7,744 B) */
+#ifndef Z52_SHUTTER_SND_EN_VA
+#define Z52_SHUTTER_SND_EN_VA     FW_SHUTTER_SND_EN_VA
 #endif
-#ifndef FW_RODATA_SHUTTER1_VA
-#define FW_RODATA_SHUTTER1_VA     0x43E784C8ULL   /* Slot 8 stock .rodata (7,712 B) */
+#ifndef Z52_SHUTTER_SND_TYPE_VA
+#define Z52_SHUTTER_SND_TYPE_VA   FW_SHUTTER_SND_TYPE_VA
 #endif
-#ifndef FW_RODATA_SHUTTER2_VA
-#define FW_RODATA_SHUTTER2_VA     0x43E7A2E8ULL   /* Slot 9 stock .rodata (7,744 B) */
-#endif
-#ifndef FW_SHUTTER1_BYTES
-#define FW_SHUTTER1_BYTES         0x1E20u         /* 7,712 B (1,928 stereo frames @ 48 kHz) */
-#endif
-#ifndef FW_SHUTTER2_BYTES
-#define FW_SHUTTER2_BYTES         0x1E40u         /* 7,744 B (1,936 stereo frames @ 48 kHz) */
+#ifndef Z52_SILENT_MODE_VA
+#define Z52_SILENT_MODE_VA        FW_SILENT_MODE_VA
 #endif
 
-/* Periodic re-verify divider (~8-9 Hz at ~140 Hz tick) to survive late Audio Manager init */
+/* Periodic re-verify divider (~8-9 Hz at ~140 Hz tick) to survive late init / mode switches */
 #define Z52_SHUTTER_VERIFY_DIV    16u
 
-/* Dynamic audio slot descriptor (stride 0x10 at FW_AUDIO_SLOTS_VA) */
+/* Dynamic audio slot descriptor (stride 0x10 at Z52_SHUTTER_SLOTS_VA) */
 typedef struct z52_shutter_slot_desc {
     uint64_t ptr;       /* +0x00: PCM buffer pointer */
     uint32_t byte_len;  /* +0x08: PCM buffer byte length */
@@ -77,32 +82,44 @@ typedef struct z52_shutter_slot_desc {
 
 _Static_assert(sizeof(z52_shutter_slot_desc_t) == 16u, "slot descriptor must be 16 bytes");
 
-/* Runtime state header at Z52_RAM_SHUTTER_SOUND_VA (+0x00..+0x2F, 48 bytes) */
+/* Runtime state header at Z52_RAM_SHUTTER_SOUND_VA (+0x00..+0x2F, 48 bytes; ABI-stable for z52_ctl) */
 typedef struct z52_shutter_sound_state {
     uint32_t magic;            /* +0x00: Z52_SHUTTER_MAGIC (0x5A353253) */
-    uint32_t version;          /* +0x04: Z52_SHUTTER_VERSION (1) */
+    uint32_t version;          /* +0x04: Z52_SHUTTER_VERSION (2) */
     uint32_t mode;             /* +0x08: requested mode (0=Stock, 1=Leica M, 2=Mech DSLR, 3=Film Click) */
-    uint32_t applied_mode;     /* +0x0C: currently applied mode in DRAM */
+    uint32_t applied_mode;     /* +0x0C: currently applied mode */
     uint32_t apply_count;      /* +0x10: number of custom PCM swaps applied */
     uint32_t restore_count;    /* +0x14: number of restorations back to stock */
-    uint32_t active_pcm_crc32; /* +0x18: IEEE CRC32 of Slot 8 DRAM PCM buffer (7,712 B) */
+    uint32_t active_pcm_crc32; /* +0x18: IEEE CRC32 of active custom_pcm buffer (0 when Stock) */
     uint32_t persist_loaded;   /* +0x1C: 1 once SNOR-persisted setting has been synced */
     uint32_t persist_saves;    /* +0x20: number of SNOR save requests issued */
-    uint32_t slots_backed_up;  /* +0x24: per-slot backup bitmask (bits 0..7; nonzero if >=1 backed up) */
-    uint32_t slots_redirected; /* +0x28: bitmask (bits 0..7) of redirected dynamic slots */
+    uint32_t slots_backed_up;  /* +0x24: per-slot backup bitmask (bits 0..7 for non-empty stock slots) */
+    uint32_t slots_redirected; /* +0x28: bitmask (bits 0..7) of redirected dynamic slots (0xFF when active) */
     uint32_t verify_div;       /* +0x2C: periodic integrity check divider counter */
 } z52_shutter_sound_state_t;
 
-/* Complete feature state RAM block (176 B <= 256 B slot) */
+/* Saved stock shutter-sound control registers (+0xB0..+0xBF, 16 bytes) */
+typedef struct z52_shutter_saved_ctrl {
+    uint32_t shutter_en;       /* +0x00: saved setting 0x220A */
+    uint32_t shutter_type;     /* +0x04: saved setting 0x02001BBA */
+    uint32_t shutter_vol;      /* +0x08: saved FW_SHUTTER_VOL_VA */
+    uint32_t valid;            /* +0x0C: 1 once saved */
+} z52_shutter_saved_ctrl_t;
+
+/* Complete feature state RAM block (7,904 B <= 8,192 B slot) */
 typedef struct z52_shutter_sound_ram {
-    z52_shutter_sound_state_t state;                        /* +0x00..+0x2F (48 B) */
-    z52_shutter_slot_desc_t   orig_slots[FW_AUDIO_SLOT_COUNT]; /* +0x30..+0xAF (128 B) */
+    z52_shutter_sound_state_t state;                             /* +0x00..+0x2F (48 B) */
+    z52_shutter_slot_desc_t   orig_slots[FW_SHUTTER_SLOT_COUNT]; /* +0x30..+0xAF (128 B) */
+    z52_shutter_saved_ctrl_t  saved_ctrl;                        /* +0xB0..+0xBF (16 B) */
+    uint8_t                   custom_pcm[Z52_SHUTTER_PCM_BUF_BYTES]; /* +0xC0..+0x1EDF (7,712 B, 64B aligned) */
 } z52_shutter_sound_ram_t;
 
 _Static_assert(offsetof(z52_shutter_sound_ram_t, state) == 0x00u, "state offset");
 _Static_assert(offsetof(z52_shutter_sound_ram_t, orig_slots) == 0x30u, "orig_slots offset");
-_Static_assert(sizeof(z52_shutter_sound_ram_t) == 0xB0u, "z52_shutter_sound_ram_t size must be 176 B");
-_Static_assert(sizeof(z52_shutter_sound_ram_t) <= 256u, "z52_shutter_sound_ram_t exceeds 256 B budget");
+_Static_assert(offsetof(z52_shutter_sound_ram_t, saved_ctrl) == 0xB0u, "saved_ctrl offset");
+_Static_assert(offsetof(z52_shutter_sound_ram_t, custom_pcm) == 0xC0u, "custom_pcm must be 64B aligned");
+_Static_assert(sizeof(z52_shutter_sound_ram_t) == 0x1EE0u, "z52_shutter_sound_ram_t size must be 7,904 B");
+_Static_assert(sizeof(z52_shutter_sound_ram_t) <= 8192u, "z52_shutter_sound_ram_t exceeds 8,192 B budget");
 
 #ifdef Z52_RAM_SHUTTER_SOUND_SIZE
 _Static_assert(

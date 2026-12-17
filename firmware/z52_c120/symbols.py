@@ -386,7 +386,7 @@ FW_DATA = SimpleNamespace(
     DISP0_BASE=0x15480000,
     DISP1_BASE=0x15484000,
 
-    # Electronic Shutter Sound PCM (.rodata, DRAM buffers & runtime slots)
+    # Electronic Shutter Sound PCM (.rodata, DRAM buffers, runtime slots & settings)
     SHUTTER_RODATA_0=0x43E784C8,
     SHUTTER_RODATA_0_LEN=0x1E20,
     SHUTTER_RODATA_1=0x43E7A2E8,
@@ -394,6 +394,11 @@ FW_DATA = SimpleNamespace(
     SHUTTER_DRAM_0=0x0A1C317980,
     SHUTTER_DRAM_1=0x0A1C319800,
     SHUTTER_SLOTS_VA=0x0A03A587B0,
+    SHUTTER_BEEP_VOL_VA=0x0A03A586A0,
+    SHUTTER_VOL_VA=0x0A03A586A4,
+    SHUTTER_SND_EN_VA=0x0A03EB4EF0,      # setting 0x220A (CaptureService.c)
+    SHUTTER_SND_TYPE_VA=0x0A03EA8E90,    # setting 0x02001BBA (CaptureShutterSound.c)
+    SILENT_MODE_VA=0x0A03EA8E70,         # setting 0x06001BB2 (Silent mode 0=OFF, 1=ON)
 
     # Hardware JPEG Encoder (Still Capture Pre-Encode 3D LUT Hook)
     JPEG0_OBJ_VA=0x0A02808638,

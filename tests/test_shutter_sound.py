@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 import struct
+import subprocess
 import tempfile
 import unittest
 import wave
@@ -139,7 +140,7 @@ class TestShutterSoundFeature(unittest.TestCase):
         self.assertEqual(feat.domain, "audio")
         self.assertEqual(feat.requires, ("gate",))
         self.assertEqual(feat.tick_fn, "z52_shutter_sound_tick")
-        self.assertEqual(feat.ram_bytes, 256)
+        self.assertEqual(feat.ram_bytes, 8192)
         self.assertEqual(feat.MENU_ITEM_ID, 12183)
         self.assertEqual(feat.MENU_LABEL_EN, "Shutter sound")
         self.assertEqual(feat.MENU_LABEL_ZH, "自定义快门音")
@@ -164,7 +165,7 @@ class TestShutterSoundFeature(unittest.TestCase):
                 "#ifndef Z52_RAM_SLOTS_H\n"
                 "#define Z52_RAM_SLOTS_H\n"
                 "#define Z52_RAM_SHUTTER_SOUND_VA   0x0A165F0D00ULL\n"
-                "#define Z52_RAM_SHUTTER_SOUND_SIZE 0x100u\n"
+                "#define Z52_RAM_SHUTTER_SOUND_SIZE 0x2000u\n"
                 "#endif\n",
                 encoding="utf-8",
             )
@@ -192,6 +193,112 @@ class TestShutterSoundFeature(unittest.TestCase):
             self.assertIn("z52_shutter_sound_tick", syms)
             self.assertIn("z52_shutter_sound_menu_get", syms)
             self.assertIn("z52_shutter_sound_menu_pick", syms)
+
+    def test_host_runtime_behavior_controls_slots_and_silent_mode(self) -> None:
+        harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint8_t  g_state_ram[0x2000] __attribute__((aligned(64)));
+static uint64_t g_slots_mem[16] __attribute__((aligned(64)));
+static uint32_t g_shutter_en   = 0u;
+static uint32_t g_shutter_type = 2u;
+static uint32_t g_shutter_vol  = 0u;
+static uint32_t g_silent_mode  = 0u;
+static int      g_armed        = 0;
+static uint16_t g_persist_raw  = 0u;
+
+#define Z52_RAM_SHUTTER_SOUND_VA   ((uintptr_t)g_state_ram)
+#define Z52_RAM_SHUTTER_SOUND_SIZE 0x2000u
+#define Z52_SHUTTER_SLOTS_VA       ((uintptr_t)g_slots_mem)
+#define Z52_SHUTTER_SND_EN_VA      ((uintptr_t)&g_shutter_en)
+#define Z52_SHUTTER_SND_TYPE_VA    ((uintptr_t)&g_shutter_type)
+#define Z52_SHUTTER_VOL_VA         ((uintptr_t)&g_shutter_vol)
+#define Z52_SILENT_MODE_VA         ((uintptr_t)&g_silent_mode)
+
+/* Stubs for gate & persist */
+void z52_gate_arm_from_menu(void) { g_armed = 1; }
+int  z52_feature_enabled(uint32_t bit) { (void)bit; return g_armed; }
+int  z52_persist_read_raw(uint16_t *out) { *out = g_persist_raw; return 1; }
+void z52_persist_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
+    g_persist_raw = (uint16_t)((g_persist_raw & ~(mask << shift)) | ((val & mask) << shift));
+}
+
+#include "shutter_sound.c"
+
+int main(void) {
+    volatile z52_shutter_sound_ram_t *ram = z52_shutter_sound_ram();
+    volatile z52_shutter_slot_desc_t *hw  = (volatile z52_shutter_slot_desc_t *)g_slots_mem;
+
+    /* 1. Initial tick in Stock mode: slots remain empty, stock controls untouched */
+    z52_shutter_sound_tick();
+    assert(ram->state.applied_mode == Z52_SHUTTER_MODE_STOCK);
+    assert(g_shutter_en == 0u);
+    assert(g_shutter_type == 2u);
+    assert(g_shutter_vol == 0u);
+    assert(hw[7].ptr == 0ULL && hw[7].byte_len == 0u);
+
+    /* 2. Pick Leica M with empty stock slots & beep OFF (vol==0) */
+    z52_shutter_sound_menu_pick(Z52_SHUTTER_MODE_LEICA);
+    assert(g_armed == 1);
+    assert(ram->state.applied_mode == Z52_SHUTTER_MODE_LEICA);
+    assert(ram->state.slots_redirected == 0xFFu);
+    assert(ram->state.active_pcm_crc32 == Z52_SHUTTER_CRC_LEICA);
+    assert(g_shutter_en == 1u);
+    assert(g_shutter_type == 0u);
+    assert(g_shutter_vol == Z52_SHUTTER_DEFAULT_VOL);
+    uint64_t expected_buf = (uint64_t)(uintptr_t)&ram->custom_pcm[0];
+    for (int i = 0; i < 8; i++) {
+        assert(hw[i].ptr == expected_buf);
+        assert(hw[i].byte_len == Z52_SHUTTER_PCM_BYTES);
+    }
+
+    /* 3. Silent mode ON must suppress shutter_en (0x220A) after periodic verify */
+    g_silent_mode = 1u;
+    for (uint32_t t = 0u; t < Z52_SHUTTER_VERIFY_DIV; t++) {
+        z52_shutter_sound_tick();
+    }
+    assert(g_shutter_en == 0u);
+
+    /* 4. Silent mode OFF restores shutter_en=1; late Audio Manager overwrite self-heals & backs up */
+    g_silent_mode = 0u;
+    hw[7].ptr = 0x0A05555000ULL;
+    hw[7].byte_len = 4096u;
+    for (uint32_t t = 0u; t < Z52_SHUTTER_VERIFY_DIV; t++) {
+        z52_shutter_sound_tick();
+    }
+    assert(g_shutter_en == 1u);
+    assert((ram->state.slots_backed_up & (1u << 7)) != 0u);
+    assert(hw[7].ptr == expected_buf && hw[7].byte_len == Z52_SHUTTER_PCM_BYTES);
+
+    /* 5. Pick Stock restores backed-up slot 7, clears empty slots 0..6, and restores controls */
+    z52_shutter_sound_menu_pick(Z52_SHUTTER_MODE_STOCK);
+    assert(ram->state.applied_mode == Z52_SHUTTER_MODE_STOCK);
+    assert(ram->state.slots_redirected == 0u);
+    assert(ram->state.active_pcm_crc32 == 0u);
+    assert(hw[7].ptr == 0x0A05555000ULL && hw[7].byte_len == 4096u);
+    assert(hw[0].ptr == 0ULL && hw[0].byte_len == 0u);
+    assert(g_shutter_en == 0u);
+    assert(g_shutter_type == 2u);
+    assert(g_shutter_vol == 0u);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src = td_path / "host_test.c"
+            exe = td_path / "host_test"
+            src.write_text(harness, encoding="utf-8")
+            subprocess.check_call([
+                "clang", "-O2", "-Wall", "-Wextra",
+                f"-I{ROOT / 'firmware' / 'z52_c120'}",
+                f"-I{ROOT / 'runtime'}",
+                f"-I{SHUTTER_DIR}",
+                str(src), "-o", str(exe),
+            ])
+            subprocess.check_call([str(exe)])
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ class ShutterSoundFeature(Feature):
     c_sources = (FEAT_DIR / "shutter_sound.c",)
     include_dirs = (FEAT_DIR,)
     tick_fn = "z52_shutter_sound_tick"
-    ram_bytes = 256  # z52_shutter_sound_ram_t (176 B, checked by _Static_assert)
+    ram_bytes = 8192  # z52_shutter_sound_ram_t (7,904 B incl. 7,712 B DMA PCM buf, checked by _Static_assert)
 
     # Menu metadata constants (item ID 12183, English & Chinese labels)
     MENU_ITEM_ID = 12183

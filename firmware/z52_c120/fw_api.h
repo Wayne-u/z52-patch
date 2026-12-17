@@ -106,7 +106,7 @@
 #define FW_IMG_DRAM_BASE          0x0800000000ULL
 #define FW_IMG_DRAM_LIMIT         0x0A00000000ULL
 
-/* ---- Electronic Shutter Sound PCM (.rodata, DRAM buffers & runtime slots) ---- */
+/* ---- Electronic Shutter Sound PCM (.rodata, DRAM buffers, runtime slots & settings) ---- */
 #define FW_SHUTTER_RODATA_0       0x43E784C8ULL
 #define FW_SHUTTER_RODATA_0_LEN   0x1E20u         /* 7,712 B (1,928 stereo 48 kHz frames) */
 #define FW_SHUTTER_RODATA_1       0x43E7A2E8ULL
@@ -114,6 +114,12 @@
 #define FW_SHUTTER_DRAM_0         0x0A1C317980ULL
 #define FW_SHUTTER_DRAM_1         0x0A1C319800ULL
 #define FW_SHUTTER_SLOTS_VA       0x0A03A587B0ULL /* 8 runtime (u64 ptr, u32 len) slots, stride 0x10 */
+#define FW_SHUTTER_SLOT_COUNT     8u
+#define FW_SHUTTER_BEEP_VOL_VA    0x0A03A586A0ULL /* u32: Beep volume (0=OFF, 1..3) */
+#define FW_SHUTTER_VOL_VA         0x0A03A586A4ULL /* u32: Shutter sound volume (0=OFF, 1..5; checked by 0x40E2E148) */
+#define FW_SHUTTER_SND_EN_VA      0x0A03EB4EF0ULL /* u32: setting 0x220A (CaptureService.c electronic shutter sound enable) */
+#define FW_SHUTTER_SND_TYPE_VA    0x0A03EA8E90ULL /* u32: setting 0x02001BBA (CaptureShutterSound.c type 0..4; 0->sound_id 6) */
+#define FW_SILENT_MODE_VA         0x0A03EA8E70ULL /* u32: setting 0x06001BB2 (Silent mode: 0=OFF, 1=ON) */
 
 /* ---- Hardware JPEG Encoder (Still Capture Pre-Encode 3D LUT Hook) ---- */
 #define FW_JPEG0_OBJ_VA           0x0A02808638ULL

@@ -3,8 +3,16 @@
 #include "z52_persist.h"
 #include "shutter_pcm.h"
 
-_Static_assert(Z52_SHUTTER_PCM_BYTES <= FW_SHUTTER1_BYTES, "Preset PCM exceeds Slot 8 buffer");
-_Static_assert(Z52_SHUTTER_PCM_BYTES <= FW_SHUTTER2_BYTES, "Preset PCM exceeds Slot 9 buffer");
+_Static_assert(Z52_SHUTTER_PCM_BYTES == Z52_SHUTTER_PCM_BUF_BYTES, "Preset PCM size mismatch");
+
+/* Portable write memory barrier (no-op on host unit tests, dmb ishst on AArch64) */
+static inline void z52_shutter_dmb(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ishst" ::: "memory");
+#else
+    __asm__ volatile("" ::: "memory");
+#endif
+}
 
 /* Volatile byte copy/zero helpers (prevents compiler emitting external memcpy/memset calls) */
 static void copy_u8_to_vol(volatile uint8_t *dst, const uint8_t *src, uint32_t len) {
@@ -32,28 +40,43 @@ static uint32_t z52_shutter_crc32_vol(volatile const uint8_t *data, uint32_t len
     return ~crc;
 }
 
-static void z52_shutter_sound_init_if_needed(volatile z52_shutter_sound_state_t *st) {
+static uint64_t z52_shutter_pcm_buf_va(volatile const z52_shutter_sound_ram_t *ram) {
+    return (uint64_t)(uintptr_t)&ram->custom_pcm[0];
+}
+
+static void z52_shutter_sound_init_if_needed(volatile z52_shutter_sound_ram_t *ram) {
+    volatile z52_shutter_sound_state_t *st = &ram->state;
     if (st->magic == Z52_SHUTTER_MAGIC) {
         return;
     }
-    st->version          = Z52_SHUTTER_VERSION;
-    st->mode             = Z52_SHUTTER_MODE_STOCK;
-    st->applied_mode     = Z52_SHUTTER_MODE_STOCK;
-    st->apply_count      = 0u;
-    st->restore_count    = 0u;
-    st->active_pcm_crc32 = 0u;
-    st->persist_loaded   = 0u;
-    st->persist_saves    = 0u;
-    st->slots_backed_up  = 0u;
-    st->slots_redirected = 0u;
-    st->verify_div       = 0u;
-    __asm__ volatile("dmb ishst" ::: "memory");
+    st->version             = Z52_SHUTTER_VERSION;
+    st->mode                = Z52_SHUTTER_MODE_STOCK;
+    st->applied_mode        = Z52_SHUTTER_MODE_STOCK;
+    st->apply_count         = 0u;
+    st->restore_count       = 0u;
+    st->active_pcm_crc32    = 0u;
+    st->persist_loaded      = 0u;
+    st->persist_saves       = 0u;
+    st->slots_backed_up     = 0u;
+    st->slots_redirected    = 0u;
+    st->verify_div          = 0u;
+    ram->saved_ctrl.valid   = 0u;
+    ram->saved_ctrl.shutter_en   = 0u;
+    ram->saved_ctrl.shutter_type = 0u;
+    ram->saved_ctrl.shutter_vol  = 0u;
+    for (uint32_t i = 0u; i < Z52_SHUTTER_SLOT_COUNT; i++) {
+        ram->orig_slots[i].ptr      = 0ULL;
+        ram->orig_slots[i].byte_len = 0u;
+        ram->orig_slots[i].reserved = 0u;
+    }
+    z52_shutter_dmb();
     st->magic = Z52_SHUTTER_MAGIC;
 }
 
 void z52_shutter_sound_sync_from_persist(void) {
-    volatile z52_shutter_sound_state_t *st = z52_shutter_sound_state();
-    z52_shutter_sound_init_if_needed(st);
+    volatile z52_shutter_sound_ram_t *ram = z52_shutter_sound_ram();
+    volatile z52_shutter_sound_state_t *st = &ram->state;
+    z52_shutter_sound_init_if_needed(ram);
     if (st->persist_loaded) {
         return;
     }
@@ -63,7 +86,7 @@ void z52_shutter_sound_sync_from_persist(void) {
         if (mode <= Z52_SHUTTER_MODE_MAX) {
             st->persist_loaded = 1u;
             st->mode           = mode;
-            __asm__ volatile("dmb ishst" ::: "memory");
+            z52_shutter_dmb();
             if (mode != Z52_SHUTTER_MODE_STOCK) {
                 z52_gate_arm_from_menu();
             }
@@ -72,19 +95,18 @@ void z52_shutter_sound_sync_from_persist(void) {
 }
 
 /*
- * Lazy per-slot backup: only latches slot i once Audio Manager (0x40E31958) has
- * populated hw_slots[i] with a non-null pointer & non-zero byte_len that is not
- * already our redirected DRAM buffer. Prevents latching all-zero orig_slots[]
- * during early boot before Audio Manager finishes loading SNOR_USER resource 0x54.
+ * Lazy per-slot backup: latches any non-zero stock slot descriptor written by
+ * Audio Manager (0x40E31958) that is not already our custom_pcm buffer.
  */
 static void z52_shutter_sync_slot_backups(volatile z52_shutter_sound_ram_t *ram) {
     volatile const z52_shutter_slot_desc_t *hw_slots =
-        (volatile const z52_shutter_slot_desc_t *)(uintptr_t)FW_AUDIO_SLOTS_VA;
+        (volatile const z52_shutter_slot_desc_t *)(uintptr_t)Z52_SHUTTER_SLOTS_VA;
+    uint64_t pcm_va = z52_shutter_pcm_buf_va(ram);
     uint32_t mask = ram->state.slots_backed_up;
-    for (uint32_t i = 0u; i < FW_AUDIO_SLOT_COUNT; i++) {
+    for (uint32_t i = 0u; i < Z52_SHUTTER_SLOT_COUNT; i++) {
         uint64_t cur_ptr = hw_slots[i].ptr;
         uint32_t cur_len = hw_slots[i].byte_len;
-        if (cur_ptr != 0ULL && cur_len > 0u && cur_ptr != FW_DRAM_SHUTTER1_VA) {
+        if (cur_ptr != 0ULL && cur_len > 0u && cur_ptr != pcm_va) {
             ram->orig_slots[i].ptr      = cur_ptr;
             ram->orig_slots[i].byte_len = cur_len;
             ram->orig_slots[i].reserved = hw_slots[i].reserved;
@@ -92,72 +114,125 @@ static void z52_shutter_sync_slot_backups(volatile z52_shutter_sound_ram_t *ram)
         }
     }
     if (mask != ram->state.slots_backed_up) {
-        __asm__ volatile("dmb ishst" ::: "memory");
+        z52_shutter_dmb();
         ram->state.slots_backed_up = mask;
     }
 }
 
+/*
+ * Redirect ALL 8 dynamic shutter slots 0..7 (including originally empty slots)
+ * to our DMA-clean custom_pcm buffer in Z52_STATE_RAM_VA.
+ * Sound ID 6 (used by CaptureShutterSound.c when type == 0) reads slot index 7.
+ */
 static void z52_shutter_redirect_dynamic_slots(volatile z52_shutter_sound_ram_t *ram) {
     volatile z52_shutter_slot_desc_t *hw_slots =
-        (volatile z52_shutter_slot_desc_t *)(uintptr_t)FW_AUDIO_SLOTS_VA;
-    uint32_t backed_mask = ram->state.slots_backed_up;
-    uint32_t redir_mask  = 0u;
-    for (uint32_t i = 0u; i < FW_AUDIO_SLOT_COUNT; i++) {
-        if (((backed_mask >> i) & 1u) == 0u) {
-            continue;
-        }
-        uint64_t orig_ptr = ram->orig_slots[i].ptr;
-        uint32_t orig_len = ram->orig_slots[i].byte_len;
-        if (orig_ptr != 0ULL && orig_len > 0u) {
-            /* Point populated shutter slots 0..7 to DMA-clean DRAM Slot 8 buffer */
-            hw_slots[i].ptr      = FW_DRAM_SHUTTER1_VA;
-            hw_slots[i].byte_len = Z52_SHUTTER_PCM_BYTES;
-            redir_mask |= (1u << i);
-        }
+        (volatile z52_shutter_slot_desc_t *)(uintptr_t)Z52_SHUTTER_SLOTS_VA;
+    uint64_t pcm_va = z52_shutter_pcm_buf_va(ram);
+    uint32_t redir_mask = 0u;
+    for (uint32_t i = 0u; i < Z52_SHUTTER_SLOT_COUNT; i++) {
+        hw_slots[i].ptr      = pcm_va;
+        hw_slots[i].byte_len = Z52_SHUTTER_PCM_BYTES;
+        redir_mask |= (1u << i);
     }
     ram->state.slots_redirected = redir_mask;
-    __asm__ volatile("dmb ishst" ::: "memory");
-    z52_mem_dcache_clean((const void *)(uintptr_t)FW_AUDIO_SLOTS_VA,
-                         FW_AUDIO_SLOT_COUNT * (uint32_t)sizeof(z52_shutter_slot_desc_t));
+    z52_shutter_dmb();
+    z52_mem_dcache_clean((const void *)(uintptr_t)Z52_SHUTTER_SLOTS_VA,
+                         Z52_SHUTTER_SLOT_COUNT * (uint32_t)sizeof(z52_shutter_slot_desc_t));
 }
 
 static void z52_shutter_restore_dynamic_slots(volatile z52_shutter_sound_ram_t *ram) {
-    uint32_t backed_mask = ram->state.slots_backed_up;
-    uint32_t redir_mask  = ram->state.slots_redirected;
-    if ((backed_mask & redir_mask) == 0u) {
-        ram->state.slots_redirected = 0u;
+    uint32_t redir_mask = ram->state.slots_redirected;
+    if (redir_mask == 0u) {
         return;
     }
+    uint32_t backed_mask = ram->state.slots_backed_up;
     volatile z52_shutter_slot_desc_t *hw_slots =
-        (volatile z52_shutter_slot_desc_t *)(uintptr_t)FW_AUDIO_SLOTS_VA;
-    for (uint32_t i = 0u; i < FW_AUDIO_SLOT_COUNT; i++) {
-        if (((backed_mask >> i) & 1u) && ((redir_mask >> i) & 1u)) {
-            uint64_t orig_ptr = ram->orig_slots[i].ptr;
-            uint32_t orig_len = ram->orig_slots[i].byte_len;
-            if (orig_ptr != 0ULL && orig_len > 0u) {
-                hw_slots[i].ptr      = orig_ptr;
-                hw_slots[i].byte_len = orig_len;
-            }
+        (volatile z52_shutter_slot_desc_t *)(uintptr_t)Z52_SHUTTER_SLOTS_VA;
+    for (uint32_t i = 0u; i < Z52_SHUTTER_SLOT_COUNT; i++) {
+        if (((redir_mask >> i) & 1u) == 0u) {
+            continue;
+        }
+        if ((backed_mask >> i) & 1u) {
+            hw_slots[i].ptr      = ram->orig_slots[i].ptr;
+            hw_slots[i].byte_len = ram->orig_slots[i].byte_len;
+        } else {
+            hw_slots[i].ptr      = 0ULL;
+            hw_slots[i].byte_len = 0u;
         }
     }
     ram->state.slots_redirected = 0u;
-    __asm__ volatile("dmb ishst" ::: "memory");
-    z52_mem_dcache_clean((const void *)(uintptr_t)FW_AUDIO_SLOTS_VA,
-                         FW_AUDIO_SLOT_COUNT * (uint32_t)sizeof(z52_shutter_slot_desc_t));
+    z52_shutter_dmb();
+    z52_mem_dcache_clean((const void *)(uintptr_t)Z52_SHUTTER_SLOTS_VA,
+                         Z52_SHUTTER_SLOT_COUNT * (uint32_t)sizeof(z52_shutter_slot_desc_t));
 }
 
 /*
- * Fast integrity check: returns 1 if DRAM buffers (slot 8 / slot 9) were
- * overwritten back to stock by late Audio Manager init (0x40E31B24) OR if any
- * dynamic shutter slot 0..7 was newly populated / reverted by 0x40E31958.
+ * Sync stock CaptureService / CaptureShutterSound / Audio Manager controls:
+ *   - Always respect Silent mode (0x06001BB2): if silent == 1, keep 0x220A == 0.
+ *   - When silent == 0 and custom mode active:
+ *       * Set 0x220A (shutter_en)   = 1 so CaptureService triggers playback.
+ *       * Set 0x02001BBA (type)     = 0 so CaptureShutterSound selects sound_id 6.
+ *       * If shutter_vol (0x86A4) is 0 or >5 (e.g., Beep OFF), set default vol 4.
+ */
+static void z52_shutter_sync_fw_controls(volatile z52_shutter_sound_ram_t *ram) {
+    volatile uint32_t *p_en   = (volatile uint32_t *)(uintptr_t)Z52_SHUTTER_SND_EN_VA;
+    volatile uint32_t *p_type = (volatile uint32_t *)(uintptr_t)Z52_SHUTTER_SND_TYPE_VA;
+    volatile uint32_t *p_vol  = (volatile uint32_t *)(uintptr_t)Z52_SHUTTER_VOL_VA;
+    volatile const uint32_t *p_silent = (volatile const uint32_t *)(uintptr_t)Z52_SILENT_MODE_VA;
+
+    if (!ram->saved_ctrl.valid) {
+        ram->saved_ctrl.shutter_en   = *p_en;
+        ram->saved_ctrl.shutter_type = *p_type;
+        ram->saved_ctrl.shutter_vol  = *p_vol;
+        z52_shutter_dmb();
+        ram->saved_ctrl.valid = 1u;
+    }
+
+    if (*p_silent == 1u) {
+        if (*p_en != 0u) {
+            *p_en = 0u;
+            z52_shutter_dmb();
+        }
+        return;
+    }
+
+    if (*p_en != 1u) {
+        *p_en = 1u;
+    }
+    if (*p_type != 0u) {
+        *p_type = 0u;
+    }
+    if (*p_vol != Z52_SHUTTER_DEFAULT_VOL) {
+        *p_vol = Z52_SHUTTER_DEFAULT_VOL;
+    }
+    z52_shutter_dmb();
+}
+
+static void z52_shutter_restore_fw_controls(volatile z52_shutter_sound_ram_t *ram) {
+    if (!ram->saved_ctrl.valid) {
+        return;
+    }
+    volatile uint32_t *p_en   = (volatile uint32_t *)(uintptr_t)Z52_SHUTTER_SND_EN_VA;
+    volatile uint32_t *p_type = (volatile uint32_t *)(uintptr_t)Z52_SHUTTER_SND_TYPE_VA;
+    volatile uint32_t *p_vol  = (volatile uint32_t *)(uintptr_t)Z52_SHUTTER_VOL_VA;
+
+    *p_en   = ram->saved_ctrl.shutter_en;
+    *p_type = ram->saved_ctrl.shutter_type;
+    *p_vol  = ram->saved_ctrl.shutter_vol;
+    ram->saved_ctrl.valid = 0u;
+    z52_shutter_dmb();
+}
+
+/*
+ * Fast integrity check: returns 1 if custom_pcm was corrupted OR any dynamic
+ * shutter slot 0..7 was reverted by late Audio Manager init (0x40E31958).
  */
 static int z52_shutter_needs_reapply(volatile const z52_shutter_sound_ram_t *ram, uint32_t mode) {
     static const uint32_t k_probe_offs[8] = {
         0u, 64u, 512u, 1536u, 3072u, 4608u, 6144u, 7680u,
     };
     const uint8_t *pcm = k_z52_shutter_presets[mode - 1u];
-    volatile const uint8_t *slot8 = (volatile const uint8_t *)(uintptr_t)FW_DRAM_SHUTTER1_VA;
-    volatile const uint8_t *slot9 = (volatile const uint8_t *)(uintptr_t)FW_DRAM_SHUTTER2_VA;
+    volatile const uint8_t *buf = &ram->custom_pcm[0];
 
     for (uint32_t k = 0u; k < 8u; k++) {
         uint32_t off = k_probe_offs[k];
@@ -165,24 +240,21 @@ static int z52_shutter_needs_reapply(volatile const z52_shutter_sound_ram_t *ram
                        ((uint32_t)pcm[off + 1u] << 8u) |
                        ((uint32_t)pcm[off + 2u] << 16u) |
                        ((uint32_t)pcm[off + 3u] << 24u);
-        uint32_t got8 = *(volatile const uint32_t *)(uintptr_t)(slot8 + off);
-        uint32_t got9 = *(volatile const uint32_t *)(uintptr_t)(slot9 + off);
-        if (got8 != exp || got9 != exp) {
+        uint32_t got = *(volatile const uint32_t *)(uintptr_t)(buf + off);
+        if (got != exp) {
             return 1;
         }
     }
 
     volatile const z52_shutter_slot_desc_t *hw_slots =
-        (volatile const z52_shutter_slot_desc_t *)(uintptr_t)FW_AUDIO_SLOTS_VA;
+        (volatile const z52_shutter_slot_desc_t *)(uintptr_t)Z52_SHUTTER_SLOTS_VA;
+    uint64_t pcm_va = z52_shutter_pcm_buf_va(ram);
     uint32_t redir_mask = ram->state.slots_redirected;
-    for (uint32_t i = 0u; i < FW_AUDIO_SLOT_COUNT; i++) {
-        uint64_t cur_ptr = hw_slots[i].ptr;
-        uint32_t cur_len = hw_slots[i].byte_len;
-        if (cur_ptr != 0ULL && cur_len > 0u) {
-            if (cur_ptr != FW_DRAM_SHUTTER1_VA || cur_len != Z52_SHUTTER_PCM_BYTES ||
-                ((redir_mask >> i) & 1u) == 0u) {
-                return 1;
-            }
+    for (uint32_t i = 0u; i < Z52_SHUTTER_SLOT_COUNT; i++) {
+        if (hw_slots[i].ptr != pcm_va ||
+            hw_slots[i].byte_len != Z52_SHUTTER_PCM_BYTES ||
+            ((redir_mask >> i) & 1u) == 0u) {
+            return 1;
         }
     }
     return 0;
@@ -190,55 +262,39 @@ static int z52_shutter_needs_reapply(volatile const z52_shutter_sound_ram_t *ram
 
 static void z52_shutter_apply_preset(volatile z52_shutter_sound_ram_t *ram, uint32_t mode) {
     const uint8_t *pcm = k_z52_shutter_presets[mode - 1u];
-    volatile uint8_t *slot8 = (volatile uint8_t *)(uintptr_t)FW_DRAM_SHUTTER1_VA;
-    volatile uint8_t *slot9 = (volatile uint8_t *)(uintptr_t)FW_DRAM_SHUTTER2_VA;
 
-    /* 1. Overwrite DRAM Slot 8 (7,712 B) + mandatory D-cache clean */
-    copy_u8_to_vol(slot8, pcm, Z52_SHUTTER_PCM_BYTES);
-    if (FW_SHUTTER1_BYTES > Z52_SHUTTER_PCM_BYTES) {
-        zero_u8_vol(slot8 + Z52_SHUTTER_PCM_BYTES, FW_SHUTTER1_BYTES - Z52_SHUTTER_PCM_BYTES);
-    }
-    z52_mem_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER1_VA, FW_SHUTTER1_BYTES);
+    /* 1. Copy preset PCM into our dedicated 64B-aligned WB DRAM buffer + D-cache clean.
+     *    Stock DRAM slots 8 & 9 (AF/UI beep tones) are left completely untouched. */
+    copy_u8_to_vol(&ram->custom_pcm[0], pcm, Z52_SHUTTER_PCM_BYTES);
+    z52_mem_dcache_clean((const void *)(uintptr_t)&ram->custom_pcm[0], Z52_SHUTTER_PCM_BYTES);
 
-    /* 2. Overwrite DRAM Slot 9 (7,744 B, trailing 32 B zero-filled) + mandatory D-cache clean */
-    copy_u8_to_vol(slot9, pcm, Z52_SHUTTER_PCM_BYTES);
-    if (FW_SHUTTER2_BYTES > Z52_SHUTTER_PCM_BYTES) {
-        zero_u8_vol(slot9 + Z52_SHUTTER_PCM_BYTES, FW_SHUTTER2_BYTES - Z52_SHUTTER_PCM_BYTES);
-    }
-    z52_mem_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER2_VA, FW_SHUTTER2_BYTES);
-
-    /* 3. Lazily back up & redirect populated shutter slots 0..7 (real HW SNOR_USER 0x54).
-     *    Note: sound_id 26 (0x0A1C31B680, 17,024 B) is a warning/test tone, never touched. */
+    /* 2. Back up any non-empty stock slots & redirect all 8 dynamic slots 0..7 */
     z52_shutter_sync_slot_backups(ram);
     z52_shutter_redirect_dynamic_slots(ram);
 
-    ram->state.active_pcm_crc32 = z52_shutter_crc32_vol(slot8, FW_SHUTTER1_BYTES);
+    /* 3. Enable stock electronic shutter sound trigger & volume (respecting Silent mode) */
+    z52_shutter_sync_fw_controls(ram);
+
+    ram->state.active_pcm_crc32 = z52_shutter_crc32_vol(&ram->custom_pcm[0], Z52_SHUTTER_PCM_BYTES);
 }
 
 static void z52_shutter_restore_stock(volatile z52_shutter_sound_ram_t *ram) {
-    volatile uint8_t *slot8 = (volatile uint8_t *)(uintptr_t)FW_DRAM_SHUTTER1_VA;
-    volatile uint8_t *slot9 = (volatile uint8_t *)(uintptr_t)FW_DRAM_SHUTTER2_VA;
-    const uint8_t *ro1 = (const uint8_t *)(uintptr_t)FW_RODATA_SHUTTER1_VA;
-    const uint8_t *ro2 = (const uint8_t *)(uintptr_t)FW_RODATA_SHUTTER2_VA;
-
-    /* 1. Restore stock .rodata -> DRAM Slot 8 & Slot 9 + mandatory D-cache clean */
-    copy_u8_to_vol(slot8, ro1, FW_SHUTTER1_BYTES);
-    z52_mem_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER1_VA, FW_SHUTTER1_BYTES);
-
-    copy_u8_to_vol(slot9, ro2, FW_SHUTTER2_BYTES);
-    z52_mem_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER2_VA, FW_SHUTTER2_BYTES);
-
-    /* 2. Restore original dynamic slots 0..7 pointers & lengths */
+    /* 1. Restore original dynamic slots 0..7 pointers & lengths */
     z52_shutter_restore_dynamic_slots(ram);
 
-    ram->state.active_pcm_crc32 = z52_shutter_crc32_vol(slot8, FW_SHUTTER1_BYTES);
+    /* 2. Restore stock shutter_en / shutter_type / shutter_vol */
+    z52_shutter_restore_fw_controls(ram);
+
+    /* 3. Clear our custom PCM buffer */
+    zero_u8_vol(&ram->custom_pcm[0], Z52_SHUTTER_PCM_BYTES);
+    ram->state.active_pcm_crc32 = 0u;
 }
 
 void z52_shutter_sound_tick(void) {
     volatile z52_shutter_sound_ram_t *ram = z52_shutter_sound_ram();
     volatile z52_shutter_sound_state_t *st = &ram->state;
 
-    z52_shutter_sound_init_if_needed(st);
+    z52_shutter_sound_init_if_needed(ram);
     z52_shutter_sound_sync_from_persist();
 
     uint32_t target = Z52_SHUTTER_MODE_STOCK;
@@ -260,16 +316,18 @@ void z52_shutter_sound_tick(void) {
             st->apply_count++;
         }
         st->verify_div = 0u;
-        __asm__ volatile("dmb ishst" ::: "memory");
+        z52_shutter_dmb();
     } else if (target != Z52_SHUTTER_MODE_STOCK) {
-        /* Periodically check whether Audio Manager initialized/reverted DRAM or dynamic slots */
+        /* Periodically check whether Audio Manager / mode switches reverted slots or controls */
         uint32_t div = st->verify_div + 1u;
         if (div >= Z52_SHUTTER_VERIFY_DIV) {
             st->verify_div = 0u;
             if (z52_shutter_needs_reapply(ram, target)) {
                 z52_shutter_apply_preset(ram, target);
                 st->apply_count++;
-                __asm__ volatile("dmb ishst" ::: "memory");
+                z52_shutter_dmb();
+            } else {
+                z52_shutter_sync_fw_controls(ram);
             }
         } else {
             st->verify_div = div;
@@ -293,13 +351,14 @@ void z52_shutter_sound_menu_pick(uint32_t mode) {
     if (mode > Z52_SHUTTER_MODE_MAX) {
         mode = Z52_SHUTTER_MODE_STOCK;
     }
-    volatile z52_shutter_sound_state_t *st = z52_shutter_sound_state();
+    volatile z52_shutter_sound_ram_t *ram = z52_shutter_sound_ram();
+    volatile z52_shutter_sound_state_t *st = &ram->state;
     if (st->magic != Z52_SHUTTER_MAGIC) {
         z52_shutter_sound_tick();
     }
     st->persist_loaded = 1u;
     st->mode           = mode;
-    __asm__ volatile("dmb ishst" ::: "memory");
+    z52_shutter_dmb();
 
     if (mode != Z52_SHUTTER_MODE_STOCK) {
         z52_gate_arm_from_menu();

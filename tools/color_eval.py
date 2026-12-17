@@ -52,9 +52,9 @@ M_2020_TO_709 = _matmul(_inv3(XYZ_709), XYZ_2020)
 M_SG3C_TO_709 = _matmul(_inv3(XYZ_709), XYZ_SG3C)
 M_RWG_TO_709 = _matmul(_inv3(XYZ_709), XYZ_RWG)
 
-# Calibrated M1 matrices matching features/log/tables.py (Q10)
-M1_SLOG3_Q10 = (1041, 208, -213, -13, 1237, -184, 42, -170, 1164)
-M1_LOG3G10_Q10 = (848, 418, -224, -33, 1256, -181, 47, 156, 839)
+# Z5 II real-hardware CIEDE2000-calibrated M1 matrices matching features/video/log/tables.py (Q10)
+M1_SLOG3_Q10 = (1036, 92, -104, 62, 985, -23, 28, -187, 1183)
+M1_LOG3G10_Q10 = (843, 282, -101, 39, 1019, -34, 40, 103, 881)
 
 
 def _apply3x3(m: list[list[float]], v: tuple[float, float, float]) -> tuple[float, float, float]:

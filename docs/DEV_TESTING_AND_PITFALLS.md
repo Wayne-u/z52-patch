@@ -155,6 +155,17 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 | 伪色闪烁、实机掉帧、JPEG 重复套色 | 查[格式、裁剪、防重复处理与缓存维护](Z52_ISP_DISP_COLOR_RE.md)。QEMU 无法复现实机 NC 访存代价，JPEG 寄存器桩无法验证成片。 |
 | 返回取景卡死 | 以 4K 16:9 为对照，记录画幅、帧率、切换顺序及停机阶段。查下方回归记录。 |
 
+## 实机 LUT 锁修复与 Multi-Log `M1` ΔE00 校准（`log-cal-fix`）
+
+在保持常驻 Loader（`loader_id = 0x2bad793d`，ABI v1，63/64 槽）不变的前提下，完成两项实机问题修复与色彩校准：
+
+- **LUT 临时锁修复**：将 `Z52_LUT_SCRATCH_LOCK_VA` 从未初始化的 `0x0A165DFFFC` 迁至核心状态区 `z52_core_ram_t.lut_scratch_lock`（`0x0A165F0098`），确保实机 Loader 模式下冷启动与唤醒时由 `z52_gate_early_reset_trampoline` 自动清零，消除 `z52_lut_load_slot()` 永久返回 `Z52_LUT_ERR_BUSY` 导致槽位全显示 `Empty` 的问题。
+- **Multi-Log 实机 `M1` 校准**：以实机直出原厂 N-Log H.265（`DSC_5396.MOV`）为基准，对比同参数直出 S-Log3（`DSC_5395.MOV`）与 Log3G10（`DSC_5394.MOV`）（6250K / ISO 800 / f/4 / 1/50，40 色色卡，四角十字标亚像素对齐），直接优化 CIEDE2000 目标函数更新 `k_z52_m1_slog3` 与 `k_z52_m1_log3g10`（流程与数据表见[新增曲线实机 ΔE00 校准流程](Z52_ISP_DISP_COLOR_RE.md#新增曲线实机-δe00-校准流程可复用于后续-log-曲线)）：
+  - S-Log3：40 色均值 ΔE00 `3.42 → 1.66`，4 档肤色 `1.35 → 1.03`，8 阶中性灰 `1.16 → 0.63`，最大偏差 `12.47 → 4.24`；
+  - Log3G10：40 色均值 ΔE00 `3.34 → 1.53`，4 档肤色 `1.79 → 1.15`，8 阶中性灰 `0.94 → 0.61`，最大偏差 `13.44 → 4.35`。
+- **宿主与产物**：`build/log-cal-fix/sd_card/Z52/WL.PATCH` 为 `246,400 B`（代码 `246,336 B`，`data=0 B`，`bss=0 B`，CRC32 `0x9da94fa0`，`loader_id = 0x2bad793d`，无需重刷 Loader）。`python3 tools/selftest.py` 五阶段通过（74/74 宿主单测）。
+- **QEMU / 实机待确认**：本轮未另跑无头 QEMU；新 `WL.PATCH` 的实机 LUT 读取及校准后 S-Log3 / Log3G10 复拍色卡 ΔE00 需上机确认。
+
 ## 架构审计、持久化修复与保存收紧回归（`architecture-cleanup`）
 
 在保持 `build/nraw-safe/` 常驻 Loader 完全冻结的前提下，完成全模块隔离审计、Word 2 首次初始化旧版照片 LUT 迁移保护、N-RAW 兼容保存零拷贝快路径与 DISARM 范围收紧，以及经证实的冗余代码清理。产物位于 `build/architecture-cleanup/`，不覆盖基线目录。
@@ -479,11 +490,19 @@ def inject_mailbox(rel_path: bytes, payload: bytes, gdb_port: int = 1234) -> Non
   1. 凡需在返回后改写出参的 BL/B 挂点均成对注册 `before` + `after`：`before` 捕获原始 `regs[0..1]`（按 CPU 核心分槽存入状态 RAM，或如 `MIPU_LV` 证实 callee 仅取 `(x0, x1)` 时通过 AAPCS 未使用寄存器 `regs[6..7]` 传递），`after` 校验指针并改写输出；
   2. 4 个 NCTG 包装函数一律仅写输出记录 **`a1`**，且按 `*(uint32_t *)(a0 + 0x20) == 6`（N-RAW）门控。
 
-### 14 QEMU 下 `shutter_sound` 的 `slots_redirected_mask: 0x0` 与音频管理器启动竞态
+### 14 `shutter_sound` 实机电子快门无声（`0x220A` 门控、空槽与蜂鸣音隔离）
 
-- **现象**：QEMU 中 `shutter-status` 常报告 `slots_redirected_mask: 0x0`；实机若补丁在音频管理器初始化完成前套用快门音，随后会被原厂启动流程覆盖回原厂声音且永不重试。
-- **根因**：反汇编 `0x40E31958` 证实运行期槽表 `0x0A03A587B0..0x0A03A58828`（`sound_id 0..7`，属快门音量组 `0x40E2F798`）由 `SNOR_USER` 资源 `0x54` 异步加载，而合成 `snor_user_z52.bin` 未填充 `0x54` 故 QEMU 中槽表为全零；此外 `0x40E31B24` 会异步把 `.rodata` 拷入 `0x0A1C317980` / `0x0A1C319800`。
-- **已验证修复**：将 `slots_backed_up` 改为按槽位掩码（`bits 0..7`，仅在某槽出现有效非零 `ptr/byte_len` 时懒备份），并每 16 个周期执行一次完整性校验（`Z52_SHUTTER_VERIFY_DIV = 16`），若检测到原厂晚初始化覆写 DRAM 或填充新槽则自动重新套用。
+- **现象**：实机开启非 `Stock` 预设并在电子快门（如 `C15` / `C30`）拍摄时，仅有合焦蜂鸣音而完全没有电子快门音；旧版还会因覆写 `0x0A1C317980` / `0x0A1C319800` 污染原厂蜂鸣音，且在原厂槽为空时 `slots_redirected_mask` 为 `0x0`。
+- **根因**：
+  1. `CaptureService.c`（`0x40F51FB0` / `0x40F406A8`）在触发电子快门发声前检查设置 `0x220A`（`0x0A03EB4EF0`），而 Z5 II 原厂隐藏了「照相机声音」前 3 行并在 `0x40473EA0` 将 `0x220A` 默认置 `0`；
+  2. `CaptureShutterSound.c`（`0x40F6FD5C`）读设置 `0x02001BBA`（`0x0A03EA8E90`）映射为 `sound_id (6, 13, 17, 21, 25)`，但 Z5 II 固件的 `0x40E31BA4` 仅对 `0..7` 有效（`10..25` 返回 NULL），需确保 `0x02001BBA = 0`（命中 `sound_id 6` → 槽 7 `0x0A03A58820`）；
+  3. 播放路径 `0x40E2E148` 检查快门音量 `0x0A03A586A4`（原厂与蜂鸣音音量 `0x0A03A586A0` 同步，关闭蜂鸣音会导致快门音量为 `0` 而静音）；
+  4. DRAM 槽 `8/9`（`0x0A1C317980` / `0x0A1C319800`）实为蜂鸣音缓冲，而非电子快门音。
+- **已验证修复**（无需重刷 Loader，`loader_id=0x2bad793d`，产物 `build/shutter-fix/sd_card/Z52/WL.PATCH`，CRC32 `0x99e71af8`）：
+  1. 在 `Z52_RAM_SHUTTER_SOUND_VA`（`ram_bytes = 8192`）内开辟专属 64 B 对齐 WB 缓冲 `custom_pcm[7712]`（经 `dc cvac` 刷至 PoC），不再改动原厂蜂鸣音槽 `8/9`；
+  2. 将动态槽 `0..7` 全部重定向到 `custom_pcm`（无论原槽是否为空，仍对非空原槽懒备份）；
+  3. 启用自定义预设且静音模式 `0x06001BB2`（`0x0A03EA8E70`）为 `0` 时，自动置 `0x220A = 1`、`0x02001BBA = 0`，并将硬件快门音量 `0x0A03A586A4` 拉满至最大档 `5`；同时对 3 个内置预设做 `tanh` 软饱和响度提升（RMS 提升 +6.3～+7.5 dB）；静音模式开启时保持 `0x220A = 0`；切回 `Stock` 全部还原。
+  4. **验证**：宿主 `python3 tools/selftest.py`（74 项，含宿主 C 行为测试）全通过；无头 QEMU 动态注入 `WL.PATCH` 验证 `Leica M` 激活（`slots_redirected=0xff`、`0x220A=1`、`slot7->0x0A165F1700`、蜂鸣音槽 8 未改）、静音模式切换（`0x220A` `1->0->1`）及 `Stock` 完整还原均通过。物理扬声器实际发声仍待实机确认。
 
 ### 15 `qemu-z63` `z9lab` 硬件 JPEG 寄存器为只写模型 & 连续拍照同 PA 去重陷阱
 

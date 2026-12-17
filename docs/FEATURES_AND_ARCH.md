@@ -181,7 +181,7 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 
 - **8 个可自定义槽位（`Photo 3D LUT`，照片菜单 `0x01A → 0x0BC`）**：加载 `Z52/LUTS/PHOTO/LUT01..08.ZLUT`（`.ZLUT v2`，`14,803 B`，含 IEEE CRC32 与自定义 ASCII 名称；Slots 1..3 保留可覆盖的内置回退 `Cine Teal` / `Kodak Warm` / `B&W High`，Slots 4..8 为空透传；SNOR Word 2 `0x0F20` 断电记忆）。
 
-- **电子快门音（设定 → 照相机声音 `0x2D5 → 0x2D7`）**：覆写启动后拷贝至 DRAM 的 48 kHz 16-bit 立体声缓冲（`0x0A1C317980` / `0x0A1C319800`）并重定向运行期快门音频槽 `0..7`（`0x0A03A587B0`），支持按槽懒备份、对抗音频管理器晚启动的周期完整性自愈及 `dc cvac` DMA 一致性维护（`Stock / Leica M / Mech DSLR / Film Click`）。
+- **电子快门音（设定 → 照相机声音 `0x2D5 → 0x2D7`）**：在状态区专属 64 B 对齐 WB 缓冲（`Z52_RAM_SHUTTER_SOUND_VA + 0xC0`，7,712 B，经 `dc cvac` 刷至 PoC）存放 48 kHz 16-bit 立体声自定义 PCM，将运行期动态快门音槽 `0..7`（`0x0A03A587B0`，含原厂为空的槽）全部重定向至该缓冲，同时不再覆写原厂蜂鸣音槽 `8/9`（`0x0A1C317980` / `0x0A1C319800`）。启用非原厂预设时，在非静音模式下自动打开 `CaptureService.c` 电子快门发声门控 `0x220A`（`0x0A03EB4EF0 = 1`）、将类型 `0x02001BBA`（`0x0A03EA8E90`）设为 `0` 以命中 `sound_id 6`（槽 7），并在快门音量 `0x0A03A586A4` 为 `0`（蜂鸣音关闭）时提供默认音量 `4`；静音模式（`0x06001BB2` = `0x0A03EA8E70`）开启时自动保持 `0x220A = 0`，切回 `Stock` 无损还原。
 - **Custom-DISP**：Nikon Z5 II EXPEED 7 原厂已完整内置（`d16`/`d17`/`g15`/`g16`），本项目沿用原厂设置。
 
 更多实现细节见[色彩管线](Z52_ISP_DISP_COLOR_RE.md)和[N-RAW 码率与内存池](Z52_IMX410_SENSOR_MODES.md)。

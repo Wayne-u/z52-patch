@@ -228,16 +228,17 @@ def generate_log_tables_header(img: Image, out_path: Path) -> None:
 
 #include <stdint.h>
 
+/* Z5 II real-hardware CIEDE2000-calibrated M1 (40-patch vs stock N-Log, Q10, row-sum=1024) */
 static const int16_t k_z52_m1_slog3[9] = {{
-    1041,  208, -213,
-     -13, 1237, -184,
-      42, -170, 1164,
+    1036,   92, -104,
+      62,  985,  -23,
+      28, -187, 1183,
 }};
 
 static const int16_t k_z52_m1_log3g10[9] = {{
-     848,  418, -224,
-     -33, 1256, -181,
-      47,  156,  839,
+     843,  282, -101,
+      39, 1019,  -34,
+      40,  103,  881,
 }};
 
 static const int16_t k_z52_m2_bt709[9] = {{
