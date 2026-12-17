@@ -2,9 +2,9 @@
 
 接手任务请先看[开发计划与 Agent 交接](RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md)，本页统一维护正式交互、架构约束、原厂证据和反例。任务依赖、验证样本、验收与回退步骤只在交接稿维护。
 
-> **状态更新（2026-12-18，`HEAD=999e772`）**：已完成 R1–R5、[D0 综合决策](research/raw_precapture/D0.md)、[D0 静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md)（`6c99f81`）、H1 配对检查（`5753bc8`）、**Loader v2**（`6f59a03`，ABI v2、`loader_id=0x325d8374`、73 物理点 → 38 活跃稀疏逻辑槽含 7 个静照槽 `30..36`、通用 `b_cond_skip`）、**`raw_precapture` 模块**（`7b2a05c`，`runtime/z52_still.{h,c}` + `features/photo/raw_precapture/`，默认不进 `full`）及重构清理（`999e772`）。**宿主（`selftest.py` 5/5、Unicorn 56/56 含 13 项实编译 C 故障注入、Pure-RO ELF）与无头 QEMU（L3 + Q1，SD/JPEG 桩与 TCG 计时）全部通过；实机（T1）完全未测试**，部署 v2 须重刷匹配的 `eg2270_loader.bi` 并更换 `SD:/Z52/WL.PATCH`。
+> **状态更新（2026-12-18，`HEAD=937519c`）**：已完成 R1–R5、[D0 综合决策](research/raw_precapture/D0.md)、[D0 静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md)（`6c99f81`）、H1 配对检查（`5753bc8`）、**Loader v2**（`6f59a03`，ABI v2、`loader_id=0x325d8374`、73 物理点 → 38 活跃稀疏逻辑槽含 7 个静照槽 `30..36`、通用 `b_cond_skip`）、**`raw_precapture` 模块**（`7b2a05c`，`runtime/z52_still.{h,c}` + `features/photo/raw_precapture/`，默认不进 `full`）、重构清理（`999e772`）及 **v1 兼容彻底清除**（`937519c`）。**宿主（`selftest.py` 5/5 90 测、Unicorn 56/56 含 13 项实编译 C 故障注入、Pure-RO ELF）与无头 QEMU（L3 + Q1 + C15 UI-1..UI-4 / DEMO / `WL.SKIP`）全部通过**；因 `qemu-z63` 无 Z5 II SDHCI 卡仿真（`CARD_INSERTED=0`），真实 DCIM `.NEF`/`.JPG` 落盘与 **实机（O1/T1）完全未测试**，部署 v2 须重刷匹配的 `eg2270_loader.bi` 并更换 `SD:/Z52/WL.PATCH`。
 >
-> [仓库规范](../AGENTS.md) · [D0 综合决策](research/raw_precapture/D0.md) · [D0 静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md) · [IMX410 与 N-RAW](Z52_IMX410_SENSOR_MODES.md) · [架构](FEATURES_AND_ARCH.md) · [底层参考](Z52_TECHNICAL_NOTES.md) · [构建与验证记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) · [只读复核工具](../tools/research/verify_raw_precapture.py)
+> [功能清单](FEATURE_STATUS.md) · [仓库规范](../AGENTS.md) · [D0 综合决策](research/raw_precapture/D0.md) · [D0 静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md) · [IMX410 与 N-RAW](Z52_IMX410_SENSOR_MODES.md) · [架构](FEATURES_AND_ARCH.md) · [底层参考](Z52_TECHNICAL_NOTES.md) · [构建与验证记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) · [只读复核工具](../tools/research/verify_raw_precapture.py)
 
 ## 0. 结论与决策
 
@@ -19,7 +19,7 @@
 
 ### 0.1 正式版交互与文件结果
 
-**已决定直接采用原生画质联动。** 不增加独立 RAW 预拍菜单、临时启用项或第二套画质、时长和持久化设置。照片拍摄菜单与 i 菜单共用原厂画质偏好（`0x06000502`），释放模式栏选择 C15/C30，d3 管理时长。选择 JPEG 即沿用原厂高速 JPEG 流程。该策略已在 `features/photo/raw_precapture/` 实现并通过宿主与 Q1 无头 QEMU 验证（默认排除出 `full` 预设），**实机（T1）尚未验证**。
+**已决定直接采用原生画质联动。** 不增加独立 RAW 预拍菜单、临时启用项或第二套画质、时长和持久化设置。照片拍摄菜单与 i 菜单共用原厂画质偏好（`0x06000502`），释放模式栏选择 C15/C30，d3 管理时长。选择 JPEG 即沿用原厂高速 JPEG 流程。该策略已在 `features/photo/raw_precapture/` 实现并通过宿主及无头 QEMU（Q1 + C15 UI-1..UI-4 / DEMO / `WL.SKIP`）验证（默认排除出 `full` 预设）；QEMU 实测证实 C15 下 `0x01A` 的画质行在 Flag `0x1B` 灰显锁定时仍保留显示用户原偏好（如 `RAW+F★`），LiveView HUD 则读取 `0x201A` 显示 `NORM`，切回单拍即恢复，**实机（O1/T1）尚未验证**。
 
 **正式目标**为 C15、C30 下的三种文件组合。下表的 N 从原厂选帧记录独立取得，包含选中的预拍旧帧和正拍帧，不能从已写文件数反推或剔除失败帧。表中数量是整批成功的期望值。内嵌预览不计为单独 JPEG 文件。
 
@@ -29,7 +29,7 @@
 | RAW | RAW，RAW 压缩显示 HE | N 份 HE NEF，0 份独立 JPEG | 保留必要的 JPEG 生成与内嵌预览，无多余 JPEG ID |
 | JPEG | JPEG Normal L | 0 份 NEF，N 份 JPEG | 与原厂高速拍摄一致，不持有额外 E |
 
-**以下细节为适配建议，仍须本机验证。** 首先验证 FX 3:2、SDR、单卡。普通 RAW+JPEG Fine、Basic 等偏好建议只在高速模式下映射为 RAW+JPEG Normal，并在拍摄前明确有效档位。须先验证偏好来源、组合映射及显示，缺证据时按未支持组合处理。普通 HE★ 或无损偏好不改变预拍只用 HE 的限制。退出高速模式后原偏好保持不变。DX、双卡及更长连拍独立验收。实际支持范围以[测试记录](DEV_TESTING_AND_PITFALLS.md#raw-预拍只读复核)为准，目前仅做过宿主验证。
+**以下细节为适配建议，仍须本机验证。** 首先验证 FX 3:2、SDR、单卡。普通 RAW+JPEG Fine、Basic 等偏好在高速模式下映射为 RAW+JPEG Normal。普通 HE★ 或无损偏好不改变预拍只用 HE 的限制，退出高速模式后原偏好保持不变（已在 QEMU UI-2..UI-4 验证 `RAW+F★` / `RAW` / `JPEG` 全周期保留）。DX、双卡及更长连拍独立验收。当前已通过与未测范围以[构建核验记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录)与[功能清单](FEATURE_STATUS.md)为准，实机仍未测试。
 
 ```text
 照片拍摄菜单 / i 菜单       释放模式栏          自定义设定 d3
@@ -329,11 +329,11 @@ flowchart TD
 
 ## 2. Loader v1 的限制与 v2 升级落地
 
-旧版 Loader v1 消耗 63 / 64 槽、需手工同步四处槽表且缺乏结构化逐点 manifest，现已按授权升级至 **Loader v2（`ABI v2`，`loader_id=0x325d8374`）**，主干核验见[构建核验记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录)。
+旧版 Loader v1 消耗 63 / 64 槽、需手工同步四处槽表且缺乏结构化逐点 manifest，现已按授权升级至 **Loader v2（`ABI v2`，`loader_id=0x325d8374`）**，且 `937519c` 已彻底移除构建器与工具中的全部 v1 兼容分支。通用 Loader v2 架构与构建流程统一维护在[架构说明](FEATURES_AND_ARCH.md#挂点与加载)，主干核验见[构建核验记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录)。
 
 1. v1 每个物理调用点占一个槽，v2 将 `nraw_opengate` 9 组（41 处）及静照 3 组共享站点收敛为逻辑槽，**73 物理点 → 38 活跃稀疏逻辑槽（余 26 槽）**，状态页仍控制在 4 KiB 以内（`sizeof(z52_loader_ram_t)=3,536 B`，详见 §3.5）。
 2. 规范表集中到 Layer 1 [loader_slots.py](../firmware/z52_c120/loader_slots.py)，由 Layer 2 `z52patch/wl_patch.py` 统一校验原指令并生成 `gen/z52_loader_slots_gen.h` 与 `gen/z52_loader_tramps_gen.c`。
-3. 构建前强制校验结构化 v2 `loader_manifest.json`（H1），并采用临时目录构建后原子发布 `WL.PATCH`。v1/v2 运行时严格互拒，改变 ABI 或 ID 后**必须重刷匹配的 `eg2270_loader.bi` 并同步替换卡上 `WL.PATCH`**。
+3. 构建前强制校验结构化 v2 `loader_manifest.json`（H1，`schema_version=2`, `abi_version=2`），并采用临时目录构建后原子发布 `WL.PATCH`。v1/v2 运行时与构建期均严格互拒，改变 ABI 或 ID 后**必须重刷匹配的 `eg2270_loader.bi` 并同步替换卡上 `WL.PATCH`**。
 
 ## 3. 常驻 Loader v2 架构（已实装，ABI v2 / `0x325d8374`）
 
@@ -464,10 +464,11 @@ Loader v2 AArch64 状态页（[z52_loader.h](../runtime/z52_loader.h#L70-L86)）
 
 ## 4. 未决证据与实机（T1）边界
 
-验证顺序与回退规范见[交接稿 §5/§8/§9](RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md#5-d0-架构决策与实施顺序)，最新三端核验见[构建核验记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录)。
+验证顺序与回退规范见[验收计划与交接](RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md#4-o1--t1-实机取样顺序与-p1-发布判定)，最新三端核验见[构建核验记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录)。
 
-- **已闭合（宿主 + Unicorn + 无头 QEMU）**：R1–R5 离线证据与[静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md)（SDHC `[vol+0x28]` DMA 同步、`0x40D1A038` `PID 0x35/0x36` 超时重试、DX CropArea 与 `1u` 布局、P1–P6 原指令审计）；H1 配对检查与原子发布；Loader v2（`0x325d8374`，38 槽 + `b_cond_skip`，L3 全负例透传与 `full` + SNOR 冷重启）；`raw_precapture`（Layer 2 `z52_still.{h,c}` + Layer 3 策略、13 项实编译 C 故障注入、Q1 动态/静态无头 QEMU）。
-- **仍待实机（T1，当前 UNTESTED）**：
+- **已闭合（宿主 + Unicorn + 无头 QEMU）**：R1–R5 离线证据与[静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md)（SDHC `[vol+0x28]` DMA 同步、`0x40D1A038` `PID 0x35/0x36` 超时重试、DX CropArea 与 `1u` 布局、P1–P6 原指令审计）；H1 配对检查与原子发布；Loader v2（`0x325d8374`，38 槽 + `b_cond_skip`，v1 兼容已清除，L3 全负例透传与 `full` + SNOR 冷重启）；`raw_precapture`（Layer 2 `z52_still.{h,c}` + Layer 3 策略、13 项实编译 C 故障注入、Q1 动态/静态与 C15 **UI-1..UI-4 / DEMO / `WL.SKIP`** 无头 QEMU 实测）。
+- **QEMU 环境边界**：`qemu-z63` 无 Z5 II SDHCI 实体卡仿真（`CARD_INSERTED=0`，LiveView 显示 `[ -E- ]`，`QSD1`/`QSD2` 仅为 Loader/LUT 内存邮箱），因此在 QEMU 中无法触发写卡级 DCIM `.NEF`/`.JPG` 落盘与回放验证。
+- **仍待实机（O1/T1，当前 UNTESTED）**：
   1. **真机 HE 码流与真解码**：IMX410 在 C15/C30 下的实际 TICO-RAW 有效字节边界（对照 `L_tenc(E)`）、12-bit vs 14-bit 真实位深、黑电平/AWB 一致性，以及 NX Studio / Lightroom / LibRaw 真实 RAW 解码。
   2. **物理卡带宽、停顿与散热**：Normal 预览嵌入（~13.5–14.0 MB/NEF）在物理 UHS-II V60/V90 卡上的真实排空时间、长尾 GC 停顿、`PID 0x35` 重试表现、50 ms FAT 刷盘与关机/休眠排空顺序、连续连拍散热及 Photo 3D LUT C15/C30 共存耗时。
-  3. **UI 联动与重刷风险**：C15/C30 下主 LV HUD 实际刷新通道、DX 实机 `A+0x08` 几何及是否解除 Flag `0x1B` 锁定（见 [D0 §6.2 问题 4](research/raw_precapture/D0.md#需要用户明确决定的-4-个事项)）；真机部署 ABI v2 需经明确授权重刷 `eg2270_loader.bi`（`0x325d8374`）并同步更换 `SD:/Z52/WL.PATCH`。
+  3. **UI 联动与重刷风险**：C15/C30 下主 LV HUD 实际刷新通道（QEMU 已证实 `0x01A` 灰显行保留 `RAW+F★` 而 HUD 读 `0x201A` 显示 `NORM`，是否解除 Flag `0x1B` 锁定见 [D0 §6.2 问题 4](research/raw_precapture/D0.md#需要用户明确决定的-4-个事项)）及 DX 实机 `A+0x08` 几何；真机部署 ABI v2 需经明确授权重刷 `eg2270_loader.bi`（`0x325d8374`）并同步更换 `SD:/Z52/WL.PATCH`。

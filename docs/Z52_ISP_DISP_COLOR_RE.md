@@ -12,7 +12,10 @@
 
 ## 输入文件与两种硬件拟合
 
-[转换工具](../tools/cube2zlut.py) 将 .cube 转成 17³ YCbCr 表，每个格点 3 B，共 14,739 B。[z52_lut_io.c](../runtime/z52_lut_io.c) 在 `z52_lut_load_slot()` 中读取文件，`z52_lut_parse_zlut()` 检查版本、网格、色彩空间、长度及 CRC。v1 头长 16 B，v2 头长 64 B。v2 的名称、短名、标志分别从 +0x10、+0x30、+0x38 开始。CRC32 覆盖表数据。
+[转换工具](../tools/cube2zlut.py) 将 `.cube` 转成 17³ YCbCr 表，每个格点 3 B，共 14,739 B。[z52_lut_io.c](../runtime/z52_lut_io.c) 在 `z52_lut_load_slot()` 中读取文件，`z52_lut_parse_zlut()` 检查版本、网格、色彩空间、长度及 CRC：
+- **`.ZLUT v1`**：16 B 头 + 14,739 B 表数据；
+- **`.ZLUT v2`**（`14,803 B`）：64 B 头（名称 `+0x10`、短名 `+0x30`、标志 `+0x38`）+ 14,739 B 表数据，IEEE CRC32 覆盖表数据；
+- **`.ZLUT v3`**（`15,251 B <= 16,380 B` 临时缓冲，视频推荐）：在 v2 基础上尾部附加电脑端基于原始 33³/65³ `.cube` 按目标 Log 工作区（`--v3 --input-log auto|slog3|nlog|log3g10|sdr|linear`）CIEDE2000 预拟合得到的 448 B LCD+EVF 硬件 `z52_va_bundle_t`（含 Q10 `[-2048..2047]` 溢出重缩放与 EVF OLED OETF），`z52_lut_io.c` 校验后零延迟直写槽尾 `+0x3C00`，100% 向后兼容 v1/v2。
 
 | 对比维度 | 方案 A：ISP `MIPU_LV` (`0x15140000`)（已采用） | 方案 B：DISP Direct Input Mode-0 (`0x402D9620`) |
 |---|---|---|
@@ -257,7 +260,7 @@ CPU 处理 DMA 缓冲前，先校验尺寸、步长与地址范围。通过 `z52
 
 ## 后续可开发功能
 
-以下保留原方案的依赖、参数与待验证条件。当前照片 LUT 仍只允许在 MIPU_LV 做预览，静态拍照 ISP 保持独立。
+全局开发状态与排期统一维护在[功能清单与路线图](FEATURE_STATUS.md#三待开发功能规划与逆向候选)。本节保留色彩与监看方向的 ROM 入口、拟合原理与待验证边界。当前照片 LUT 仍只允许在 `MIPU_LV` 做预览，静态拍照 ISP 保持独立。
 
 | 方向 | 可复用的入口和原理 | 需要验证的边界 |
 | --- | --- | --- |

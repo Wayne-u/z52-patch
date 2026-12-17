@@ -4,7 +4,7 @@
 
 ## 先选菜单接入方式
 
-普通选项通过 `MenuItemSpec` 注册，让同一菜单域的多个功能复用一个叶级子页。N-RAW 尺寸/帧率依赖原厂行、图标和 OK 状态转换，另有专用生成器。固件版本信息只借用现成控件，不新增可选行。
+普通选项通过 `MenuItemSpec` 注册，让同一菜单域的多个功能复用一个叶级子页。N-RAW 尺寸/帧率依赖原厂行、图标和 OK 状态转换，另有专用生成器。固件版本信息只借用现成控件，不新增可选行。`raw_precapture` 采用**零新增菜单**设计，直接联动原厂照片图像品质叶页 `0x02D`（`0x06000502`，在 C15/C30 下由原厂 Flag `0x1B` 锁定并保留原偏好显示）与 `d3`。
 
 ### 普通菜单从声明到回调
 
@@ -114,7 +114,7 @@ entry, refresh = image.u64(handler), image.u64(handler + 0x20)
 - **升级确认页保护**：先调用原厂 `fw_fwver_entry(window)`，随后调用 **`fw_fwver_is_update(0x111u)`（`0x403F8D2C`）**；若返回非零（SD 卡官方固件升级确认屏）直接退出，保留原厂升级界面。
 - **底部第 4 行原生空闲控件**（完全不碰左上 `[C]` `0x1037/0x1038` 或右上镜头 `[LF]` `0x1039/0x103A`）：
   - **徽章 `0x0CFE`**（`(143,254)-(183,290)`，style `0x0208`，黑字 `0x00` 白底 `0x3A`，动态槽 **`268`**）：常驻加载器模式显示 `"WL"`，静态固件显示 `"CF"`；
-  - **状态行 `0x105C`**（`(236,262)-(652,290)`，宽 416 px，style `0x0228`，白字 `0x3A` 黑底 `0x00`，动态槽 **`269`**）：按 `z52_loader_state()` 实时显示 `"Loader v1 + Patch OK (<ticks>T/<hooks>H)"`、`"(WL.SKIP)"`、`"(ERR: BAD ID/CRC/ABI/HDR/INIT)"`、`"(No Patch)"` 或静态标签 `"Z52 CFW Static"`。
+  - **状态行 `0x105C`**（`(236,262)-(652,290)`，宽 416 px，style `0x0228`，白字 `0x3A` 黑底 `0x00`，动态槽 **`269`**）：按 `z52_loader_state()->abi_version` 动态渲染，当前 Loader v2 显示 `"Loader v2 + Patch OK (<ticks>T/<hooks>H)"`、`"(WL.SKIP)"`、`"(ERR: BAD ID/CRC/ABI/HDR/INIT)"`、`"(No Patch)"` 或静态标签 `"Z52 CFW Static"`。
 
 ## N-RAW 菜单
 
