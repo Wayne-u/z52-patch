@@ -167,6 +167,38 @@ def _emit_call_trampoline_c(
     ]
 
 
+def _gpr_save_asm() -> list[str]:
+    return [f'        "stp x{r}, x{r + 1}, [sp, #{16 + r * 8}]\\n"' for r in range(0, 28, 2)]
+
+
+def _gpr_restore_asm(min_reg: int = 0) -> list[str]:
+    return [f'        "ldp x{r}, x{r + 1}, [sp, #{16 + r * 8}]\\n"' for r in range(26, min_reg - 1, -2)]
+
+
+def _fp_save_asm(base_off: int) -> list[str]:
+    return [
+        *(f'        "stp q{q}, q{q + 1}, [sp, #{base_off + q * 16}]\\n"' for q in range(0, 8, 2)),
+        f'        "str q8, [sp, #{base_off + 128}]\\n"',
+    ]
+
+
+def _fp_restore_asm(base_off: int) -> list[str]:
+    return [
+        f'        "ldr q8, [sp, #{base_off + 128}]\\n"',
+        *(f'        "ldp q{q}, q{q + 1}, [sp, #{base_off + q * 16}]\\n"' for q in range(6, -1, -2)),
+    ]
+
+
+def _wrap_naked_trampoline(tramp_sym: str, asm_lines: list[str]) -> list[str]:
+    return [
+        f"__attribute__((naked)) void {tramp_sym}(void) {{",
+        "    __asm__ volatile(",
+        *asm_lines,
+        "    );",
+        "}",
+    ]
+
+
 def _emit_tail_regs_trampoline_c(
     tramp_sym: str,
     orig_sym: str,
@@ -177,64 +209,23 @@ def _emit_tail_regs_trampoline_c(
         '        "sub sp, sp, #400\\n"',
         '        "stp x29, x30, [sp, #0]\\n"',
         '        "mov x29, sp\\n"',
-        '        "stp x0, x1, [sp, #16]\\n"',
-        '        "stp x2, x3, [sp, #32]\\n"',
-        '        "stp x4, x5, [sp, #48]\\n"',
-        '        "stp x6, x7, [sp, #64]\\n"',
-        '        "stp x8, x9, [sp, #80]\\n"',
-        '        "stp x10, x11, [sp, #96]\\n"',
-        '        "stp x12, x13, [sp, #112]\\n"',
-        '        "stp x14, x15, [sp, #128]\\n"',
-        '        "stp x16, x17, [sp, #144]\\n"',
-        '        "stp x18, x19, [sp, #160]\\n"',
-        '        "stp x20, x21, [sp, #176]\\n"',
-        '        "stp x22, x23, [sp, #192]\\n"',
-        '        "stp x24, x25, [sp, #208]\\n"',
-        '        "stp x26, x27, [sp, #224]\\n"',
+        *_gpr_save_asm(),
         '        "str x28, [sp, #240]\\n"',
-        '        "stp q0, q1, [sp, #256]\\n"',
-        '        "stp q2, q3, [sp, #288]\\n"',
-        '        "stp q4, q5, [sp, #320]\\n"',
-        '        "stp q6, q7, [sp, #352]\\n"',
-        '        "str q8, [sp, #384]\\n"',
+        *_fp_save_asm(256),
     ]
     for fn in before_fns:
         asm_lines.append('        "add x0, sp, #16\\n"')
         asm_lines.append(f'        "bl {fn}\\n"')
 
     asm_lines.extend([
-        '        "ldr q8, [sp, #384]\\n"',
-        '        "ldp q6, q7, [sp, #352]\\n"',
-        '        "ldp q4, q5, [sp, #320]\\n"',
-        '        "ldp q2, q3, [sp, #288]\\n"',
-        '        "ldp q0, q1, [sp, #256]\\n"',
+        *_fp_restore_asm(256),
         '        "ldr x28, [sp, #240]\\n"',
-        '        "ldp x26, x27, [sp, #224]\\n"',
-        '        "ldp x24, x25, [sp, #208]\\n"',
-        '        "ldp x22, x23, [sp, #192]\\n"',
-        '        "ldp x20, x21, [sp, #176]\\n"',
-        '        "ldp x18, x19, [sp, #160]\\n"',
-        '        "ldp x16, x17, [sp, #144]\\n"',
-        '        "ldp x14, x15, [sp, #128]\\n"',
-        '        "ldp x12, x13, [sp, #112]\\n"',
-        '        "ldp x10, x11, [sp, #96]\\n"',
-        '        "ldp x8, x9, [sp, #80]\\n"',
-        '        "ldp x6, x7, [sp, #64]\\n"',
-        '        "ldp x4, x5, [sp, #48]\\n"',
-        '        "ldp x2, x3, [sp, #32]\\n"',
-        '        "ldp x0, x1, [sp, #16]\\n"',
+        *_gpr_restore_asm(0),
         '        "ldp x29, x30, [sp, #0]\\n"',
         '        "add sp, sp, #400\\n"',
         f'        "b {orig_sym}\\n"',
     ])
-
-    return [
-        f"__attribute__((naked)) void {tramp_sym}(void) {{",
-        "    __asm__ volatile(",
-        *asm_lines,
-        "    );",
-        "}",
-    ]
+    return _wrap_naked_trampoline(tramp_sym, asm_lines)
 
 
 def _emit_cond_skip_trampoline_c(
@@ -254,55 +245,22 @@ def _emit_cond_skip_trampoline_c(
         '        "sub sp, sp, #416\\n"',
         '        "stp x29, x30, [sp, #0]\\n"',
         '        "mov x29, sp\\n"',
-        '        "stp x0, x1, [sp, #16]\\n"',
-        '        "stp x2, x3, [sp, #32]\\n"',
-        '        "stp x4, x5, [sp, #48]\\n"',
-        '        "stp x6, x7, [sp, #64]\\n"',
-        '        "stp x8, x9, [sp, #80]\\n"',
-        '        "stp x10, x11, [sp, #96]\\n"',
-        '        "stp x12, x13, [sp, #112]\\n"',
-        '        "stp x14, x15, [sp, #128]\\n"',
-        '        "stp x16, x17, [sp, #144]\\n"',
-        '        "stp x18, x19, [sp, #160]\\n"',
-        '        "stp x20, x21, [sp, #176]\\n"',
-        '        "stp x22, x23, [sp, #192]\\n"',
-        '        "stp x24, x25, [sp, #208]\\n"',
-        '        "stp x26, x27, [sp, #224]\\n"',
+        *_gpr_save_asm(),
         '        "mrs x0, nzcv\\n"',
         '        "stp x28, x0, [sp, #240]\\n"',
         '        "stp xzr, xzr, [sp, #256]\\n"',
-        '        "stp q0, q1, [sp, #272]\\n"',
-        '        "stp q2, q3, [sp, #304]\\n"',
-        '        "stp q4, q5, [sp, #336]\\n"',
-        '        "stp q6, q7, [sp, #368]\\n"',
-        '        "str q8, [sp, #400]\\n"',
+        *_fp_save_asm(272),
     ]
     for fn in before_fns:
         asm_lines.append('        "add x0, sp, #16\\n"')
         asm_lines.append(f'        "bl {fn}\\n"')
 
     asm_lines.extend([
-        '        "ldr q8, [sp, #400]\\n"',
-        '        "ldp q6, q7, [sp, #368]\\n"',
-        '        "ldp q4, q5, [sp, #336]\\n"',
-        '        "ldp q2, q3, [sp, #304]\\n"',
-        '        "ldp q0, q1, [sp, #272]\\n"',
+        *_fp_restore_asm(272),
         '        "ldr x0, [sp, #248]\\n"',
         '        "msr nzcv, x0\\n"',
         '        "ldr x28, [sp, #240]\\n"',
-        '        "ldp x26, x27, [sp, #224]\\n"',
-        '        "ldp x24, x25, [sp, #208]\\n"',
-        '        "ldp x22, x23, [sp, #192]\\n"',
-        '        "ldp x20, x21, [sp, #176]\\n"',
-        '        "ldp x18, x19, [sp, #160]\\n"',
-        '        "ldp x16, x17, [sp, #144]\\n"',
-        '        "ldp x14, x15, [sp, #128]\\n"',
-        '        "ldp x12, x13, [sp, #112]\\n"',
-        '        "ldp x10, x11, [sp, #96]\\n"',
-        '        "ldp x8, x9, [sp, #80]\\n"',
-        '        "ldp x6, x7, [sp, #64]\\n"',
-        '        "ldp x4, x5, [sp, #48]\\n"',
-        '        "ldp x2, x3, [sp, #32]\\n"',
+        *_gpr_restore_asm(2),
         '        "ldr x0, [sp, #256]\\n"',
         '        "cbnz x0, 2f\\n"',
         '        "ldp x0, x1, [sp, #16]\\n"',
@@ -316,14 +274,7 @@ def _emit_cond_skip_trampoline_c(
         '        "add sp, sp, #416\\n"',
         f'        "b {skip_sym}\\n"',
     ])
-
-    return [
-        f"__attribute__((naked)) void {tramp_sym}(void) {{",
-        "    __asm__ volatile(",
-        *asm_lines,
-        "    );",
-        "}",
-    ]
+    return _wrap_naked_trampoline(tramp_sym, asm_lines)
 
 
 def generate_hooks_source(hooks: list[HookSpec], out_c: Path) -> list[dict]:
@@ -346,26 +297,17 @@ def generate_hooks_source(hooks: list[HookSpec], out_c: Path) -> list[dict]:
         skip_va = entries[0][1].skip_va
         orig_insn = entries[0][1].orig_insn
         for _, spec in entries[1:]:
-            require(
-                spec.orig_callee == orig_callee,
-                f"HookSpec orig_callee mismatch at {target_va:#x}: "
-                f"{spec.orig_callee:#x} != {orig_callee:#x}",
-            )
-            require(
-                spec.kind == kind,
-                f"HookSpec kind mismatch at {target_va:#x}: "
-                f"{spec.kind!r} != {kind!r}",
-            )
-            require(
-                spec.skip_va == skip_va,
-                f"HookSpec skip_va mismatch at {target_va:#x}: "
-                f"{spec.skip_va!r} != {skip_va!r}",
-            )
-            require(
-                spec.orig_insn == orig_insn,
-                f"HookSpec orig_insn mismatch at {target_va:#x}: "
-                f"{spec.orig_insn!r} != {orig_insn!r}",
-            )
+            for attr, exp in (
+                ("orig_callee", orig_callee),
+                ("kind", kind),
+                ("skip_va", skip_va),
+                ("orig_insn", orig_insn),
+            ):
+                got = getattr(spec, attr)
+                require(
+                    got == exp,
+                    f"HookSpec {attr} mismatch at {target_va:#x}: {got!r} != {exp!r}",
+                )
 
         before = sorted(
             ((spec.priority, order_idx, spec) for order_idx, spec in entries if spec.stage == "before"),

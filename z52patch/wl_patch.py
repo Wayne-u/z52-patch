@@ -68,10 +68,31 @@ R_AARCH64_MOVW_UABS_G2 = 267
 R_AARCH64_MOVW_UABS_G2_NC = 268
 R_AARCH64_MOVW_UABS_G3 = 269
 
+_LDST_SHIFTS: dict[int, int] = {
+    R_AARCH64_LDST8_ABS_LO12_NC: 0,
+    R_AARCH64_LDST16_ABS_LO12_NC: 1,
+    R_AARCH64_LDST32_ABS_LO12_NC: 2,
+    R_AARCH64_LDST64_ABS_LO12_NC: 3,
+    R_AARCH64_LDST128_ABS_LO12_NC: 4,
+}
+_MOVW_SHIFTS: dict[int, int] = {
+    R_AARCH64_MOVW_UABS_G0: 0,
+    R_AARCH64_MOVW_UABS_G0_NC: 0,
+    R_AARCH64_MOVW_UABS_G1: 16,
+    R_AARCH64_MOVW_UABS_G1_NC: 16,
+    R_AARCH64_MOVW_UABS_G2: 32,
+    R_AARCH64_MOVW_UABS_G2_NC: 32,
+    R_AARCH64_MOVW_UABS_G3: 48,
+}
+_TRAMP_SITE_KINDS: dict[str, tuple[str, ...]] = {
+    "call": ("bl", "b_call"),
+    "tail_regs": ("b_tail_regs",),
+    "cond_skip": ("b_cond_skip",),
+}
+
 # Constants matching runtime/z52_loader_api.h & runtime/z52_loader.h (ABI v2)
 LOADER_TARGET = "z52_c120"
 WL_MAGIC = b"WL52"
-WL_MAGIC_U32 = 0x32354C57
 LOADER_ABI_VERSION = 2
 LOADER_MANIFEST_SCHEMA_VERSION = 2
 LOADER_API_STRUCT_SIZE = 144  # sizeof(z52_loader_api_t) on 64-bit AArch64
@@ -123,7 +144,6 @@ WL_FILE_MAX = WL_CODE_MAX      # Max total WL.PATCH file size (64 + code + data)
 WL_DATA_VA = 0x0A16580000
 WL_DATA_MAX = 0x00060000       # 384 KB loader ABI upper limit
 WL_DATA_SAFE_LIMIT = 0x00020000  # 128 KB safe build cap (0x0A16580000..0x0A1659FFFF; preserves 256 KB LUT pool at 0x0A165A0000)
-WL_VA_TO_RW_OFFSET = 0x09D5A00000
 WL_FLAG_AUTO_ARM = 1 << 0
 
 # Exact 64-byte layout of z52_wl_header_t
@@ -237,6 +257,10 @@ def _resolve_hook_entry(
     raise ValueError(f"Invalid FW_HOOKS tuple length for '{hook_name}': {len(entry)}")
 
 
+def _is_int(raw: object) -> bool:
+    return isinstance(raw, int) and not isinstance(raw, bool)
+
+
 def parse_loader_slots(
     slot_defs: Iterable[Mapping[str, object]],
     *,
@@ -253,7 +277,7 @@ def parse_loader_slots(
 
     for raw in slot_defs:
         sid = raw.get("id")
-        if isinstance(sid, bool) or not isinstance(sid, int) or not (0 <= sid < LOADER_MAX_SLOTS):
+        if not _is_int(sid) or not (0 <= sid < LOADER_MAX_SLOTS):
             raise ValueError(f"Loader slot id out of range (0..{LOADER_MAX_SLOTS - 1}): {sid!r}")
         if sid in seen_ids:
             raise ValueError(f"Duplicate loader slot id: {sid}")
@@ -274,7 +298,7 @@ def parse_loader_slots(
             raise ValueError(f"Invalid loader slot mode for '{name}': {mode!r}")
 
         tramp_kind = raw.get("tramp_kind")
-        if tramp_kind not in ("call", "tail_regs", "cond_skip"):
+        if tramp_kind not in _TRAMP_SITE_KINDS:
             raise ValueError(f"Invalid loader slot tramp_kind for '{name}': {tramp_kind!r}")
 
         orig_sym = raw.get("orig_sym")
@@ -294,6 +318,7 @@ def parse_loader_slots(
                 raise ValueError(f"Shared loader slot '{name}' must have >=2 sites, got {len(raw_hooks)}")
 
         sites: list[CallSiteSpec] = []
+        allowed_kinds = _TRAMP_SITE_KINDS[str(tramp_kind)]
         for hkey in raw_hooks:
             if not isinstance(hkey, str):
                 raise ValueError(f"Loader slot '{name}' has non-string hook key: {hkey!r}")
@@ -314,12 +339,8 @@ def parse_loader_slots(
                     f"Loader slot '{name}' site '{hkey}' orig_callee {site.orig_callee:#x} != "
                     f"FW_FUNCS['{orig_sym}'] ({orig_callee:#x})"
                 )
-            if tramp_kind == "call" and site.kind not in ("bl", "b_call"):
-                raise ValueError(f"Loader slot '{name}' (call) incompatible with site kind '{site.kind}'")
-            if tramp_kind == "tail_regs" and site.kind != "b_tail_regs":
-                raise ValueError(f"Loader slot '{name}' (tail_regs) incompatible with site kind '{site.kind}'")
-            if tramp_kind == "cond_skip" and site.kind != "b_cond_skip":
-                raise ValueError(f"Loader slot '{name}' (cond_skip) incompatible with site kind '{site.kind}'")
+            if site.kind not in allowed_kinds:
+                raise ValueError(f"Loader slot '{name}' ({tramp_kind}) incompatible with site kind '{site.kind}'")
             sites.append(site)
 
         skip_sym: str | None = None
@@ -601,20 +622,12 @@ def resolve_hook_specs_to_slots(
                         f"({other_site.call_va:#x}) has before={ob}, after={oa}"
                     )
 
-        if slot.before_only and ref_after:
-            raise ValueError(
-                f"Loader slot '{slot.name}' (id={slot.id}, kind={slot.tramp_kind}) rejects stage='after'"
-            )
-        if len(ref_before) > LOADER_MAX_SUBS:
-            raise ValueError(
-                f"Loader trampoline slot '{slot.name}' (id={slot.id}) stage=before exceeded "
-                f"Z52_LOADER_MAX_SUBS ({LOADER_MAX_SUBS}): got {len(ref_before)}"
-            )
-        if len(ref_after) > LOADER_MAX_SUBS:
-            raise ValueError(
-                f"Loader trampoline slot '{slot.name}' (id={slot.id}) stage=after exceeded "
-                f"Z52_LOADER_MAX_SUBS ({LOADER_MAX_SUBS}): got {len(ref_after)}"
-            )
+        for stage_lbl, seq in (("before", ref_before), ("after", ref_after)):
+            if len(seq) > LOADER_MAX_SUBS:
+                raise ValueError(
+                    f"Loader trampoline slot '{slot.name}' (id={slot.id}) stage={stage_lbl} exceeded "
+                    f"Z52_LOADER_MAX_SUBS ({LOADER_MAX_SUBS}): got {len(seq)}"
+                )
 
         used_slots.append(slot.name)
         for fn in ref_before:
@@ -956,20 +969,8 @@ def link_wl_patch_elfs(
                     word = (word & ~0x60FFFFE0) | ((d & 3) << 29) | (((d >> 2) & 0x7FFFF) << 5)
                 elif r_type == R_AARCH64_ADD_ABS_LO12_NC:
                     word = (word & ~0x3FFC00) | ((target_val & 0xFFF) << 10)
-                elif r_type in (
-                    R_AARCH64_LDST8_ABS_LO12_NC,
-                    R_AARCH64_LDST16_ABS_LO12_NC,
-                    R_AARCH64_LDST32_ABS_LO12_NC,
-                    R_AARCH64_LDST64_ABS_LO12_NC,
-                    R_AARCH64_LDST128_ABS_LO12_NC,
-                ):
-                    shift = {
-                        R_AARCH64_LDST8_ABS_LO12_NC: 0,
-                        R_AARCH64_LDST16_ABS_LO12_NC: 1,
-                        R_AARCH64_LDST32_ABS_LO12_NC: 2,
-                        R_AARCH64_LDST64_ABS_LO12_NC: 3,
-                        R_AARCH64_LDST128_ABS_LO12_NC: 4,
-                    }[r_type]
+                elif r_type in _LDST_SHIFTS:
+                    shift = _LDST_SHIFTS[r_type]
                     require(target_val % (1 << shift) == 0, f"Unaligned LDST relocation at {p:#x}")
                     word = (word & ~0x3FFC00) | (((target_val & 0xFFF) >> shift) << 10)
                 elif r_type == R_AARCH64_CONDBR19:
@@ -980,25 +981,8 @@ def link_wl_patch_elfs(
                     d = target_val - p
                     require(d % 4 == 0 and -(1 << 15) <= d < (1 << 15), f"TSTBR14 out of range at {p:#x}")
                     word = (word & ~(0x3FFF << 5)) | (((d // 4) & 0x3FFF) << 5)
-                elif r_type in (
-                    R_AARCH64_MOVW_UABS_G0,
-                    R_AARCH64_MOVW_UABS_G0_NC,
-                    R_AARCH64_MOVW_UABS_G1,
-                    R_AARCH64_MOVW_UABS_G1_NC,
-                    R_AARCH64_MOVW_UABS_G2,
-                    R_AARCH64_MOVW_UABS_G2_NC,
-                    R_AARCH64_MOVW_UABS_G3,
-                ):
-                    shift = {
-                        R_AARCH64_MOVW_UABS_G0: 0,
-                        R_AARCH64_MOVW_UABS_G0_NC: 0,
-                        R_AARCH64_MOVW_UABS_G1: 16,
-                        R_AARCH64_MOVW_UABS_G1_NC: 16,
-                        R_AARCH64_MOVW_UABS_G2: 32,
-                        R_AARCH64_MOVW_UABS_G2_NC: 32,
-                        R_AARCH64_MOVW_UABS_G3: 48,
-                    }[r_type]
-                    imm16 = (target_val >> shift) & 0xFFFF
+                elif r_type in _MOVW_SHIFTS:
+                    imm16 = (target_val >> _MOVW_SHIFTS[r_type]) & 0xFFFF
                     word = (word & ~(0xFFFF << 5)) | (imm16 << 5)
                 else:
                     raise ValueError(f"Unsupported AArch64 relocation type in WL.PATCH: {r_type}")
@@ -1179,35 +1163,22 @@ def _is_sha256_hex(raw: object) -> bool:
     return all(ch in "0123456789abcdefABCDEF" for ch in raw)
 
 
-def _extract_manifest_slots(doc: Mapping[str, object]) -> tuple[list[str], list[dict[str, object]] | None]:
-    """Extract slot names and optional structured slot dicts from v2 ('slots') or v1 ('hook_slots')."""
-    raw_slots = doc.get("slots") if "slots" in doc else doc.get("hook_slots")
+def _extract_v2_slots(doc: Mapping[str, object]) -> tuple[list[str], list[dict[str, object]]]:
+    """Extract structured v2 `slots` dicts and names (rejecting flat v1 `hook_slots` lists)."""
+    raw_slots = doc.get("slots")
     if not isinstance(raw_slots, list) or len(raw_slots) == 0:
-        raise ValueError("Loader manifest 'slots' / 'hook_slots' must be a non-empty list")
-
-    first = raw_slots[0]
-    if isinstance(first, str):
-        names: list[str] = []
-        for idx, item in enumerate(raw_slots):
-            if not isinstance(item, str) or not item.strip():
-                raise ValueError(f"Loader manifest hook_slots[{idx}] must be a non-empty string")
-            names.append(item)
-        return names, None
-
-    if isinstance(first, dict):
-        names = []
-        structured: list[dict[str, object]] = []
-        for idx, item in enumerate(raw_slots):
-            if not isinstance(item, dict):
-                raise ValueError(f"Loader manifest slots[{idx}] must be an object (mixed slot types forbidden)")
-            sname = item.get("name")
-            if not isinstance(sname, str) or not sname.strip():
-                raise ValueError(f"Loader manifest slots[{idx}] missing valid 'name'")
-            names.append(sname)
-            structured.append(item)
-        return names, structured
-
-    raise ValueError(f"Loader manifest slots[0] has unsupported type: {type(first).__name__}")
+        raise ValueError("Loader v2 manifest must provide a non-empty structured 'slots' list")
+    names: list[str] = []
+    structured: list[dict[str, object]] = []
+    for idx, item in enumerate(raw_slots):
+        if not isinstance(item, dict):
+            raise ValueError(f"Loader v2 manifest slots[{idx}] must be an object (flat string list rejected)")
+        sname = item.get("name")
+        if not isinstance(sname, str) or not sname.strip():
+            raise ValueError(f"Loader manifest slots[{idx}] missing valid 'name'")
+        names.append(sname)
+        structured.append(item)
+    return names, structured
 
 
 def _validate_structured_v2_slots(
@@ -1217,17 +1188,14 @@ def _validate_structured_v2_slots(
     required_slots: Iterable[str] | None = None,
 ) -> tuple[tuple[str, ...], int, int]:
     """Strictly validate v2 structured `slots`, `slot_count`, `slot_valid_mask`, and every physical site."""
-    got_names, structured = _extract_manifest_slots(doc)
-    if structured is None:
-        raise ValueError("Loader v2 manifest must provide structured 'slots' list (flat string list rejected)")
-
+    got_names, structured = _extract_v2_slots(doc)
     expected_names = [s.name for s in expected_slots]
     expected_set = set(expected_names)
     expected_valid_mask = compute_slot_valid_mask(expected_slots)
     expected_before_only_mask = compute_before_only_mask(expected_slots)
 
     declared_count = doc.get("slot_count")
-    if isinstance(declared_count, bool) or not isinstance(declared_count, int):
+    if not _is_int(declared_count):
         raise ValueError(f"Loader manifest 'slot_count' must be an integer, got {declared_count!r}")
     if declared_count <= 0 or declared_count > LOADER_MAX_SLOTS:
         raise ValueError(f"Loader manifest 'slot_count' out of range: {declared_count}")
@@ -1256,117 +1224,67 @@ def _validate_structured_v2_slots(
             )
 
     seen_names: set[str] = set()
-    dups: list[str] = []
-    for sname in got_names:
-        if sname in seen_names and sname not in dups:
-            dups.append(sname)
-        seen_names.add(sname)
+    dups = [s for s in got_names if s in seen_names or seen_names.add(s)]  # type: ignore[func-returns-value]
     if dups:
-        raise ValueError(f"Loader manifest has duplicate hook slot(s): {', '.join(dups)}")
-
-    unknown = [sname for sname in got_names if sname not in expected_set]
+        raise ValueError(f"Loader manifest has duplicate hook slot(s): {', '.join(dict.fromkeys(dups))}")
+    unknown = [s for s in got_names if s not in expected_set]
     if unknown:
         raise ValueError(f"Loader manifest has unknown hook slot(s): {', '.join(unknown[:8])}")
-
-    if got_names != expected_names:
-        for idx, (got_n, exp_n) in enumerate(zip(got_names, expected_names)):
-            if got_n != exp_n:
-                raise ValueError(
-                    f"Loader manifest slots order mismatch at index #{idx}: "
-                    f"manifest has '{got_n}', expected '{exp_n}'"
-                )
+    for idx, (got_n, exp_n) in enumerate(zip(got_names, expected_names)):
+        if got_n != exp_n:
+            raise ValueError(
+                f"Loader manifest slots order mismatch at index #{idx}: manifest has '{got_n}', expected '{exp_n}'"
+            )
 
     seen_ids: set[int] = set()
     seen_vas: set[int] = set()
     for idx, (entry, exp) in enumerate(zip(structured, expected_slots)):
+        ctx = f"Loader manifest slots[{idx}] ('{exp.name}')"
         eid = entry.get("id")
-        if isinstance(eid, bool) or not isinstance(eid, int) or eid != exp.id:
-            raise ValueError(
-                f"Loader manifest slots[{idx}] ('{exp.name}') id mismatch: got {eid!r}, expected {exp.id}"
-            )
+        if not _is_int(eid) or eid != exp.id:
+            raise ValueError(f"{ctx} id mismatch: got {eid!r}, expected {exp.id}")
         if eid in seen_ids:
             raise ValueError(f"Duplicate slot id {eid} in manifest")
         seen_ids.add(eid)
 
-        if entry.get("mode") != exp.mode:
-            raise ValueError(
-                f"Loader manifest slots[{idx}] ('{exp.name}') mode mismatch: got {entry.get('mode')!r}, expected {exp.mode!r}"
-            )
-        if entry.get("tramp_kind") != exp.tramp_kind:
-            raise ValueError(
-                f"Loader manifest slots[{idx}] ('{exp.name}') tramp_kind mismatch: "
-                f"got {entry.get('tramp_kind')!r}, expected {exp.tramp_kind!r}"
-            )
+        for field, exp_val in (("mode", exp.mode), ("tramp_kind", exp.tramp_kind), ("orig_sym", exp.orig_sym)):
+            if entry.get(field) != exp_val:
+                raise ValueError(f"{ctx} {field} mismatch: got {entry.get(field)!r}, expected {exp_val!r}")
         if "tramp_sym" in entry and entry.get("tramp_sym") != exp.tramp_sym:
-            raise ValueError(
-                f"Loader manifest slots[{idx}] ('{exp.name}') tramp_sym mismatch: "
-                f"got {entry.get('tramp_sym')!r}, expected {exp.tramp_sym!r}"
-            )
-        if entry.get("orig_sym") != exp.orig_sym:
-            raise ValueError(
-                f"Loader manifest slots[{idx}] ('{exp.name}') orig_sym mismatch: "
-                f"got {entry.get('orig_sym')!r}, expected {exp.orig_sym!r}"
-            )
-        if "orig_callee" in entry:
-            oc = _parse_uint(entry["orig_callee"], f"slots[{idx}].orig_callee")
-            if oc != exp.orig_callee:
-                raise ValueError(
-                    f"Loader manifest slots[{idx}] ('{exp.name}') orig_callee mismatch: "
-                    f"got {oc:#x}, expected {exp.orig_callee:#x}"
-                )
+            raise ValueError(f"{ctx} tramp_sym mismatch: got {entry.get('tramp_sym')!r}, expected {exp.tramp_sym!r}")
+        if "orig_callee" in entry and _parse_uint(entry["orig_callee"], f"slots[{idx}].orig_callee") != exp.orig_callee:
+            raise ValueError(f"{ctx} orig_callee mismatch")
         if exp.tramp_kind == "cond_skip":
             assert exp.skip_va is not None and exp.orig_insn is not None and exp.skip_sym is not None
             if entry.get("skip_sym") != exp.skip_sym:
-                raise ValueError(f"Loader manifest slots[{idx}] ('{exp.name}') skip_sym mismatch")
-            sv = _parse_uint(entry.get("skip_va"), f"slots[{idx}].skip_va")
-            if sv != exp.skip_va:
-                raise ValueError(f"Loader manifest slots[{idx}] ('{exp.name}') skip_va mismatch")
-            oi = _parse_uint(entry.get("orig_insn"), f"slots[{idx}].orig_insn")
-            if oi != exp.orig_insn:
-                raise ValueError(f"Loader manifest slots[{idx}] ('{exp.name}') orig_insn mismatch")
+                raise ValueError(f"{ctx} skip_sym mismatch")
+            for ufield, uexp in (("skip_va", exp.skip_va), ("orig_insn", exp.orig_insn)):
+                if _parse_uint(entry.get(ufield), f"slots[{idx}].{ufield}") != uexp:
+                    raise ValueError(f"{ctx} {ufield} mismatch")
 
         raw_sites = entry.get("sites")
         if not isinstance(raw_sites, list) or len(raw_sites) != len(exp.sites):
-            raise ValueError(
-                f"Loader manifest slots[{idx}] ('{exp.name}') sites count mismatch: "
-                f"got {len(raw_sites) if isinstance(raw_sites, list) else raw_sites!r}, expected {len(exp.sites)}"
-            )
+            raise ValueError(f"{ctx} sites count mismatch: expected {len(exp.sites)}")
         for sidx, (gs, es) in enumerate(zip(raw_sites, exp.sites)):
+            sctx = f"Loader manifest slots[{idx}].sites[{sidx}]"
             if not isinstance(gs, dict):
-                raise ValueError(f"Loader manifest slots[{idx}].sites[{sidx}] must be an object")
-            if gs.get("hook_name") != es.hook_name:
-                raise ValueError(
-                    f"Loader manifest slots[{idx}].sites[{sidx}] hook_name mismatch: "
-                    f"got {gs.get('hook_name')!r}, expected {es.hook_name!r}"
-                )
+                raise ValueError(f"{sctx} must be an object")
+            for sfield, sexp in (("hook_name", es.hook_name), ("kind", es.kind)):
+                if gs.get(sfield) != sexp:
+                    raise ValueError(f"{sctx} {sfield} mismatch: got {gs.get(sfield)!r}, expected {sexp!r}")
             cva = _parse_uint(gs.get("call_va"), f"slots[{idx}].sites[{sidx}].call_va")
             if cva != es.call_va:
-                raise ValueError(
-                    f"Loader manifest slots[{idx}].sites[{sidx}] call_va mismatch: "
-                    f"got {cva:#x}, expected {es.call_va:#x}"
-                )
+                raise ValueError(f"{sctx} call_va mismatch: got {cva:#x}, expected {es.call_va:#x}")
             if cva in seen_vas:
                 raise ValueError(f"Duplicate physical call_va {cva:#x} in loader manifest")
             seen_vas.add(cva)
-            sc = _parse_uint(gs.get("orig_callee"), f"slots[{idx}].sites[{sidx}].orig_callee")
-            if sc != es.orig_callee:
-                raise ValueError(
-                    f"Loader manifest slots[{idx}].sites[{sidx}] orig_callee mismatch: "
-                    f"got {sc:#x}, expected {es.orig_callee:#x}"
-                )
-            if gs.get("kind") != es.kind:
-                raise ValueError(
-                    f"Loader manifest slots[{idx}].sites[{sidx}] kind mismatch: "
-                    f"got {gs.get('kind')!r}, expected {es.kind!r}"
-                )
+            if _parse_uint(gs.get("orig_callee"), f"slots[{idx}].sites[{sidx}].orig_callee") != es.orig_callee:
+                raise ValueError(f"{sctx} orig_callee mismatch")
             if es.kind == "b_cond_skip":
                 assert es.skip_va is not None and es.orig_insn is not None
-                gsv = _parse_uint(gs.get("skip_va"), f"slots[{idx}].sites[{sidx}].skip_va")
-                goi = _parse_uint(gs.get("orig_insn"), f"slots[{idx}].sites[{sidx}].orig_insn")
-                if gsv != es.skip_va or goi != es.orig_insn:
-                    raise ValueError(
-                        f"Loader manifest slots[{idx}].sites[{sidx}] b_cond_skip skip_va/orig_insn mismatch"
-                    )
+                for ufield, uexp in (("skip_va", es.skip_va), ("orig_insn", es.orig_insn)):
+                    if _parse_uint(gs.get(ufield), f"slots[{idx}].sites[{sidx}].{ufield}") != uexp:
+                        raise ValueError(f"{sctx} b_cond_skip {ufield} mismatch")
 
     if required_slots is not None:
         missing_req = [s for s in required_slots if s not in seen_names]
@@ -1424,11 +1342,11 @@ def _verify_companion_loader_artifacts(
         b_hash = build_doc.get("pre_backfill_sha256", build_doc.get("loader_hash"))
         if b_hash != pre_backfill_sha256:
             raise ValueError("Companion manifest.json pre_backfill_sha256 disagrees with loader_manifest.json")
-        if "slots" in build_doc or "hook_slots" in build_doc:
-            b_names, _ = _extract_manifest_slots(build_doc)
+        if "slots" in build_doc:
+            b_names, _ = _extract_v2_slots(build_doc)
             if tuple(b_names) != hook_slots:
                 raise ValueError("Companion manifest.json slots disagrees with loader_manifest.json")
-        b_syms = build_doc.get("symbols") or build_doc.get("loader_symbols")
+        b_syms = build_doc.get("symbols")
         if isinstance(b_syms, dict):
             for k, v in b_syms.items():
                 b_va = _parse_uint(v, f"manifest.json symbol '{k}'")
@@ -1509,7 +1427,7 @@ def _verify_companion_loader_artifacts(
                 f"({str(build_doc.get('eg_sha256', ''))[:12]})"
             )
         cave_used = build_doc.get("cave_used_bytes")
-        if isinstance(cave_used, int) and not isinstance(cave_used, bool):
+        if _is_int(cave_used):
             max_cave = load_va - CAVE_CODE_START
             if cave_used <= 0 or cave_used > max_cave:
                 raise ValueError(f"Companion manifest.json cave_used_bytes out of range: {cave_used}")
@@ -1567,7 +1485,7 @@ def verify_loader_manifest(
     if "abi_version" not in doc:
         raise ValueError("Loader manifest missing required 'abi_version'")
     abi_val = doc["abi_version"]
-    if isinstance(abi_val, bool) or not isinstance(abi_val, int):
+    if not _is_int(abi_val):
         raise ValueError(f"Loader manifest 'abi_version' must be an integer, got {abi_val!r}")
     if abi_val != expected_abi:
         raise ValueError(
@@ -1577,7 +1495,7 @@ def verify_loader_manifest(
 
     # 2. Schema version (must be 2 for Loader v2)
     sv = doc.get("schema_version")
-    if isinstance(sv, bool) or not isinstance(sv, int) or sv != LOADER_MANIFEST_SCHEMA_VERSION:
+    if not _is_int(sv) or sv != LOADER_MANIFEST_SCHEMA_VERSION:
         raise ValueError(
             f"Unsupported loader manifest schema_version: {sv!r} (expected {LOADER_MANIFEST_SCHEMA_VERSION})"
         )
@@ -1641,62 +1559,39 @@ def verify_loader_manifest(
         assert isinstance(raw_post, str)
         post_main_sha = raw_post
 
-    # 7. Memory layout & size bounds
-    has_load_va = "load_va" in doc
-    has_load_addr = "load_addr" in doc
-    if not has_load_va and not has_load_addr:
-        raise ValueError("Loader manifest missing required 'load_va' / 'load_addr'")
-    load_va = _parse_uint(doc["load_va"], "load_va") if has_load_va else _parse_uint(doc["load_addr"], "load_addr")
-    if has_load_va and has_load_addr:
-        load_addr = _parse_uint(doc["load_addr"], "load_addr")
-        if load_addr != load_va:
-            raise ValueError(f"Loader manifest load_va ({load_va:#x}) != load_addr ({load_addr:#x})")
-    if load_va != WL_LOAD_VA:
-        raise ValueError(f"Loader manifest load_va/load_addr out of bounds: got {load_va:#x}, expected {WL_LOAD_VA:#x}")
+    # 7. Memory layout & size bounds (strict v2 canonical fields)
+    fixed_vas: dict[str, int] = {}
+    for field, expected_va, required in (
+        ("load_va", WL_LOAD_VA, True),
+        ("data_va", WL_DATA_VA, True),
+        ("state_ram_va", STATE_RAM_VA, True),
+        ("loader_ram_va", LOADER_RAM_VA, False),
+    ):
+        if field not in doc:
+            if required:
+                raise ValueError(f"Loader v2 manifest missing required '{field}'")
+            fixed_vas[field] = expected_va
+            continue
+        val = _parse_uint(doc[field], field)
+        if val != expected_va:
+            raise ValueError(f"Loader manifest {field} out of bounds: got {val:#x}, expected {expected_va:#x}")
+        fixed_vas[field] = val
+    load_va = fixed_vas["load_va"]
+    data_va = fixed_vas["data_va"]
+    state_ram_va = fixed_vas["state_ram_va"]
+    loader_ram_va = fixed_vas["loader_ram_va"]
 
-    has_code_max = "code_max" in doc
-    has_max_size = "max_size" in doc
-    if not has_code_max and not has_max_size:
-        raise ValueError("Loader manifest missing required 'code_max' / 'max_size'")
-    code_max = _parse_uint(doc["code_max"], "code_max") if has_code_max else _parse_uint(doc["max_size"], "max_size")
-    if has_code_max and has_max_size:
-        max_size = _parse_uint(doc["max_size"], "max_size")
-        if max_size != code_max:
-            raise ValueError(f"Loader manifest code_max ({code_max:#x}) != max_size ({max_size:#x})")
+    if "code_max" not in doc:
+        raise ValueError("Loader v2 manifest missing required 'code_max'")
+    code_max = _parse_uint(doc["code_max"], "code_max")
     if code_max == 0 or code_max > WL_CODE_MAX or (code_max & 3) != 0 or load_va + code_max > WL_LOAD_VA + WL_CODE_MAX:
-        raise ValueError(
-            f"Loader manifest code_max/max_size out of bounds: got {code_max:#x} (allowed 4..{WL_CODE_MAX:#x})"
-        )
-
-    if "data_va" not in doc:
-        raise ValueError("Loader manifest missing required 'data_va'")
-    data_va = _parse_uint(doc["data_va"], "data_va")
-    if data_va != WL_DATA_VA:
-        raise ValueError(f"Loader manifest data_va out of bounds: got {data_va:#x}, expected {WL_DATA_VA:#x}")
+        raise ValueError(f"Loader manifest code_max out of bounds: got {code_max:#x} (allowed 4..{WL_CODE_MAX:#x})")
 
     if "data_max" not in doc:
-        raise ValueError("Loader manifest missing required 'data_max'")
+        raise ValueError("Loader v2 manifest missing required 'data_max'")
     data_max = _parse_uint(doc["data_max"], "data_max")
     if data_max == 0 or data_max > WL_DATA_MAX or (data_max & 3) != 0:
-        raise ValueError(
-            f"Loader manifest data_max out of bounds: got {data_max:#x} (allowed 4..{WL_DATA_MAX:#x})"
-        )
-
-    if "state_ram_va" not in doc:
-        raise ValueError("Loader v2 manifest missing required 'state_ram_va'")
-    state_ram_va = _parse_uint(doc["state_ram_va"], "state_ram_va")
-    if state_ram_va != STATE_RAM_VA:
-        raise ValueError(
-            f"Loader manifest state_ram_va out of bounds: got {state_ram_va:#x}, expected {STATE_RAM_VA:#x}"
-        )
-
-    loader_ram_va = LOADER_RAM_VA
-    if "loader_ram_va" in doc:
-        loader_ram_va = _parse_uint(doc["loader_ram_va"], "loader_ram_va")
-        if loader_ram_va != LOADER_RAM_VA:
-            raise ValueError(
-                f"Loader manifest loader_ram_va out of bounds: got {loader_ram_va:#x}, expected {LOADER_RAM_VA:#x}"
-            )
+        raise ValueError(f"Loader manifest data_max out of bounds: got {data_max:#x} (allowed 4..{WL_DATA_MAX:#x})")
 
     # 8. Structured v2 logical slots, valid mask, and physical sites
     hook_slots, slot_valid_mask, before_only_mask = _validate_structured_v2_slots(
@@ -1705,59 +1600,33 @@ def verify_loader_manifest(
         required_slots=required_slots,
     )
 
-    # 9. Exported symbols ('symbols' required in v2; also accepts 'loader_symbols' if equal)
+    # 9. Exported symbols (v2 canonical 'symbols' dict)
     raw_syms = doc.get("symbols")
-    raw_lsyms = doc.get("loader_symbols")
-    if raw_syms is None and raw_lsyms is None:
-        raise ValueError("Loader manifest missing required 'symbols' dictionary")
-    merged_raw_syms: dict[str, object] = {}
-    for field_name, mapping in (("symbols", raw_syms), ("loader_symbols", raw_lsyms)):
-        if mapping is None:
-            continue
-        if not isinstance(mapping, dict) or len(mapping) == 0:
-            raise ValueError(f"Loader manifest '{field_name}' must be a non-empty object")
-        for sym_name, raw_va in mapping.items():
-            if not isinstance(sym_name, str) or not sym_name.isidentifier():
-                raise ValueError(f"Loader manifest '{field_name}' has invalid symbol name: {sym_name!r}")
-            va = _parse_uint(raw_va, f"{field_name}['{sym_name}']")
-            if sym_name in merged_raw_syms and merged_raw_syms[sym_name] != va:
-                raise ValueError(
-                    f"Loader manifest symbol '{sym_name}' conflicts between symbols and loader_symbols"
-                )
-            merged_raw_syms[sym_name] = va
+    if not isinstance(raw_syms, dict) or len(raw_syms) == 0:
+        raise ValueError("Loader manifest missing required non-empty 'symbols' dictionary")
 
     parsed_syms: dict[str, int] = {}
-    for sym_name, va_obj in merged_raw_syms.items():
-        assert isinstance(va_obj, int)
-        va = va_obj
+    for sym_name, raw_va in raw_syms.items():
+        if not isinstance(sym_name, str) or not sym_name.isidentifier():
+            raise ValueError(f"Loader manifest 'symbols' has invalid symbol name: {sym_name!r}")
+        va = _parse_uint(raw_va, f"symbols['{sym_name}']")
         if va == 0 or (va & 3) != 0:
-            raise ValueError(
-                f"Loader manifest symbol '{sym_name}' has invalid/unaligned address: {va:#x}"
-            )
+            raise ValueError(f"Loader manifest symbol '{sym_name}' has invalid/unaligned address: {va:#x}")
         if sym_name.startswith("z52_"):
             if not (CAVE_CODE_START <= va < WL_LOAD_VA):
                 raise ValueError(
                     f"Loader manifest symbol '{sym_name}' ({va:#x}) outside resident loader cave "
                     f"[{CAVE_CODE_START:#x}, {WL_LOAD_VA:#x})"
                 )
-        elif sym_name.startswith("fw_"):
-            if sym_name in FW_FUNCS:
-                if va != FW_FUNCS[sym_name]:
-                    raise ValueError(
-                        f"Loader manifest FW symbol '{sym_name}' tampered: got {va:#x}, "
-                        f"expected {FW_FUNCS[sym_name]:#x}"
-                    )
-            elif not (ROM_TEXT_VA <= va < ROM_TEXT_END_VA):
+        elif sym_name.startswith("fw_") and sym_name in FW_FUNCS:
+            if va != FW_FUNCS[sym_name]:
                 raise ValueError(
-                    f"Loader manifest FW symbol '{sym_name}' ({va:#x}) outside ROM .text "
-                    f"[{ROM_TEXT_VA:#x}, {ROM_TEXT_END_VA:#x})"
+                    f"Loader manifest FW symbol '{sym_name}' tampered: got {va:#x}, expected {FW_FUNCS[sym_name]:#x}"
                 )
-        else:
-            if not (ROM_TEXT_VA <= va < ROM_TEXT_END_VA):
-                raise ValueError(
-                    f"Loader manifest symbol '{sym_name}' ({va:#x}) outside known ROM/cave bounds "
-                    f"[{ROM_TEXT_VA:#x}, {ROM_TEXT_END_VA:#x})"
-                )
+        elif not (ROM_TEXT_VA <= va < ROM_TEXT_END_VA):
+            raise ValueError(
+                f"Loader manifest symbol '{sym_name}' ({va:#x}) outside ROM .text [{ROM_TEXT_VA:#x}, {ROM_TEXT_END_VA:#x})"
+            )
         parsed_syms[sym_name] = va
 
     needed_syms: list[str] = list(REQUIRED_LOADER_SYMBOLS)
@@ -1923,6 +1792,11 @@ def write_loader_manifest(
     return doc
 
 
+def _reflash_banner(header: str, *steps: str) -> str:
+    bar = "=" * 72
+    return "\n".join([bar, header, *steps, bar])
+
+
 def check_loader_reflash_needed(
     loader_manifest_path: Path | str,
     current_loader_hash: str,
@@ -1933,59 +1807,39 @@ def check_loader_reflash_needed(
     expected_slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
     required_slots: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, str]:
-    """Compare current Loader v2 ABI/hash/structured-slots against a flashed loader manifest.
-
-    Returns (reflash_needed, banner_text) with an unmistakable user-facing message.
-    """
+    """Compare current Loader v2 ABI/hash/structured-slots against a flashed loader manifest."""
+    reflash_steps = (
+        "  1) REFLASH eg2270_loader.bi (Z5_2_0120_loader.bin) on your camera.",
+        "  2) Copy the new SD/Z52/WL.PATCH to your SD card.",
+    )
     path = Path(loader_manifest_path)
     if not path.exists():
-        banner = (
-            "========================================================================\n"
-            "[ACTION REQUIRED] No flashed loader manifest found.\n"
-            "  1) Flash eg2270_loader.bi (Z5_2_0120_loader.bin) ONCE.\n"
-            "  2) Copy SD/Z52/WL.PATCH to your SD card.\n"
-            "========================================================================"
+        return True, _reflash_banner(
+            "[ACTION REQUIRED] No flashed loader manifest found.",
+            "  1) Flash eg2270_loader.bi (Z5_2_0120_loader.bin) ONCE.",
+            "  2) Copy SD/Z52/WL.PATCH to your SD card.",
         )
-        return True, banner
 
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        banner = (
-            "========================================================================\n"
-            f"[ACTION REQUIRED] Resident loader manifest unreadable: {exc}\n"
-            "  1) REFLASH eg2270_loader.bi (Z5_2_0120_loader.bin) on your camera.\n"
-            "  2) Copy the new SD/Z52/WL.PATCH to your SD card.\n"
-            "========================================================================"
-        )
-        return True, banner
+        return True, _reflash_banner(f"[ACTION REQUIRED] Resident loader manifest unreadable: {exc}", *reflash_steps)
 
     if not isinstance(doc, dict):
-        banner = (
-            "========================================================================\n"
-            "[ACTION REQUIRED] Resident loader manifest is not a JSON object.\n"
-            "  1) REFLASH eg2270_loader.bi (Z5_2_0120_loader.bin) on your camera.\n"
-            "  2) Copy the new SD/Z52/WL.PATCH to your SD card.\n"
-            "========================================================================"
-        )
-        return True, banner
+        return True, _reflash_banner("[ACTION REQUIRED] Resident loader manifest is not a JSON object.", *reflash_steps)
 
     reasons: list[str] = []
-
     if "target" in doc and doc.get("target") != expected_target:
         reasons.append(f"target mismatch ({doc.get('target')!r} != {expected_target!r})")
 
     raw_abi = doc.get("abi_version", -1)
-    if isinstance(raw_abi, bool) or not isinstance(raw_abi, int):
+    if not _is_int(raw_abi):
         reasons.append(f"invalid ABI version ({raw_abi!r})")
     elif raw_abi != current_abi_version:
         reasons.append(f"ABI version changed (v{raw_abi} -> v{current_abi_version})")
 
     if doc.get("schema_version") != LOADER_MANIFEST_SCHEMA_VERSION:
-        reasons.append(
-            f"manifest schema changed ({doc.get('schema_version')!r} -> {LOADER_MANIFEST_SCHEMA_VERSION})"
-        )
-
+        reasons.append(f"manifest schema changed ({doc.get('schema_version')!r} -> {LOADER_MANIFEST_SCHEMA_VERSION})")
     if doc.get("api_size") != current_api_size:
         reasons.append(f"api_size changed ({doc.get('api_size')!r} -> {current_api_size})")
 
@@ -2000,45 +1854,24 @@ def check_loader_reflash_needed(
     if prev_hash != current_loader_hash:
         reasons.append(f"loader hash changed ({prev_hash[:12]} -> {current_loader_hash[:12]})")
 
-    prev_slot_set: set[str] = set()
     try:
         slot_names, _vm, _bom = _validate_structured_v2_slots(
-            doc,
-            expected_slots=expected_slots,
-            required_slots=None,
+            doc, expected_slots=expected_slots, required_slots=None
         )
-        prev_slot_set = set(slot_names)
+        if required_slots:
+            missing = [s for s in required_slots if s not in slot_names]
+            if missing:
+                reasons.append(f"missing trampoline slot(s): {', '.join(missing)}")
     except ValueError as exc:
         reasons.append(str(exc))
-        try:
-            raw_names, _ = _extract_manifest_slots(doc)
-            prev_slot_set = set(raw_names)
-        except ValueError:
-            prev_slot_set = set()
-
-    if required_slots:
-        missing = [s for s in required_slots if s not in prev_slot_set]
-        if missing:
-            reasons.append(f"missing trampoline slot(s): {', '.join(missing)}")
 
     if reasons:
-        reason_str = "; ".join(reasons)
-        banner = (
-            "========================================================================\n"
-            f"[ACTION REQUIRED] Resident loader CHANGED: {reason_str}\n"
-            "  1) REFLASH eg2270_loader.bi (Z5_2_0120_loader.bin) on your camera.\n"
-            "  2) Copy the new SD/Z52/WL.PATCH to your SD card.\n"
-            "========================================================================"
-        )
-        return True, banner
+        return True, _reflash_banner(f"[ACTION REQUIRED] Resident loader CHANGED: {'; '.join(reasons)}", *reflash_steps)
 
-    banner = (
-        "========================================================================\n"
-        f"[OK] Resident loader UNCHANGED (ABI v{current_abi_version}, hash {current_loader_hash[:12]}).\n"
-        "  -> ONLY copy SD/Z52/WL.PATCH to your SD card. NO firmware reflash needed!\n"
-        "========================================================================"
+    return False, _reflash_banner(
+        f"[OK] Resident loader UNCHANGED (ABI v{current_abi_version}, hash {current_loader_hash[:12]}).",
+        "  -> ONLY copy SD/Z52/WL.PATCH to your SD card. NO firmware reflash needed!",
     )
-    return False, banner
 
 
 # ---------------------------------------------------------------------------
@@ -2080,44 +1913,28 @@ class RuntimeDataPatcher:
             f"({DATA_VA:#x}..{data_end:#x}); .text patches must use LOADER_HOOK_SLOTS",
         )
 
-    def put_u64(
-        self, va: int, val: int | SymRef, purpose: str, *, expected: int | None = None
+    def _put(
+        self, va: int, val: int | SymRef, purpose: str, bits: int, fmt: str, expected: int | None
     ) -> None:
-        self._check_data_va(va, 8, purpose)
+        nbytes = bits // 8
+        self._check_data_va(va, nbytes, purpose)
         if expected is not None:
-            actual = struct.unpack("<Q", self.img.read(va, 8))[0]
+            actual = struct.unpack(fmt, self.img.read(va, nbytes))[0]
             require(
                 actual == expected,
                 f"WL.PATCH .data expected mismatch at {va:#x} ({purpose}): "
                 f"got {actual:#x}, expected {expected:#x}",
             )
-        self.ops.append((va, 64, val, purpose))
+        self.ops.append((va, bits, val, purpose))
 
-    def put_u32(
-        self, va: int, val: int | SymRef, purpose: str, *, expected: int | None = None
-    ) -> None:
-        self._check_data_va(va, 4, purpose)
-        if expected is not None:
-            actual = struct.unpack("<I", self.img.read(va, 4))[0]
-            require(
-                actual == expected,
-                f"WL.PATCH .data expected mismatch at {va:#x} ({purpose}): "
-                f"got {actual:#x}, expected {expected:#x}",
-            )
-        self.ops.append((va, 32, val, purpose))
+    def put_u64(self, va: int, val: int | SymRef, purpose: str, *, expected: int | None = None) -> None:
+        self._put(va, val, purpose, 64, "<Q", expected)
 
-    def put_u16(
-        self, va: int, val: int, purpose: str, *, expected: int | None = None
-    ) -> None:
-        self._check_data_va(va, 2, purpose)
-        if expected is not None:
-            actual = struct.unpack("<H", self.img.read(va, 2))[0]
-            require(
-                actual == expected,
-                f"WL.PATCH .data expected mismatch at {va:#x} ({purpose}): "
-                f"got {actual:#x}, expected {expected:#x}",
-            )
-        self.ops.append((va, 16, val, purpose))
+    def put_u32(self, va: int, val: int | SymRef, purpose: str, *, expected: int | None = None) -> None:
+        self._put(va, val, purpose, 32, "<I", expected)
+
+    def put_u16(self, va: int, val: int, purpose: str, *, expected: int | None = None) -> None:
+        self._put(va, val, purpose, 16, "<H", expected)
 
     def referenced_symbols(self) -> list[str]:
         seen: list[str] = []

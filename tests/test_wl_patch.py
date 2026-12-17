@@ -12,11 +12,9 @@ import unittest
 from pathlib import Path
 
 from features import PRESETS, resolve_features
-from firmware.z52_c120.loader_slots import LOADER_SLOT_DEFS
 from firmware.z52_c120.symbols import (
     CAVE_CODE_START,
     FW_FUNCS,
-    FW_HOOKS,
     LOADER_RAM_VA,
     LUT_POOL_VA,
     STATE_RAM_VA,
@@ -50,7 +48,6 @@ from z52patch.wl_patch import (
     CallSiteSpec,
     LoaderSlotSpec,
     RuntimeDataPatcher,
-    SymRef,
     SymbolicSymMap,
     build_wl_patch,
     check_loader_reflash_needed,
@@ -84,80 +81,60 @@ LOG_LUT_DIR = ROOT / "features" / "video" / "log_lut"
 STOCK_MAIN_BI = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
 
 
+_RET = b"\xC0\x03\x5F\xD6"
+
+
 class TestWlPatchFormat(unittest.TestCase):
+    @staticmethod
+    def _pack(code: bytes = _RET * 4, **kwargs: object) -> bytes:
+        kwargs.setdefault("entry_va", WL_LOAD_VA)
+        kwargs.setdefault("loader_id", 0x12345678)
+        return pack_wl_patch(code, **kwargs)  # type: ignore[arg-type]
+
     def test_pack_unpack_and_crc32(self) -> None:
-        code = b"\xC0\x03\x5F\xD6" * 8  # 32B of AArch64 RET
+        code = _RET * 8  # 32B of AArch64 RET
         data = b"\x01\x02\x03\x04\x05\x06\x07\x08"
-        raw = pack_wl_patch(
-            code,
-            entry_va=WL_LOAD_VA,
-            data_bytes=data,
-            bss_size=128,
-            loader_id=0x12345678,
-            feature_mask=0x0000001F,
-            build_tag="2026-12-18",
-        )
+        raw = self._pack(code, data_bytes=data, bss_size=128, feature_mask=0x1F, build_tag="2026-12-18")
         self.assertEqual(len(raw), WL_HEADER_STRUCT.size + len(code) + len(data))
         hdr = validate_wl_patch(raw, expected_abi=LOADER_ABI_VERSION, expected_loader_id=0x12345678)
-        self.assertEqual(hdr.magic, WL_MAGIC)
-        self.assertEqual(hdr.abi_version, LOADER_ABI_VERSION)
-        self.assertEqual(hdr.load_va, WL_LOAD_VA)
-        self.assertEqual(hdr.entry_va, WL_LOAD_VA)
-        self.assertEqual(hdr.data_va, WL_DATA_VA)
-        self.assertEqual(hdr.code_size, len(code))
-        self.assertEqual(hdr.data_size, len(data))
-        self.assertEqual(hdr.bss_size, 128)
-        self.assertEqual(hdr.feature_mask, 0x1F)
-        self.assertEqual(hdr.build_tag, "2026-12-18")
-
+        self.assertEqual(
+            (hdr.magic, hdr.abi_version, hdr.load_va, hdr.entry_va, hdr.data_va),
+            (WL_MAGIC, LOADER_ABI_VERSION, WL_LOAD_VA, WL_LOAD_VA, WL_DATA_VA),
+        )
+        self.assertEqual(
+            (hdr.code_size, hdr.data_size, hdr.bss_size, hdr.feature_mask, hdr.build_tag),
+            (len(code), len(data), 128, 0x1F, "2026-12-18"),
+        )
         _, got_code, got_data = unpack_wl_patch(raw)
-        self.assertEqual(got_code, code)
-        self.assertEqual(got_data, data)
+        self.assertEqual((got_code, got_data), (code, data))
 
     def test_data_safe_limit_protects_lut_pool(self) -> None:
         self.assertEqual(WL_DATA_SAFE_LIMIT, 0x20000)
         self.assertEqual(WL_DATA_VA + WL_DATA_SAFE_LIMIT, LUT_POOL_VA)
         self.assertEqual(WL_FILE_MAX, WL_CODE_MAX)
-
-        raw_ok = pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, bss_size=WL_DATA_SAFE_LIMIT, loader_id=1)
-        self.assertGreater(len(raw_ok), WL_HEADER_STRUCT.size)
+        self.assertGreater(len(self._pack(bss_size=WL_DATA_SAFE_LIMIT, loader_id=1)), WL_HEADER_STRUCT.size)
         with self.assertRaisesRegex(ValueError, "128 KB limit"):
-            pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, bss_size=WL_DATA_SAFE_LIMIT + 4, loader_id=1)
+            self._pack(bss_size=WL_DATA_SAFE_LIMIT + 4, loader_id=1)
 
-    def test_crc_corruption_rejected(self) -> None:
-        raw = bytearray(pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, loader_id=0x12345678))
-        raw[-1] ^= 0x01
-        with self.assertRaisesRegex(ValueError, "CRC32 mismatch"):
-            validate_wl_patch(bytes(raw), expected_loader_id=0x12345678)
-
-    def test_abi_v1_v2_mutual_rejection(self) -> None:
+    def test_validation_rejections(self) -> None:
         self.assertEqual(LOADER_ABI_VERSION, 2)
-        raw_v1 = pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, abi_version=1, loader_id=0x2BAD793D)
-        raw_v2 = pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, abi_version=2, loader_id=0x12345678)
-        with self.assertRaisesRegex(ValueError, "ABI version mismatch"):
-            validate_wl_patch(raw_v1, expected_abi=2, expected_loader_id=0x2BAD793D)
-        with self.assertRaisesRegex(ValueError, "ABI version mismatch"):
-            validate_wl_patch(raw_v2, expected_abi=1, expected_loader_id=0x12345678)
-
-    def test_loader_id_strict_nonzero_and_mismatch_in_v2(self) -> None:
-        raw_bound = pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, loader_id=0xAABBCCDD)
-        with self.assertRaisesRegex(ValueError, "loader_id mismatch"):
-            validate_wl_patch(raw_bound, expected_abi=2, expected_loader_id=0x11223344)
-
-        # ABI v2 strictly rejects loader_id == 0 (no wildcard in v2!)
-        raw_zero = pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, abi_version=2, loader_id=0)
-        with self.assertRaisesRegex(ValueError, "non-zero"):
-            validate_wl_patch(raw_zero, expected_abi=2, expected_loader_id=0x11223344)
-        with self.assertRaisesRegex(ValueError, "non-zero"):
-            validate_wl_patch(raw_zero, expected_abi=2)
-
-    def test_bad_magic_and_truncation_rejected(self) -> None:
-        raw = bytearray(pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, loader_id=1))
-        bad_magic = b"NOPE" + bytes(raw[4:])
-        with self.assertRaisesRegex(ValueError, "Bad WL.PATCH magic"):
-            validate_wl_patch(bad_magic)
-        with self.assertRaisesRegex(ValueError, "size mismatch"):
-            validate_wl_patch(bytes(raw[:-4]))
+        base = self._pack()
+        corrupt_crc = bytearray(base)
+        corrupt_crc[-1] ^= 0x01
+        cases: list[tuple[str, bytes, dict[str, object], str]] = [
+            ("crc", bytes(corrupt_crc), {"expected_loader_id": 0x12345678}, "CRC32 mismatch"),
+            ("v1_on_v2", self._pack(abi_version=1, loader_id=0x2BAD793D), {"expected_abi": 2, "expected_loader_id": 0x2BAD793D}, "ABI version mismatch"),
+            ("v2_on_v1", self._pack(abi_version=2), {"expected_abi": 1, "expected_loader_id": 0x12345678}, "ABI version mismatch"),
+            ("bad_id", self._pack(loader_id=0xAABBCCDD), {"expected_abi": 2, "expected_loader_id": 0x11223344}, "loader_id mismatch"),
+            ("zero_id_bound", self._pack(abi_version=2, loader_id=0), {"expected_abi": 2, "expected_loader_id": 0x11223344}, "non-zero"),
+            ("zero_id_unbound", self._pack(abi_version=2, loader_id=0), {"expected_abi": 2}, "non-zero"),
+            ("bad_magic", b"NOPE" + base[4:], {}, "Bad WL.PATCH magic"),
+            ("truncated", base[:-4], {}, "size mismatch"),
+        ]
+        for label, raw, kwargs, pattern in cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, pattern):
+                    validate_wl_patch(raw, **kwargs)  # type: ignore[arg-type]
 
 
 class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
@@ -330,26 +307,25 @@ class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
             (36, 0, "cb_p6b"),
         ])
 
-        # 3. Partial shared-group subscription rejected (only 1 of 2 file_prep sites)
-        with self.assertRaisesRegex(ValueError, "inconsistent subscriptions"):
-            resolve_hook_specs_to_slots([HookSpec(0x40E7EAE0, 0x406D49C4, "cb_only_g1", stage="before")])
-
-        # 4. Reordered same-priority subscriptions across shared sites rejected
-        with self.assertRaisesRegex(ValueError, "inconsistent subscriptions"):
-            resolve_hook_specs_to_slots([
+        # 3-5. Partial group, reordered same-priority, and multiplicity mismatch across shared sites rejected
+        bad_groups: list[tuple[str, list[HookSpec]]] = [
+            ("partial_group", [HookSpec(0x40E7EAE0, 0x406D49C4, "cb_only_g1", stage="before")]),
+            ("reordered_priority", [
                 HookSpec(0x40E7EAE0, 0x406D49C4, "fn_a", stage="before", priority=50),
                 HookSpec(0x40E7EAE0, 0x406D49C4, "fn_b", stage="before", priority=50),
                 HookSpec(0x40E7F104, 0x406D49C4, "fn_b", stage="before", priority=50),
                 HookSpec(0x40E7F104, 0x406D49C4, "fn_a", stage="before", priority=50),
-            ])
-
-        # 5. Multiplicity mismatch across shared sites rejected
-        with self.assertRaisesRegex(ValueError, "inconsistent subscriptions"):
-            resolve_hook_specs_to_slots([
+            ]),
+            ("multiplicity_mismatch", [
                 HookSpec(0x40E7EAE0, 0x406D49C4, "fn_a", stage="before", priority=50),
                 HookSpec(0x40E7EAE0, 0x406D49C4, "fn_a", stage="before", priority=50),
                 HookSpec(0x40E7F104, 0x406D49C4, "fn_a", stage="before", priority=50),
-            ])
+            ]),
+        ]
+        for label, bad_specs in bad_groups:
+            with self.subTest(group_case=label):
+                with self.assertRaisesRegex(ValueError, "inconsistent subscriptions"):
+                    resolve_hook_specs_to_slots(bad_specs)
 
         # 6. <=3 subscribers across all 17 sites of og_cls succeeds (not summed across sites!), 4th rejected
         og_cls_sites = LOADER_SLOT_BY_NAME["og_cls"].sites
@@ -359,9 +335,7 @@ class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
             for site in og_cls_sites
         ]
         u3, r3 = resolve_hook_specs_to_slots(three_subs)
-        self.assertEqual(u3, ["og_cls"])
-        self.assertEqual(r3, [(28, 1, "fn_0"), (28, 1, "fn_1"), (28, 1, "fn_2")])
-
+        self.assertEqual((u3, r3), (["og_cls"], [(28, 1, "fn_0"), (28, 1, "fn_1"), (28, 1, "fn_2")]))
         four_subs = three_subs + [
             HookSpec(site.call_va, site.orig_callee, "fn_3", stage="after", priority=99)
             for site in og_cls_sites
@@ -370,11 +344,13 @@ class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
             resolve_hook_specs_to_slots(four_subs)
 
         # 7. after on b_tail_regs & b_cond_skip rejected by HookSpec itself
-        with self.assertRaisesRegex(ValueError, "only supports stage='before'"):
-            HookSpec(0x4103D638, 0x4103DB28, "fn_bad", stage="after", kind="b_tail_regs")
-        with self.assertRaisesRegex(ValueError, "only supports stage='before'"):
-            HookSpec(0x40E765DC, 0x40E765E0, "fn_bad", stage="after", kind="b_cond_skip",
-                     skip_va=0x40E765E8, orig_insn=0xF94362E0)
+        for kind, kw in (
+            ("b_tail_regs", dict(target_va=0x4103D638, orig_callee=0x4103DB28)),
+            ("b_cond_skip", dict(target_va=0x40E765DC, orig_callee=0x40E765E0, skip_va=0x40E765E8, orig_insn=0xF94362E0)),
+        ):
+            with self.subTest(before_only_kind=kind):
+                with self.assertRaisesRegex(ValueError, "only supports stage='before'"):
+                    HookSpec(fn="fn_bad", stage="after", kind=kind, **kw)  # type: ignore[arg-type]
 
 
 class TestLoaderReflashDetection(unittest.TestCase):
@@ -390,30 +366,21 @@ class TestLoaderReflashDetection(unittest.TestCase):
             self.assertTrue(needed)
             self.assertIn("ACTION REQUIRED", banner)
 
-            # 2. Write v2 manifest; same hash -> ONLY copy WL.PATCH
+            # 2-5. Write v2 manifest and check all banner transitions
             write_loader_manifest(manifest, loader_hash=h1, loader_id=lid1, pre_backfill_crc32=crc1)
-            needed, banner = check_loader_reflash_needed(
-                manifest, h1, required_slots=["jpeg_kick_0", "nraw_rate", "tdec_e_rel"]
-            )
-            self.assertFalse(needed)
-            self.assertIn("ONLY copy SD/Z52/WL.PATCH", banner)
-            self.assertIn("NO firmware reflash needed", banner)
-
-            # 3. Hash changed -> reflash required
-            needed, banner = check_loader_reflash_needed(manifest, h2)
-            self.assertTrue(needed)
-            self.assertIn("REFLASH", banner)
-            self.assertIn("loader hash changed", banner)
-
-            # 4. ABI version changed -> reflash required
-            needed, banner = check_loader_reflash_needed(manifest, h1, current_abi_version=LOADER_ABI_VERSION + 1)
-            self.assertTrue(needed)
-            self.assertIn("ABI version changed", banner)
-
-            # 5. Missing trampoline slot -> reflash required
-            needed, banner = check_loader_reflash_needed(manifest, h1, required_slots=["future_slot_99"])
-            self.assertTrue(needed)
-            self.assertIn("missing trampoline slot", banner)
+            cases: list[tuple[str, str, dict[str, object], bool, tuple[str, ...]]] = [
+                ("unchanged", h1, {"required_slots": ["jpeg_kick_0", "nraw_rate", "tdec_e_rel"]}, False,
+                 ("ONLY copy SD/Z52/WL.PATCH", "NO firmware reflash needed")),
+                ("hash_changed", h2, {}, True, ("REFLASH", "loader hash changed")),
+                ("abi_changed", h1, {"current_abi_version": LOADER_ABI_VERSION + 1}, True, ("ABI version changed",)),
+                ("missing_slot", h1, {"required_slots": ["future_slot_99"]}, True, ("missing trampoline slot",)),
+            ]
+            for label, h_cur, kw, exp_needed, needles in cases:
+                with self.subTest(case=label):
+                    needed, banner = check_loader_reflash_needed(manifest, h_cur, **kw)  # type: ignore[arg-type]
+                    self.assertEqual(needed, exp_needed)
+                    for needle in needles:
+                        self.assertIn(needle, banner)
 
     def test_runtime_data_patcher_safety_and_codegen(self) -> None:
         if not STOCK_MAIN_BI.is_file():
@@ -443,28 +410,22 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
     def test_missing_generated_slots_header_fails_compile(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            # 1. Completely missing z52_loader_slots_gen.h -> hard compile error
-            res1 = subprocess.run(
-                [
-                    "clang", "--target=aarch64-none-elf", "-O2", "-ffreestanding", "-fno-pic",
-                    f"-I{RUNTIME_DIR}", f"-I{FW_DIR}",
-                    "-c", str(RUNTIME_DIR / "z52_loader.c"), "-o", str(td_p / "fail1.o"),
-                ],
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(res1.returncode, 0, "z52_loader.c MUST fail to compile without z52_loader_slots_gen.h")
-
-            # 2. Empty/malformed z52_loader_slots_gen.h -> #error triggered
-            (td_p / "z52_loader_slots_gen.h").write_text("/* empty */\n", encoding="utf-8")
-            res2 = subprocess.run(
-                [
-                    "clang", "--target=aarch64-none-elf", "-O2", "-ffreestanding", "-fno-pic",
-                    f"-I{td_p}", f"-I{RUNTIME_DIR}", f"-I{FW_DIR}",
-                    "-c", str(RUNTIME_DIR / "z52_loader.c"), "-o", str(td_p / "fail2.o"),
-                ],
-                capture_output=True, text=True,
-            )
-            self.assertNotEqual(res2.returncode, 0, "z52_loader.c MUST #error on malformed z52_loader_slots_gen.h")
+            for label, create_empty, inc_extra in (
+                ("missing", False, []),
+                ("empty_malformed", True, [f"-I{td_p}"]),
+            ):
+                with self.subTest(case=label):
+                    if create_empty:
+                        (td_p / "z52_loader_slots_gen.h").write_text("/* empty */\n", encoding="utf-8")
+                    res = subprocess.run(
+                        [
+                            "clang", "--target=aarch64-none-elf", "-O2", "-ffreestanding", "-fno-pic",
+                            *inc_extra, f"-I{RUNTIME_DIR}", f"-I{FW_DIR}",
+                            "-c", str(RUNTIME_DIR / "z52_loader.c"), "-o", str(td_p / f"{label}.o"),
+                        ],
+                        capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(res.returncode, 0, f"z52_loader.c MUST fail to compile ({label})")
 
     def test_compile_runtime_tramps_and_log_lut_clean_and_ro(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -658,46 +619,21 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
         p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
         return p
 
+    def _assert_mutated_rejected(self, td: str, mutator: object, pattern: str) -> None:
+        doc = _make_valid_v2_manifest_dict()
+        mutator(doc)  # type: ignore[operator]
+        p = self._write_doc(td, doc)
+        with self.assertRaisesRegex(ValueError, pattern):
+            verify_loader_manifest(p)
+
     def test_valid_v2_structured_manifest_and_v1_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            doc_v2 = _make_valid_v2_manifest_dict()
-            p_v2 = self._write_doc(td, doc_v2, "v2.json")
+            p_v2 = self._write_doc(td, _make_valid_v2_manifest_dict(), "v2.json")
             res = verify_loader_manifest(p_v2, required_slots=["jpeg_kick_0", "og_cls", "tdec_e_rel", "settings_save"])
-            self.assertEqual(res.schema_version, 2)
-            self.assertEqual(res.abi_version, 2)
-            self.assertEqual(res.api_size, LOADER_API_STRUCT_SIZE)
-            self.assertEqual(res.slot_count, 38)
-            self.assertEqual(res.slot_valid_mask, LOADER_VALID_SLOT_MASK)
-            self.assertEqual(res.baseline_source, "manifest_only")
-
-            # Mutated call_va inside v2 structured slot site must be rejected
-            doc_bad_va = json.loads(p_v2.read_text(encoding="utf-8"))
-            doc_bad_va["slots"][0]["sites"][0]["call_va"] = "0x40000000"
-            p_bad_va = self._write_doc(td, doc_bad_va, "bad_va.json")
-            with self.assertRaisesRegex(ValueError, "call_va mismatch"):
-                verify_loader_manifest(p_bad_va)
-
-            # Mutated slot_valid_mask must be rejected
-            doc_bad_mask = json.loads(p_v2.read_text(encoding="utf-8"))
-            doc_bad_mask["slot_valid_mask"] = hex(LOADER_VALID_SLOT_MASK | (1 << 63))
-            p_bad_mask = self._write_doc(td, doc_bad_mask, "bad_mask.json")
-            with self.assertRaisesRegex(ValueError, "slot_valid_mask mismatch"):
-                verify_loader_manifest(p_bad_mask)
-
-            # Mutated api_size must be rejected
-            doc_bad_api = json.loads(p_v2.read_text(encoding="utf-8"))
-            doc_bad_api["api_size"] = 128
-            p_bad_api = self._write_doc(td, doc_bad_api, "bad_api.json")
-            with self.assertRaisesRegex(ValueError, "api_size mismatch"):
-                verify_loader_manifest(p_bad_api)
-
-            # Mutated b_cond_skip orig_insn must be rejected
-            doc_bad_insn = json.loads(p_v2.read_text(encoding="utf-8"))
-            tdec_entry = next(s for s in doc_bad_insn["slots"] if s["name"] == "tdec_e_rel")
-            tdec_entry["orig_insn"] = "0xf94362e1"
-            p_bad_insn = self._write_doc(td, doc_bad_insn, "bad_insn.json")
-            with self.assertRaisesRegex(ValueError, "orig_insn mismatch"):
-                verify_loader_manifest(p_bad_insn)
+            self.assertEqual(
+                (res.schema_version, res.abi_version, res.api_size, res.slot_count, res.slot_valid_mask, res.baseline_source),
+                (2, 2, LOADER_API_STRUCT_SIZE, 38, LOADER_VALID_SLOT_MASK, "manifest_only"),
+            )
 
             # Real stale v1 manifests on disk (read-only!) MUST be rejected cleanly by v2
             for v1_path in (
@@ -705,46 +641,66 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
                 ROOT / "build" / "nraw-safe" / "loader" / "loader_manifest.json",
             ):
                 if v1_path.is_file():
-                    with self.assertRaisesRegex(ValueError, "ABI version mismatch"):
-                        verify_loader_manifest(v1_path)
+                    with self.subTest(v1_manifest=str(v1_path)):
+                        with self.assertRaisesRegex(ValueError, "ABI version mismatch"):
+                            verify_loader_manifest(v1_path)
 
-    def test_reject_missing_and_invalid_loader_id_and_abi_and_target(self) -> None:
+    def test_reject_tampered_invalid_and_oob_manifests(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaisesRegex(ValueError, "not found"):
                 verify_loader_manifest(Path(td) / "does_not_exist.json")
 
-            for bad_id in ("0x0", "0x00000000", 0, None, True, "not-a-hex", 0x1_0000_0000):
-                doc = _make_valid_v2_manifest_dict()
-                doc["loader_id"] = bad_id  # type: ignore[assignment]
-                p = self._write_doc(td, doc)
-                with self.assertRaises(ValueError, msg=f"Should reject loader_id={bad_id!r}"):
-                    verify_loader_manifest(p)
+            def _mut_call_va(d: dict) -> None:
+                d["slots"][0]["sites"][0]["call_va"] = "0x40000000"
 
-            for bad_abi in (0, 1, 3, True, "2"):
-                doc = _make_valid_v2_manifest_dict()
-                doc["abi_version"] = bad_abi  # type: ignore[assignment]
-                p = self._write_doc(td, doc)
-                with self.assertRaisesRegex(ValueError, "ABI|abi_version"):
-                    verify_loader_manifest(p)
+            def _mut_cond_insn(d: dict) -> None:
+                next(s for s in d["slots"] if s["name"] == "tdec_e_rel")["orig_insn"] = "0xf94362e1"
 
-            for bad_target in ("z63", "z52_c110", "", 123):
-                doc = _make_valid_v2_manifest_dict()
-                doc["target"] = bad_target  # type: ignore[assignment]
-                p = self._write_doc(td, doc)
-                with self.assertRaisesRegex(ValueError, "target mismatch"):
-                    verify_loader_manifest(p)
+            def _mut_trunc(d: dict) -> None:
+                d["slots"] = d["slots"][:31]
+                d["slot_count"] = 31
 
-    def test_reject_slot_count_reordered_duplicate_and_unknown_slots(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            # 1. Truncated slots count mismatch
-            doc_trunc = _make_valid_v2_manifest_dict()
-            doc_trunc["slots"] = list(doc_trunc["slots"])[:31]  # type: ignore[arg-type]
-            doc_trunc["slot_count"] = 31
-            p_trunc = self._write_doc(td, doc_trunc, "s31.json")
-            with self.assertRaisesRegex(ValueError, "slot_count mismatch"):
-                verify_loader_manifest(p_trunc)
+            def _mut_dup(d: dict) -> None:
+                d["slots"][-1] = d["slots"][0]
 
-            # 2. Same 38 slots, reordered -> MUST fail both verify & check_reflash
+            def _mut_unk(d: dict) -> None:
+                d["slots"][-1]["name"] = "totally_unknown_slot"
+
+            cases: list[tuple[str, object, str]] = [
+                ("call_va", _mut_call_va, "call_va mismatch"),
+                ("slot_valid_mask", lambda d: d.__setitem__("slot_valid_mask", hex(LOADER_VALID_SLOT_MASK | (1 << 63))), "slot_valid_mask mismatch"),
+                ("api_size", lambda d: d.__setitem__("api_size", 128), "api_size mismatch"),
+                ("cond_skip_orig_insn", _mut_cond_insn, "orig_insn mismatch"),
+                ("flat_v1_slots", lambda d: d.__setitem__("slots", [s["name"] for s in d["slots"]]), "flat string list rejected"),
+                ("trunc_31_slots", _mut_trunc, "slot_count mismatch"),
+                ("dup_slot", _mut_dup, "duplicate hook slot"),
+                ("unknown_slot", _mut_unk, "unknown hook slot"),
+                ("missing_core_sym", lambda d: d["symbols"].pop("z52_fs_read_file"), "missing required exported symbol.*z52_fs_read_file"),
+                ("missing_tramp_sym", lambda d: d["symbols"].pop("z52_tramp_tdec_e_rel"), "missing required exported symbol.*z52_tramp_tdec_e_rel"),
+                ("zero_sym", lambda d: d["symbols"].__setitem__("z52_is_armed", "0x0"), "invalid/unaligned"),
+                ("tampered_fw_sym", lambda d: d["symbols"].__setitem__("fw_save_settings", hex(FW_FUNCS["fw_save_settings"] + 4)), "tampered"),
+                *((f"loader_id={v!r}", lambda d, v=v: d.__setitem__("loader_id", v), ".") for v in ("0x0", "0x00000000", 0, None, True, "not-a-hex", 0x1_0000_0000)),
+                *((f"abi={v!r}", lambda d, v=v: d.__setitem__("abi_version", v), "ABI|abi_version") for v in (0, 1, 3, True, "2")),
+                *((f"target={v!r}", lambda d, v=v: d.__setitem__("target", v), "target mismatch") for v in ("z63", "z52_c110", "", 123)),
+                *((f"oob_sym={va:#x}", lambda d, va=va: d["symbols"].__setitem__("z52_is_armed", hex(va)), "outside resident loader cave") for va in (CAVE_CODE_START - 4, WL_LOAD_VA, 0x0A165F0000, 0xDEADBEE0)),
+                *(
+                    (f"{k}={v}", lambda d, k=k, v=v: d.__setitem__(k, v), f"{k} out of bounds")
+                    for k, v in (
+                        ("load_va", hex(WL_LOAD_VA + 0x1000)),
+                        ("code_max", "0x0"),
+                        ("code_max", hex(WL_CODE_MAX + 4)),
+                        ("data_va", hex(WL_DATA_VA + 0x1000)),
+                        ("data_max", "0x0"),
+                        ("data_max", hex(WL_DATA_MAX + 4)),
+                        ("state_ram_va", hex(STATE_RAM_VA + 0x1000)),
+                    )
+                ),
+            ]
+            for label, mutator, pattern in cases:
+                with self.subTest(case=label):
+                    self._assert_mutated_rejected(td, mutator, pattern)
+
+            # Reordered slots must fail BOTH verify_loader_manifest AND check_loader_reflash_needed
             doc_reord = _make_valid_v2_manifest_dict()
             slots = list(doc_reord["slots"])  # type: ignore[arg-type]
             slots[0], slots[1] = slots[1], slots[0]
@@ -756,91 +712,16 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertTrue(needed)
             self.assertIn("order mismatch", banner)
 
-            # 3. Duplicate slot
-            doc_dup = _make_valid_v2_manifest_dict()
-            slots = list(doc_dup["slots"])  # type: ignore[arg-type]
-            slots[-1] = slots[0]
-            doc_dup["slots"] = slots
-            p_dup = self._write_doc(td, doc_dup, "dup.json")
-            with self.assertRaisesRegex(ValueError, "duplicate hook slot"):
-                verify_loader_manifest(p_dup)
-
-            # 4. Unknown slot
-            doc_unk = _make_valid_v2_manifest_dict()
-            slots = [dict(s) for s in doc_unk["slots"]]  # type: ignore[union-attr]
-            slots[-1]["name"] = "totally_unknown_slot"
-            doc_unk["slots"] = slots
-            p_unk = self._write_doc(td, doc_unk, "unk.json")
-            with self.assertRaisesRegex(ValueError, "unknown hook slot"):
-                verify_loader_manifest(p_unk)
-
-    def test_reject_missing_zero_out_of_range_and_tampered_symbols(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            doc_miss = _make_valid_v2_manifest_dict()
-            del doc_miss["symbols"]["z52_fs_read_file"]  # type: ignore[index]
-            p_miss = self._write_doc(td, doc_miss, "miss_sym.json")
-            with self.assertRaisesRegex(ValueError, "missing required exported symbol.*z52_fs_read_file"):
-                verify_loader_manifest(p_miss)
-
-            doc_tramp = _make_valid_v2_manifest_dict()
-            del doc_tramp["symbols"]["z52_tramp_tdec_e_rel"]  # type: ignore[index]
-            p_tramp = self._write_doc(td, doc_tramp, "miss_tramp.json")
-            with self.assertRaisesRegex(ValueError, "missing required exported symbol.*z52_tramp_tdec_e_rel"):
-                verify_loader_manifest(p_tramp)
-
-            doc_zero = _make_valid_v2_manifest_dict()
-            doc_zero["symbols"]["z52_is_armed"] = "0x0"  # type: ignore[index]
-            p_zero = self._write_doc(td, doc_zero, "zero_sym.json")
-            with self.assertRaisesRegex(ValueError, "invalid/unaligned"):
-                verify_loader_manifest(p_zero)
-
-            for bad_va in (CAVE_CODE_START - 4, WL_LOAD_VA, 0x0A165F0000, 0xDEADBEE0):
-                doc_oob = _make_valid_v2_manifest_dict()
-                doc_oob["symbols"]["z52_is_armed"] = hex(bad_va)  # type: ignore[index]
-                p_oob = self._write_doc(td, doc_oob, "oob_sym.json")
-                with self.assertRaisesRegex(ValueError, "outside resident loader cave"):
-                    verify_loader_manifest(p_oob)
-
-            doc_fw = _make_valid_v2_manifest_dict()
-            doc_fw["symbols"]["fw_save_settings"] = hex(FW_FUNCS["fw_save_settings"] + 4)  # type: ignore[index]
-            p_fw = self._write_doc(td, doc_fw, "tampered_fw.json")
-            with self.assertRaisesRegex(ValueError, "tampered"):
-                verify_loader_manifest(p_fw)
-
-    def test_reject_out_of_bounds_load_addr_max_size_data_and_state_ram(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cases = [
-                ("load_va", hex(WL_LOAD_VA + 0x1000), "load_va/load_addr out of bounds"),
-                ("code_max", "0x0", "code_max/max_size out of bounds"),
-                ("code_max", hex(WL_CODE_MAX + 4), "code_max/max_size out of bounds"),
-                ("data_va", hex(WL_DATA_VA + 0x1000), "data_va out of bounds"),
-                ("data_max", "0x0", "data_max out of bounds"),
-                ("data_max", hex(WL_DATA_MAX + 4), "data_max out of bounds"),
-                ("state_ram_va", hex(STATE_RAM_VA + 0x1000), "state_ram_va out of bounds"),
-            ]
-            for key, bad_val, pattern in cases:
-                doc = _make_valid_v2_manifest_dict()
-                doc[key] = bad_val
-                p = self._write_doc(td, doc)
-                with self.assertRaisesRegex(ValueError, pattern, msg=f"Should reject {key}={bad_val}"):
-                    verify_loader_manifest(p)
-
+            # Tight code_max manifest rejects zero loader_id and oversized WL.PATCH
             doc_tight = _make_valid_v2_manifest_dict()
             doc_tight["code_max"] = "0x100"
-            p_tight = self._write_doc(td, doc_tight, "tight.json")
-            m_tight = verify_loader_manifest(p_tight)
-
-            raw_zero_id = pack_wl_patch(b"\xC0\x03\x5F\xD6" * 4, entry_va=WL_LOAD_VA, loader_id=0)
+            m_tight = verify_loader_manifest(self._write_doc(td, doc_tight, "tight.json"))
             with self.assertRaisesRegex(ValueError, "non-zero"):
-                verify_wl_patch_against_manifest(raw_zero_id, m_tight)
-
-            raw_too_big = pack_wl_patch(
-                b"\xC0\x03\x5F\xD6" * 64,
-                entry_va=WL_LOAD_VA,
-                loader_id=m_tight.loader_id,
-            )
+                verify_wl_patch_against_manifest(pack_wl_patch(_RET * 4, entry_va=WL_LOAD_VA, loader_id=0), m_tight)
             with self.assertRaisesRegex(ValueError, "exceeds"):
-                verify_wl_patch_against_manifest(raw_too_big, m_tight)
+                verify_wl_patch_against_manifest(
+                    pack_wl_patch(_RET * 64, entry_va=WL_LOAD_VA, loader_id=m_tight.loader_id), m_tight
+                )
 
     @unittest.skipUnless(
         STOCK_MAIN_BI.is_file() and shutil.which("clang"),
@@ -953,28 +834,49 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
 class TestLoaderV2UnicornExecution(unittest.TestCase):
     """Real AArch64 Unicorn execution tests for b_cond_skip (dynamic & static) and Loader v2 runtime."""
 
-    def _enable_fp(self, mu: object) -> None:
+    STACK_BASE = 0x0A16700000
+    STACK_TOP = 0x0A16708000
+
+    def _make_uc(self, blob: bytes, extra_maps: list[tuple[int, int]]) -> object:
+        mu = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
         # Enable FP/SIMD (CPACR_EL1.FPEN = 0b11) so q0..q8 instructions execute in EL1
         mu.reg_write(uc_arm64.UC_ARM64_REG_CPACR_EL1, 3 << 20)
+        mu.mem_map(CAVE_CODE_START, WL_LOAD_VA - CAVE_CODE_START)
+        mu.mem_write(CAVE_CODE_START, blob)
+        mu.mem_map(self.STACK_BASE, 0x10000)
+        for base, size in extra_maps:
+            mu.mem_map(base, size)
+        return mu
+
+    def _run_until(self, mu: object, start_va: int, targets: tuple[int, int]) -> int:
+        end_pc = [0]
+
+        def stop_hook(uc_inst: object, address: int, size: int, user_data: object) -> None:
+            if address in targets:
+                end_pc[0] = address
+                uc_inst.emu_stop()
+
+        h = mu.hook_add(unicorn.UC_HOOK_CODE, stop_hook, begin=0x40E70000, end=0x40E80000)
+        try:
+            mu.emu_start(start_va, 0x40E80000, count=2000)
+        finally:
+            mu.hook_del(h)
+        return end_pc[0]
 
     def _build_loader_test_blob(self, td_p: Path, extra_c: str, *, loader_id: int = 0xCAFE1234) -> tuple[bytes, dict[str, int]]:
         generate_loader_slots_header(td_p / "z52_loader_slots_gen.h")
         tramps_c = generate_loader_tramps_source(td_p / "z52_loader_tramps_gen.c")
         stubs_c = td_p / "stubs.c"
         stubs_c.write_text(
-            '#include "z52_loader.h"\n'
-            '#include "z52_fs.h"\n'
-            '#include "z52_persist.h"\n'
-            '#include "z52_osd.h"\n'
-            "/* Minimal pure-RO stubs for Unicorn execution */\n"
+            '#include "z52_loader.h"\n#include "z52_fs.h"\n#include "z52_persist.h"\n#include "z52_osd.h"\n'
             "int z52_fs_is_mounted(void) { return 1; }\n"
-            "int32_t z52_fs_mkdir(const char *p, char d) { (void)p; (void)d; return 0; }\n"
-            "int32_t z52_fs_write_file(const char *p, const void *s, uint32_t l, char d) { (void)p; (void)s; (void)l; (void)d; return 0; }\n"
-            "void z52_fs_dcache_clean(const void *b, uint32_t l) { (void)b; (void)l; }\n"
-            "void z52_fs_dcache_inv(void *b, uint32_t l) { (void)b; (void)l; }\n"
-            "uint32_t z52_persist_get_field(uint32_t s, uint32_t m, uint32_t d) { (void)s; (void)m; return d; }\n"
-            "void z52_persist_set_field(uint32_t s, uint32_t m, uint32_t v) { (void)s; (void)m; (void)v; }\n"
-            "int z52_osd_acquire(z52_osd_surface_t *o, uint32_t w, uint32_t h) { (void)o; (void)w; (void)h; return 0; }\n"
+            "int32_t z52_fs_mkdir(const char *p, char d) { (void)p;(void)d; return 0; }\n"
+            "int32_t z52_fs_write_file(const char *p, const void *s, uint32_t l, char d) { (void)p;(void)s;(void)l;(void)d; return 0; }\n"
+            "void z52_fs_dcache_clean(const void *b, uint32_t l) { (void)b;(void)l; }\n"
+            "void z52_fs_dcache_inv(void *b, uint32_t l) { (void)b;(void)l; }\n"
+            "uint32_t z52_persist_get_field(uint32_t s, uint32_t m, uint32_t d) { (void)s;(void)m; return d; }\n"
+            "void z52_persist_set_field(uint32_t s, uint32_t m, uint32_t v) { (void)s;(void)m;(void)v; }\n"
+            "int z52_osd_acquire(z52_osd_surface_t *o, uint32_t w, uint32_t h) { (void)o;(void)w;(void)h; return 0; }\n"
             "void z52_osd_fill_box(const z52_osd_surface_t *s, uint32_t x, uint32_t y, uint32_t w, uint32_t h, z52_yuva_t f, z52_yuva_t b) { (void)s;(void)x;(void)y;(void)w;(void)h;(void)f;(void)b; }\n"
             "void z52_osd_clear_rect(const z52_osd_surface_t *s, uint32_t x, uint32_t y, uint32_t w, uint32_t h) { (void)s;(void)x;(void)y;(void)w;(void)h; }\n"
             "void z52_osd_draw_text_2x(const z52_osd_surface_t *s, uint32_t x, uint32_t y, const char *t, z52_yuva_t c) { (void)s;(void)x;(void)y;(void)t;(void)c; }\n"
@@ -992,247 +894,131 @@ class TestLoaderV2UnicornExecution(unittest.TestCase):
         return blob, syms
 
     def test_unicorn_dynamic_b_cond_skip_p1_p5_all_paths_and_reg_nzcv_preservation(self) -> None:
-        # Scratch state page in Unicorn at 0x0A16600000 for subscriber observation & control
-        test_ram = 0x0A16600000
-        # Scratch R struct at 0x0A16601000 with [R + 0x6c0] = 0xDEADBEEF12345678
-        fake_r = 0x0A16601000
-        expected_e = 0xDEADBEEF12345678
-
+        test_ram, fake_r, expected_e = 0x0A16600000, 0x0A16601000, 0xDEADBEEF12345678
         extra_c = f"""
         int z52_fs_exists(const char *p) {{ (void)p; return 0; }}
         int32_t z52_fs_read_file(const char *p, void *d, uint32_t m, uint32_t *o, char *dr) {{
             (void)p;(void)d;(void)m;(void)o;(void)dr; return -1;
         }}
-        /* Control block at {test_ram:#x}:
-         *  +0x00: u64 want_skip (0 or 1)
-         *  +0x08: u64 cb1_hits
-         *  +0x10: u64 cb2_hits
-         *  +0x18: u64 seen_reg_ptr (x23 for P1, x19 for P5)
-         *  +0x20: u64 seen_nzcv
-         *  +0x28: u64 order_log (shift-in 1 then 2)
-         */
         void test_cb1_p1(uint64_t *regs) {{
             volatile uint64_t *t = (volatile uint64_t *)(uintptr_t){test_ram:#x}ULL;
-            t[1]++;
-            t[3] = regs[23];
-            t[4] = regs[29];
-            t[5] = (t[5] << 4) | 1ULL;
+            t[1]++; t[3] = regs[23]; t[4] = regs[29]; t[5] = (t[5] << 4) | 1ULL;
         }}
         void test_cb2_p1(uint64_t *regs) {{
             volatile uint64_t *t = (volatile uint64_t *)(uintptr_t){test_ram:#x}ULL;
-            t[2]++;
-            t[5] = (t[5] << 4) | 2ULL;
+            t[2]++; t[5] = (t[5] << 4) | 2ULL;
             if (t[0] != 0ULL) regs[Z52_COND_SKIP_REG_IDX] = 1ULL;
         }}
         void test_cb_p5(uint64_t *regs) {{
             volatile uint64_t *t = (volatile uint64_t *)(uintptr_t){test_ram:#x}ULL;
-            t[1]++;
-            t[3] = regs[19];
-            t[4] = regs[29];
+            t[1]++; t[3] = regs[19]; t[4] = regs[29];
             if (t[0] != 0ULL) regs[Z52_COND_SKIP_REG_IDX] = 1ULL;
         }}
         """
         with tempfile.TemporaryDirectory() as td:
             blob, syms = self._build_loader_test_blob(Path(td), extra_c)
 
-        mu = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
-        self._enable_fp(mu)
-        # Map loader cave (0x408D4000..0x40900000), ROM stop targets (0x40E70000..0x40E80000),
-        # loader RAM (0x0A165FF000..0x0A16604000), and stack (0x0A16700000..0x0A16710000)
-        mu.mem_map(CAVE_CODE_START, 0x30000)
-        mu.mem_write(CAVE_CODE_START, blob)
-        mu.mem_map(0x40E70000, 0x10000)
-        mu.mem_map(LOADER_RAM_VA, 0x10000)
-        stack_base = 0x0A16700000
-        stack_top = stack_base + 0x8000
-        mu.mem_map(stack_base, 0x10000)
-
-        # Write fake E pointer at [fake_r + 0x6c0]
+        mu = self._make_uc(blob, [(0x40E70000, 0x10000), (LOADER_RAM_VA, 0x10000)])
         mu.mem_write(fake_r + 0x6C0, struct.pack("<Q", expected_e))
-
-        gpr_ids = [getattr(uc_arm64, f"UC_ARM64_REG_X{i}") for i in range(29)] + [
-            uc_arm64.UC_ARM64_REG_X29,
-            uc_arm64.UC_ARM64_REG_X30,
-        ]
+        gpr_ids = [getattr(uc_arm64, f"UC_ARM64_REG_X{i}") for i in range(31)]
         q_ids = [getattr(uc_arm64, f"UC_ARM64_REG_Q{i}") for i in range(9)]
+        init_x0 = 0x1000_0000_0000_0000
+        init_nzcv = 0xB0000000  # N=1, Z=0, C=1, V=1
 
         def run_case(
-            tramp_va: int,
-            ft_va: int,
-            skip_va: int,
-            base_reg_idx: int,
-            loaded: int,
-            cbs: list[int],
-            want_skip: int,
+            tramp_va: int, ft_va: int, skip_va: int, base_reg_idx: int,
+            loaded: int, cbs: list[int], want_skip: int,
         ) -> tuple[int, int]:
-            # Reset loader RAM + test RAM
             mu.mem_write(LOADER_RAM_VA, bytes(0x1000))
-            mu.mem_write(test_ram, bytes(0x100))
-            mu.mem_write(test_ram, struct.pack("<Q", want_skip))
-            # Initialize loader state header (magic="Z52D", abi=2, loaded=loaded)
-            mu.mem_write(LOADER_RAM_VA + 0x00, struct.pack("<III", 0x5A353244, 2, loaded))
+            mu.mem_write(test_ram, struct.pack("<Q", want_skip) + bytes(0xF8))
+            mu.mem_write(LOADER_RAM_VA, struct.pack("<III", 0x5A353244, 2, loaded))
             slot_id = 30 if base_reg_idx == 23 else 31
-            # Populate hooks[slot_id][0][0..len(cbs)-1] and hook_counts[slot_id][0]
-            hooks_off = 0x0C0 + slot_id * 2 * 3 * 8
             for idx, cb_va in enumerate(cbs):
-                mu.mem_write(LOADER_RAM_VA + hooks_off + idx * 8, struct.pack("<Q", cb_va))
+                mu.mem_write(LOADER_RAM_VA + 0x0C0 + slot_id * 48 + idx * 8, struct.pack("<Q", cb_va))
             mu.mem_write(LOADER_RAM_VA + 0xCC0 + slot_id * 2, bytes([len(cbs)]))
 
-            # Seed deterministic values in ALL x0..x30, q0..q8, SP, and NZCV (N=1, Z=0, C=1, V=1 -> 0xB0000000)
-            init_gprs: dict[int, int] = {}
-            for i in range(31):
-                val = 0x1000_0000_0000_0000 + i * 0x1111_2222_3333
-                if i == base_reg_idx:
-                    val = fake_r
-                init_gprs[i] = val
+            init_gprs = {
+                i: (fake_r if i == base_reg_idx else init_x0 + i * 0x1111_2222_3333)
+                for i in range(31)
+            }
+            for i, val in init_gprs.items():
                 mu.reg_write(gpr_ids[i], val)
-            init_qs: dict[int, int] = {}
-            for i in range(9):
-                qval = (0xA0 + i) | ((0xB0 + i) << 64)
-                init_qs[i] = qval
+            init_qs = {i: (0xA0 + i) | ((0xB0 + i) << 64) for i in range(9)}
+            for i, qval in init_qs.items():
                 mu.reg_write(q_ids[i], qval)
-            mu.reg_write(uc_arm64.UC_ARM64_REG_SP, stack_top)
-            init_nzcv = 0xB0000000  # N=1, Z=0, C=1, V=1
+            mu.reg_write(uc_arm64.UC_ARM64_REG_SP, self.STACK_TOP)
             mu.reg_write(uc_arm64.UC_ARM64_REG_NZCV, init_nzcv)
 
-            # Stop as soon as PC hits either ft_va or skip_va
-            end_pc = [0]
-
-            def stop_hook(uc_inst: object, address: int, size: int, user_data: object) -> None:
-                if address in (ft_va, skip_va):
-                    end_pc[0] = address
-                    uc_inst.emu_stop()
-
-            h = mu.hook_add(unicorn.UC_HOOK_CODE, stop_hook, begin=0x40E70000, end=0x40E80000)
-            try:
-                mu.emu_start(tramp_va, 0x40E80000, count=2000)
-            finally:
-                mu.hook_del(h)
-
-            # Verify SP, NZCV, q0..q8, and all GPRs x1..x30 are 100% preserved!
-            self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_SP), stack_top)
+            pc = self._run_until(mu, tramp_va, (ft_va, skip_va))
+            self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_SP), self.STACK_TOP)
             self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_NZCV) & 0xF0000000, init_nzcv)
             for i in range(1, 31):
                 self.assertEqual(mu.reg_read(gpr_ids[i]), init_gprs[i], f"x{i} clobbered!")
             for i in range(9):
                 self.assertEqual(mu.reg_read(q_ids[i]), init_qs[i], f"q{i} clobbered!")
-            return end_pc[0], mu.reg_read(uc_arm64.UC_ARM64_REG_X0)
+            return pc, mu.reg_read(uc_arm64.UC_ARM64_REG_X0)
 
-        p1_tramp = syms["z52_tramp_tdec_e_rel"]
-        p1_ft, p1_sk = 0x40E765E0, 0x40E765E8
-        # Case 1: P1 loaded=0 fast passthrough -> executes orig_insn (loads E into x0) & lands at fallthrough_va
-        pc, x0 = run_case(p1_tramp, p1_ft, p1_sk, 23, loaded=0, cbs=[syms["test_cb1_p1"]], want_skip=1)
-        self.assertEqual(pc, p1_ft)
-        self.assertEqual(x0, expected_e)
-        self.assertEqual(struct.unpack("<Q", mu.mem_read(test_ram + 8, 8))[0], 0)
-
-        # Case 2: P1 loaded=1, before_count=0 fast passthrough
-        pc, x0 = run_case(p1_tramp, p1_ft, p1_sk, 23, loaded=1, cbs=[], want_skip=1)
-        self.assertEqual(pc, p1_ft)
-        self.assertEqual(x0, expected_e)
-
-        # Case 3: P1 loaded=1, 2 subscribers, skip=0 -> runs cb1 then cb2, executes orig_insn, lands at fallthrough_va
-        pc, x0 = run_case(p1_tramp, p1_ft, p1_sk, 23, loaded=1, cbs=[syms["test_cb1_p1"], syms["test_cb2_p1"]], want_skip=0)
-        self.assertEqual(pc, p1_ft)
-        self.assertEqual(x0, expected_e)
-        _, h1, h2, seen_r, seen_nzcv, order = struct.unpack("<6Q", mu.mem_read(test_ram, 48))
-        self.assertEqual((h1, h2, seen_r, seen_nzcv & 0xF0000000, order), (1, 1, fake_r, 0xB0000000, 0x12))
-
-        # Case 4: P1 loaded=1, 2 subscribers, skip=1 -> runs cb1 then cb2, SKIPS orig_insn (x0 untouched!), lands at skip_va
-        pc, x0 = run_case(p1_tramp, p1_ft, p1_sk, 23, loaded=1, cbs=[syms["test_cb1_p1"], syms["test_cb2_p1"]], want_skip=1)
-        self.assertEqual(pc, p1_sk)
-        self.assertEqual(x0, 0x1000_0000_0000_0000)  # original x0 untouched since ldr was skipped!
-
-        # Case 5 & 6: P5 (frame_dtor_e, slot 31, base x19) skip=0 and skip=1
-        p5_tramp = syms["z52_tramp_frame_dtor_e"]
-        p5_ft, p5_sk = 0x40E719F4, 0x40E71A00
-        pc, x0 = run_case(p5_tramp, p5_ft, p5_sk, 19, loaded=1, cbs=[syms["test_cb_p5"]], want_skip=0)
-        self.assertEqual(pc, p5_ft)
-        self.assertEqual(x0, expected_e)
-        pc, x0 = run_case(p5_tramp, p5_ft, p5_sk, 19, loaded=1, cbs=[syms["test_cb_p5"]], want_skip=1)
-        self.assertEqual(pc, p5_sk)
-        self.assertEqual(x0, 0x1000_0000_0000_0000)
+        p1, p5 = syms["z52_tramp_tdec_e_rel"], syms["z52_tramp_frame_dtor_e"]
+        p1_cbs = [syms["test_cb1_p1"], syms["test_cb2_p1"]]
+        cases = [
+            ("p1_loaded0", p1, 0x40E765E0, 0x40E765E8, 23, 0, [syms["test_cb1_p1"]], 1, 0x40E765E0, expected_e, (0, 0)),
+            ("p1_no_subs", p1, 0x40E765E0, 0x40E765E8, 23, 1, [], 1, 0x40E765E0, expected_e, None),
+            ("p1_2subs_ft", p1, 0x40E765E0, 0x40E765E8, 23, 1, p1_cbs, 0, 0x40E765E0, expected_e, (1, 1)),
+            ("p1_2subs_skip", p1, 0x40E765E0, 0x40E765E8, 23, 1, p1_cbs, 1, 0x40E765E8, init_x0, (1, 1)),
+            ("p5_ft", p5, 0x40E719F4, 0x40E71A00, 19, 1, [syms["test_cb_p5"]], 0, 0x40E719F4, expected_e, None),
+            ("p5_skip", p5, 0x40E719F4, 0x40E71A00, 19, 1, [syms["test_cb_p5"]], 1, 0x40E71A00, init_x0, None),
+        ]
+        for label, tramp, ft, sk, breg, loaded, cbs, want_skip, exp_pc, exp_x0, exp_hits in cases:
+            with self.subTest(case=label):
+                pc, x0 = run_case(tramp, ft, sk, breg, loaded, cbs, want_skip)
+                self.assertEqual((pc, x0), (exp_pc, exp_x0))
+                if exp_hits is not None:
+                    _, h1, h2, seen_r, seen_nzcv, order = struct.unpack("<6Q", mu.mem_read(test_ram, 48))
+                    self.assertEqual((h1, h2), exp_hits)
+                    if exp_hits == (1, 1):
+                        self.assertEqual((seen_r, seen_nzcv & 0xF0000000, order), (fake_r, init_nzcv, 0x12))
 
     def test_unicorn_static_b_cond_skip_both_paths_and_reg_nzcv_preservation(self) -> None:
-        test_ram = 0x0A16600000
-        fake_r = 0x0A16601000
-        expected_e = 0xCAFEBABE87654321
+        test_ram, fake_r, expected_e = 0x0A16600000, 0x0A16601000, 0xCAFEBABE87654321
         specs = [
             HookSpec(0x40E765DC, 0x40E765E0, "static_cb", stage="before", kind="b_cond_skip",
                      skip_va=0x40E765E8, orig_insn=0xF94362E0),
         ]
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
-            hooks_c = td_p / "z52_hooks.c"
-            recs = generate_hooks_source(specs, hooks_c)
-            rec = recs[0]
-            cb_c = td_p / "cb.c"
+            hooks_c, cb_c = td_p / "z52_hooks.c", td_p / "cb.c"
+            rec = generate_hooks_source(specs, hooks_c)[0]
             cb_c.write_text(
-                f"#include <stdint.h>\n"
-                f"void static_cb(uint64_t *regs) {{\n"
+                f"#include <stdint.h>\nvoid static_cb(uint64_t *regs) {{\n"
                 f"    volatile uint64_t *t = (volatile uint64_t *)(uintptr_t){test_ram:#x}ULL;\n"
-                f"    t[1] = regs[23];\n"
-                f"    if (t[0] != 0ULL) regs[30] = 1ULL;\n"
-                f"}}\n",
+                f"    t[1] = regs[23]; if (t[0] != 0ULL) regs[30] = 1ULL;\n}}\n",
                 encoding="utf-8",
             )
             blob, syms, _ = compile_and_link(
-                [hooks_c, cb_c],
-                CAVE_CODE_START,
-                WL_LOAD_VA,
+                [hooks_c, cb_c], CAVE_CODE_START, WL_LOAD_VA,
                 external_symbols={rec["orig_sym"]: rec["orig_callee"], rec["skip_sym"]: rec["skip_va"]},
             )
 
-        mu = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
-        self._enable_fp(mu)
-        mu.mem_map(CAVE_CODE_START, 0x20000)
-        mu.mem_write(CAVE_CODE_START, blob)
-        mu.mem_map(0x40E70000, 0x10000)
-        mu.mem_map(test_ram, 0x10000)
-        stack_base = 0x0A16700000
-        mu.mem_map(stack_base, 0x10000)
+        mu = self._make_uc(blob, [(0x40E70000, 0x10000), (test_ram, 0x10000)])
         mu.mem_write(fake_r + 0x6C0, struct.pack("<Q", expected_e))
-
-        for want_skip, exp_pc, exp_x0 in (
-            (0, 0x40E765E0, expected_e),
-            (1, 0x40E765E8, 0x123456789ABCDEF0),
-        ):
-            mu.mem_write(test_ram, struct.pack("<QQ", want_skip, 0))
-            mu.reg_write(uc_arm64.UC_ARM64_REG_SP, stack_base + 0x8000)
-            mu.reg_write(uc_arm64.UC_ARM64_REG_X0, 0x123456789ABCDEF0)
-            mu.reg_write(uc_arm64.UC_ARM64_REG_X23, fake_r)
-            mu.reg_write(uc_arm64.UC_ARM64_REG_NZCV, 0x50000000)  # N=0, Z=1, C=0, V=1
-            end_pc = [0]
-
-            def stop_cb(u: object, addr: int, sz: int, ud: object) -> None:
-                if addr in (0x40E765E0, 0x40E765E8):
-                    end_pc[0] = addr
-                    u.emu_stop()
-
-            h = mu.hook_add(unicorn.UC_HOOK_CODE, stop_cb, begin=0x40E70000, end=0x40E80000)
-            try:
-                mu.emu_start(syms[rec["trampoline_sym"]], 0x40E80000, count=2000)
-            finally:
-                mu.hook_del(h)
-
-            self.assertEqual(end_pc[0], exp_pc)
-            self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_X0), exp_x0)
-            self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_X23), fake_r)
-            self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_NZCV) & 0xF0000000, 0x50000000)
-            self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_SP), stack_base + 0x8000)
-            self.assertEqual(struct.unpack("<Q", mu.mem_read(test_ram + 8, 8))[0], fake_r)
+        for want_skip, exp_pc, exp_x0 in ((0, 0x40E765E0, expected_e), (1, 0x40E765E8, 0x123456789ABCDEF0)):
+            with self.subTest(want_skip=want_skip):
+                mu.mem_write(test_ram, struct.pack("<QQ", want_skip, 0))
+                mu.reg_write(uc_arm64.UC_ARM64_REG_SP, self.STACK_TOP)
+                mu.reg_write(uc_arm64.UC_ARM64_REG_X0, 0x123456789ABCDEF0)
+                mu.reg_write(uc_arm64.UC_ARM64_REG_X23, fake_r)
+                mu.reg_write(uc_arm64.UC_ARM64_REG_NZCV, 0x50000000)
+                pc = self._run_until(mu, syms[rec["trampoline_sym"]], (0x40E765E0, 0x40E765E8))
+                self.assertEqual((pc, mu.reg_read(uc_arm64.UC_ARM64_REG_X0)), (exp_pc, exp_x0))
+                self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_X23), fake_r)
+                self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_NZCV) & 0xF0000000, 0x50000000)
+                self.assertEqual(mu.reg_read(uc_arm64.UC_ARM64_REG_SP), self.STACK_TOP)
+                self.assertEqual(struct.unpack("<Q", mu.mem_read(test_ram + 8, 8))[0], fake_r)
 
     def test_unicorn_register_hook_sparse_holes_before_only_and_init_rollback(self) -> None:
-        # Mock SD file buffer at 0x0A16602000; size at 0x0A16601000
-        mock_sz_va = 0x0A16601000
-        mock_buf_va = 0x0A16602000
-        loader_id = 0xCAFE1234
-
+        mock_sz_va, mock_buf_va, loader_id = 0x0A16601000, 0x0A16602000, 0xCAFE1234
         extra_c = f"""
-        int z52_fs_exists(const char *p) {{
-            if (p[4] == 'W' && p[5] == 'L' && p[6] == '.' && p[7] == 'P') return 1;
-            return 0;
-        }}
+        int z52_fs_exists(const char *p) {{ return p[4]=='W' && p[5]=='L' && p[6]=='.' && p[7]=='P'; }}
         int32_t z52_fs_read_file(const char *p, void *dst, uint32_t max_len, uint32_t *out_len, char *out_drive) {{
             (void)p;
             uint32_t n = *(volatile uint32_t *)(uintptr_t){mock_sz_va:#x}ULL;
@@ -1249,32 +1035,20 @@ class TestLoaderV2UnicornExecution(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             blob, syms = self._build_loader_test_blob(Path(td), extra_c, loader_id=loader_id)
 
-        mu = unicorn.Uc(unicorn.UC_ARCH_ARM64, unicorn.UC_MODE_ARM)
-        self._enable_fp(mu)
-        mu.mem_map(CAVE_CODE_START, WL_LOAD_VA - CAVE_CODE_START)
-        mu.mem_write(CAVE_CODE_START, blob)
-        # Dual-view WL.PATCH memory: both VA_EXEC (0x40900000) and VA_RW (0x0A16300000) mapped!
-        mu.mem_map(WL_LOAD_VA, 0x10000)
-        mu.mem_map(WL_LOAD_VA + 0x09D5A00000, 0x10000)
-        mu.mem_map(WL_DATA_VA, 0x10000)
-        mu.mem_map(STATE_RAM_VA, 0x10000)
-        mu.mem_map(0x0A16600000, 0x10000)
-        stack_base = 0x0A16700000
-        mu.mem_map(stack_base, 0x10000)
-        # Keep VA_EXEC mirrored with VA_RW on writes to VA_RW (emulating dual-view alias)
         rw_base = WL_LOAD_VA + 0x09D5A00000
+        mu = self._make_uc(
+            blob,
+            [(WL_LOAD_VA, 0x10000), (rw_base, 0x10000), (WL_DATA_VA, 0x10000), (STATE_RAM_VA, 0x10000), (0x0A16600000, 0x10000)],
+        )
 
         def mirror_rw(uc_inst: object, access: int, addr: int, size: int, val: int, ud: object) -> None:
-            exec_addr = addr - 0x09D5A00000
-            mask = (1 << (size * 8)) - 1
-            uc_inst.mem_write(exec_addr, (val & mask).to_bytes(size, "little"))
+            uc_inst.mem_write(addr - 0x09D5A00000, (val & ((1 << (size * 8)) - 1)).to_bytes(size, "little"))
 
         mu.hook_add(unicorn.UC_HOOK_MEM_WRITE, mirror_rw, begin=rw_base, end=rw_base + 0x10000)
-
         sentinel_lr = WL_LOAD_VA - 0x10
 
         def call_fn(fn_va: int, *args: int) -> int:
-            mu.reg_write(uc_arm64.UC_ARM64_REG_SP, stack_base + 0x8000)
+            mu.reg_write(uc_arm64.UC_ARM64_REG_SP, self.STACK_TOP)
             mu.reg_write(uc_arm64.UC_ARM64_REG_X30, sentinel_lr)
             for idx, a in enumerate(args):
                 mu.reg_write(getattr(uc_arm64, f"UC_ARM64_REG_X{idx}"), a)
@@ -1282,79 +1056,58 @@ class TestLoaderV2UnicornExecution(unittest.TestCase):
             val = mu.reg_read(uc_arm64.UC_ARM64_REG_X0) & 0xFFFFFFFF
             return val - 0x100000000 if val >= 0x80000000 else val
 
-        # 1. Test z52_loader_register_hook sparse ID, slot 62/63/64, before-only, and >3 subs enforcement
+        # 1. z52_loader_register_hook: slot 62, sparse holes (incl. 63), OOB 64/999, before-only, >3 subs
         mu.mem_write(LOADER_RAM_VA, bytes(0x1000))
-        reg_fn = syms["z52_loader_register_hook"]
-        cb = syms["dummy_cb"]
-        # Valid slot 62 (settings_save) before & after -> OK (0)
-        self.assertEqual(call_fn(reg_fn, 62, 0, cb), 0)
-        self.assertEqual(call_fn(reg_fn, 62, 1, cb), 0)
-        # Unassigned sparse holes (3, 4, 29, 37, 63) -> REJECTED (-1)
-        for hole in (3, 4, 29, 37, 63):
-            self.assertEqual(call_fn(reg_fn, hole, 0, cb), -1, f"Hole slot {hole} must be rejected")
-        # OOB slot 64 & 999 -> REJECTED (-1)
-        self.assertEqual(call_fn(reg_fn, 64, 0, cb), -1)
-        self.assertEqual(call_fn(reg_fn, 999, 0, cb), -1)
-        # stage=after on b_tail_regs (26) and b_cond_skip (30, 31) -> REJECTED (-1), stage=before -> OK (0)
-        for bo_slot in (26, 30, 31):
-            self.assertEqual(call_fn(reg_fn, bo_slot, 1, cb), -1, f"after on before-only slot {bo_slot} must fail")
-            self.assertEqual(call_fn(reg_fn, bo_slot, 0, cb), 0, f"before on slot {bo_slot} must succeed")
-        # >3 subscribers on slot 0 stage 0 -> 4th rejected (-1)
-        self.assertEqual(call_fn(reg_fn, 0, 0, cb), 0)
-        self.assertEqual(call_fn(reg_fn, 0, 0, cb), 0)
-        self.assertEqual(call_fn(reg_fn, 0, 0, cb), 0)
-        self.assertEqual(call_fn(reg_fn, 0, 0, cb), -1)
+        reg_fn, cb = syms["z52_loader_register_hook"], syms["dummy_cb"]
+        reg_cases = [
+            (62, 0, 0), (62, 1, 0),
+            *((hole, 0, -1) for hole in (3, 4, 29, 37, 63)),
+            (64, 0, -1), (999, 0, -1),
+            *((s, 1, -1) for s in (26, 30, 31)),
+            *((s, 0, 0) for s in (26, 30, 31)),
+            (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, -1),
+        ]
+        for slot_id, stage, expected_rc in reg_cases:
+            with self.subTest(slot_id=slot_id, stage=stage):
+                self.assertEqual(call_fn(reg_fn, slot_id, stage, cb), expected_rc)
 
-        # 2. Test z52_loader_try_load strict ABI v1 rejection, loader_id==0 rejection, wrong loader_id rejection
+        # 2. z52_loader_try_load: strict ABI v1, zero loader_id, wrong loader_id rejection
         try_load = syms["z52_loader_try_load"]
-        ret_code = b"\x00\x00\x80\x52\xC0\x03\x5F\xD6"  # mov w0, #0; ret
+        ret_code = b"\x00\x00\x80\x52" + _RET  # mov w0, #0; ret
 
         def run_try_load(raw_patch: bytes) -> tuple[int, int, int, int]:
             mu.mem_write(LOADER_RAM_VA, bytes(0x1000))
             mu.mem_write(mock_sz_va, struct.pack("<I", len(raw_patch)))
             mu.mem_write(mock_buf_va, raw_patch)
             st = call_fn(try_load)
-            loaded, tick_cnt, hook_cnt = struct.unpack("<I", mu.mem_read(LOADER_RAM_VA + 0x08, 4))[0], \
-                struct.unpack("<I", mu.mem_read(LOADER_RAM_VA + 0x1C, 4))[0], \
-                struct.unpack("<I", mu.mem_read(LOADER_RAM_VA + 0x20, 4))[0]
-            return st, loaded, tick_cnt, hook_cnt
+            hdr_words = struct.unpack("<9I", mu.mem_read(LOADER_RAM_VA, 36))
+            return st, hdr_words[2], hdr_words[7], hdr_words[8]
 
-        # v1 patch rejected with Z52_LOADER_ST_BAD_ABI (0x05)
-        st, loaded, _, _ = run_try_load(pack_wl_patch(ret_code, entry_va=WL_LOAD_VA, abi_version=1, loader_id=loader_id))
-        self.assertEqual((st, loaded), (0x05, 0))
-        # v2 patch with loader_id=0 rejected with Z52_LOADER_ST_BAD_ID (0x06)
-        st, loaded, _, _ = run_try_load(pack_wl_patch(ret_code, entry_va=WL_LOAD_VA, abi_version=2, loader_id=0))
-        self.assertEqual((st, loaded), (0x06, 0))
-        # v2 patch with wrong loader_id rejected with Z52_LOADER_ST_BAD_ID (0x06)
-        st, loaded, _, _ = run_try_load(pack_wl_patch(ret_code, entry_va=WL_LOAD_VA, abi_version=2, loader_id=0xDEADBEEF))
-        self.assertEqual((st, loaded), (0x06, 0))
+        for label, abi, lid, exp_st in (
+            ("abi_v1", 1, loader_id, 0x05),
+            ("zero_id", 2, 0, 0x06),
+            ("wrong_id", 2, 0xDEADBEEF, 0x06),
+        ):
+            with self.subTest(try_load_case=label):
+                st, loaded, _, _ = run_try_load(pack_wl_patch(ret_code, entry_va=WL_LOAD_VA, abi_version=abi, loader_id=lid))
+                self.assertEqual((st, loaded), (exp_st, 0))
 
-        # 3. Test init-failure atomic rollback: compile a real WL.PATCH that registers 1 tick + 2 hooks then returns -9!
+        # 3. Init-failure atomic rollback: compiled WL.PATCH registers 1 tick + 2 hooks then returns -9
         with tempfile.TemporaryDirectory() as td:
             fail_c = Path(td) / "fail_init.c"
             fail_c.write_text(
                 '#include "z52_loader_api.h"\n'
-                "static void t_fn(void) {}\n"
-                "static void h_fn(uint64_t *r) { (void)r; }\n"
+                "static void t_fn(void) {}\nstatic void h_fn(uint64_t *r) { (void)r; }\n"
                 '__attribute__((section(".text.entry")))\n'
                 "int wl_patch_init(const z52_loader_api_t *api) {\n"
                 "    if (api->register_tick(t_fn) != 0) return -1;\n"
                 "    if (api->register_hook(0u, 0u, h_fn) != 0) return -2;\n"
                 "    if (api->register_hook(62u, 0u, h_fn) != 0) return -3;\n"
-                "    return -9;\n"
-                "}\n",
+                "    return -9;\n}\n",
                 encoding="utf-8",
             )
-            fail_patch, _, _ = build_wl_patch(
-                [fail_c],
-                include_dirs=[RUNTIME_DIR, FW_DIR],
-                loader_id=loader_id,
-            )
-        st, loaded, tick_cnt, hook_cnt = run_try_load(fail_patch)
-        self.assertEqual(st, 0x0E)  # Z52_LOADER_ST_INIT_FAIL
-        self.assertEqual(loaded, 0)
-        self.assertEqual(tick_cnt, 0)
-        self.assertEqual(hook_cnt, 0)
+            fail_patch, _, _ = build_wl_patch([fail_c], include_dirs=[RUNTIME_DIR, FW_DIR], loader_id=loader_id)
+        self.assertEqual(run_try_load(fail_patch), (0x0E, 0, 0, 0))
         self.assertEqual(mu.mem_read(LOADER_RAM_VA + 0xCC0, 1)[0], 0)
         self.assertEqual(mu.mem_read(LOADER_RAM_VA + 0xCC0 + 62 * 2, 1)[0], 0)
 

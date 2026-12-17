@@ -1,7 +1,6 @@
 """Comprehensive regression tests for Loader boundary, persistence, N-RAW safe save, and module isolation."""
 from __future__ import annotations
 
-import hashlib
 import json
 import shutil
 import subprocess
@@ -9,11 +8,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from features import ALL_FEATURES, PRESETS, resolve_features
+from features import PRESETS, resolve_features
 from firmware.z52_c120.symbols import CAVE_CODE_START, FW_FUNCS, STATE_RAM_VA
 from z52patch import PatchBuilder
 from z52patch.builder import RamAllocator
-from z52patch.linker import _parse_elf, compile_and_link
+from z52patch.linker import compile_and_link
 from z52patch.wl_patch import (
     LOADER_ABI_VERSION,
     LOADER_BEFORE_ONLY_MASK,
@@ -31,7 +30,6 @@ from z52patch.wl_patch import (
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE_LOADER_DIR = ROOT / "build" / "nraw-safe" / "loader"
 BASELINE_LOADER_MANIFEST = BASELINE_LOADER_DIR / "loader_manifest.json"
-BASELINE_LOADER_BI = BASELINE_LOADER_DIR / "eg2270_loader.bi"
 STOCK_MAIN_BI = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
 
 

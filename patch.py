@@ -31,7 +31,12 @@ from firmware.z52_c120.symbols import (  # noqa: E402
     LOADER_BOUNDARY_VA,
 )
 from z52patch import PatchBuilder  # noqa: E402
-from z52patch.builder import BuildContext, CaveAllocator, RamAllocator  # noqa: E402
+from z52patch.builder import (  # noqa: E402
+    BuildContext,
+    CaveAllocator,
+    RamAllocator,
+    write_ram_slots_header,
+)
 from z52patch.image import branch, movk, movz  # noqa: E402
 from z52patch.linker import compile_and_link  # noqa: E402
 from z52patch.menu_gen import (  # noqa: E402
@@ -69,6 +74,15 @@ RUNTIME_DIR = ROOT / "runtime"
 FW_DIR = ROOT / "firmware" / "z52_c120"
 DEFAULT_LOADER_DIR = ROOT / "build" / "loader"
 DEFAULT_SD_DIR = ROOT / "build" / "sd_card"
+
+
+def _collect_requested_features(args: argparse.Namespace, default_preset: str) -> list[str]:
+    requested: list[str] = []
+    if args.preset:
+        requested.extend(PRESETS[args.preset])
+    if args.features:
+        requested.extend(tok.strip() for tok in args.features.split(",") if tok.strip())
+    return requested or list(PRESETS[default_preset])
 
 
 def cmd_list() -> None:
@@ -292,13 +306,7 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
     loader_manifest_path = args.loader_manifest
     out_dir = args.out_dir or DEFAULT_SD_DIR
 
-    requested: list[str] = []
-    if args.preset:
-        requested.extend(PRESETS[args.preset])
-    if args.features:
-        requested.extend(tok.strip() for tok in args.features.split(",") if tok.strip())
-    if not requested:
-        requested = list(PRESETS["full"])
+    requested = _collect_requested_features(args, "full")
 
     resolved = resolve_features(requested)
     # Keep C-based dynamic features (gate lives in resident loader; ui_zh is flash .rodata)
@@ -337,20 +345,7 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
         for feat in resolved:
             if feat.ram_bytes > 0:
                 ram.reserve(feat.name, feat.ram_bytes, align=feat.ram_align)
-
-        ram_lines = [
-            "/* Auto-generated feature RAM slots for WL.PATCH. */",
-            "#ifndef Z52_RAM_SLOTS_H",
-            "#define Z52_RAM_SLOTS_H",
-            "",
-        ]
-        for fname, info in ram.slots.items():
-            macro = f"Z52_RAM_{fname.upper()}_VA"
-            sz_macro = f"Z52_RAM_{fname.upper()}_SIZE"
-            ram_lines.append(f"#define {macro:<32} {info['va']:#012x}ULL")
-            ram_lines.append(f"#define {sz_macro:<32} {info['size']:#x}u")
-        ram_lines.extend(["", "#endif /* Z52_RAM_SLOTS_H */", ""])
-        (stage_gen / "z52_ram_slots.h").write_text("\n".join(ram_lines), encoding="utf-8")
+        write_ram_slots_header(ram.slots, stage_gen / "z52_ram_slots.h")
 
         # Collect declarative menu specs from selected dynamic features
         menu_specs = []
@@ -529,9 +524,6 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
             "menu_count": len(menu_specs),
         }
         stage_manifest_bytes = (json.dumps(patch_manifest_doc, indent=2) + "\n").encode("utf-8")
-        # Sanity-verify serialized metadata before publishing
-        if json.loads(stage_manifest_bytes.decode("utf-8"))["wl_patch_sha256"] != patch_manifest_doc["wl_patch_sha256"]:
-            raise RuntimeError("Staged patch_manifest.json serialization round-trip failed")
 
         # Atomically publish into out_dir ONLY after every check passes
         out_patch, out_manifest = _publish_wl_patch_outputs(
@@ -588,13 +580,7 @@ def main() -> None:
         cmd_build_patch(args)
         return
 
-    requested: list[str] = []
-    if args.preset:
-        requested.extend(PRESETS[args.preset])
-    if args.features:
-        requested.extend(tok.strip() for tok in args.features.split(",") if tok.strip())
-    if not requested:
-        requested = list(PRESETS["default"])
+    requested = _collect_requested_features(args, "default")
 
     features = resolve_features(requested)
     build_name = args.name or args.preset or "_".join(f.name for f in features)

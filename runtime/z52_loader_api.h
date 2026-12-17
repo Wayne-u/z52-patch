@@ -25,7 +25,6 @@
 
 #define Z52_WL_MAGIC              0x32354C57u  /* "WL52" */
 #define Z52_LOADER_ABI_VERSION    2u
-#define Z52_WL_ABI_VERSION        Z52_LOADER_ABI_VERSION
 
 #define Z52_WL_LOAD_VA            0x40900000u
 #define Z52_WL_CODE_MAX           0x00280000u  /* 2.5 MB */
@@ -39,7 +38,6 @@
 
 /* Fixed resident trampoline hook slot capacity (sparse logical IDs in 0..63; generated in z52_loader_slots_gen.h) */
 #define Z52_LOADER_MAX_SLOTS      64u
-#define Z52_LOADER_MAX_HOOK_SLOTS Z52_LOADER_MAX_SLOTS
 
 #define Z52_HOOK_STAGE_BEFORE     0u
 #define Z52_HOOK_STAGE_AFTER      1u

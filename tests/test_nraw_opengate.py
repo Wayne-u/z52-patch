@@ -11,13 +11,10 @@ from pathlib import Path
 
 from features.video.nraw_opengate import NrawOpengateFeature
 from features.video.nraw_opengate.feature import (
-    NRAW_RATE_ROW_CALLEE,
     NRAW_RATE_ROW_SITES,
-    OG_ACTIVE_GEOM_CALLEE,
     OG_ACTIVE_GEOM_SITES,
     OG_CLASSIFY_CALLEE,
     OG_CLASSIFY_SITES,
-    OG_CODED_GEOM_CALLEE,
     OG_CODED_GEOM_SITES,
     OG_DIMS_CALLEE,
     OG_DIMS_SITES,
@@ -29,7 +26,6 @@ from features.video.nraw_opengate.feature import (
     OG_PLAN_SITES,
     OG_PLAN_TYPE_MOV_CALLEE,
     OG_PLAN_TYPE_MOV_SITE,
-    OG_REDUCED_GEOM_CALLEE,
     OG_REDUCED_GEOM_SITES,
     OG_SENS_COPY_SITE,
     OG_SENS_MEMCPY_CALLEE,
@@ -41,7 +37,7 @@ from features.video.nraw_opengate.feature import (
     generate_vft_fsfr_header,
 )
 from z52patch.hooks import generate_hooks_source
-from z52patch.image import Image
+from z52patch.image import Image, va_to_offset as _va_to_off
 from z52patch.linker import _parse_elf
 from z52patch.wl_patch import (
     LOADER_CALL_SITES,
@@ -56,13 +52,6 @@ from z52patch.wl_patch import (
 ROOT = Path(__file__).resolve().parent.parent
 NRAW_DIR = ROOT / "features" / "video" / "nraw_opengate"
 STOCK_MAIN_BI = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
-BASE_VA = 0x40160000
-DATA_OFF = 0x482B000
-DATA_VA = 0x0A02808000
-
-
-def _va_to_off(va: int) -> int:
-    return (va - BASE_VA) if va < 0x100000000 else (DATA_OFF + (va - DATA_VA))
 
 
 class TestNrawOpengateFeature(unittest.TestCase):

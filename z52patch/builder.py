@@ -13,7 +13,6 @@ from firmware.z52_c120.symbols import (
     CORE_RAM_SIZE,
     DISP_VA_RAM_VA,
     FEATURE_RAM_LIMIT_VA,
-    FW_DATA,
     FW_FUNCS,
     ISP_MIPU_RAM_VA,
     LOADER_BOUNDARY_VA,
@@ -27,11 +26,6 @@ from .hooks import HookSpec, generate_hooks_source
 from .image import Image, ROOT, branch, movk, movz, require, sha
 from .linker import compile_and_link
 from .menu_gen import (
-    MENU_ITEM_ID_BASE,
-    MENU_MAX_OPTIONS,
-    MENU_SLOT_ITEM_BASE,
-    MENU_SLOT_SUB_OPT_BASE,
-    MENU_SLOT_SUB_TITLE,
     MenuItemSpec,
     TextSlotAllocator,
     apply_menu_hooks,
@@ -109,6 +103,23 @@ class RamAllocator:
     @property
     def used_bytes(self) -> int:
         return self.cursor - self.start_va
+
+
+def write_ram_slots_header(ram_slots: dict[str, dict], out_h: Path) -> Path:
+    """Emit gen/z52_ram_slots.h from reserved RamAllocator slots."""
+    lines = [
+        "/* Auto-generated feature state RAM slots. Do not edit. */",
+        "#ifndef Z52_RAM_SLOTS_H",
+        "#define Z52_RAM_SLOTS_H",
+    ]
+    for fname, info in ram_slots.items():
+        macro = fname.upper()
+        lines.append(f"#define Z52_RAM_{macro}_VA   {info['va']:#x}ULL")
+        lines.append(f"#define Z52_RAM_{macro}_SIZE {info['size']:#x}u")
+    lines.append("#endif /* Z52_RAM_SLOTS_H */")
+    out_h.parent.mkdir(parents=True, exist_ok=True)
+    out_h.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_h
 
 
 @dataclass
@@ -292,19 +303,10 @@ class PatchBuilder:
         sdk_dir = ROOT / "firmware" / "z52_c120"
 
         # 1. Allocate non-overlapping feature state RAM slices and emit z52_ram_slots.h
-        ram_lines = [
-            "/* Auto-generated feature state RAM slots. Do not edit. */",
-            "#ifndef Z52_RAM_SLOTS_H",
-            "#define Z52_RAM_SLOTS_H",
-        ]
         for feat in features:
             if feat.ram_bytes > 0:
-                va = self.ram.reserve(feat.name, feat.ram_bytes, align=feat.ram_align)
-                macro = feat.name.upper()
-                ram_lines.append(f"#define Z52_RAM_{macro}_VA   {va:#x}ULL")
-                ram_lines.append(f"#define Z52_RAM_{macro}_SIZE {feat.ram_bytes:#x}u")
-        ram_lines.append("#endif /* Z52_RAM_SLOTS_H */")
-        (gen_dir / "z52_ram_slots.h").write_text("\n".join(ram_lines) + "\n", encoding="utf-8")
+                self.ram.reserve(feat.name, feat.ram_bytes, align=feat.ram_align)
+        write_ram_slots_header(self.ram.slots, gen_dir / "z52_ram_slots.h")
 
         ctx = BuildContext(
             builder=self,

@@ -243,18 +243,15 @@ class TestHookBus(unittest.TestCase):
             self.assertIn(rec["trampoline_sym"], syms)
 
     def test_cond_skip_hook_validation_and_static_link(self) -> None:
-        # Reject stage="after" on b_cond_skip
-        with self.assertRaises(ValueError):
-            HookSpec(0x40E765DC, 0x40E765E0, "fn_a", stage="after", kind="b_cond_skip",
-                     skip_va=0x40E765E8, orig_insn=0xF94362E0)
-        # Reject PC-relative orig_insn (cbz x0, +0xc @ 0x40E719F4)
-        with self.assertRaises(ValueError):
-            HookSpec(0x40E719F4, 0x40E719F8, "fn_a", stage="before", kind="b_cond_skip",
-                     skip_va=0x40E71A00, orig_insn=0xB4000060)
-        # Reject wrong fallthrough_va != target_va + 4
-        with self.assertRaises(ValueError):
-            HookSpec(0x40E765DC, 0x40E765E4, "fn_a", stage="before", kind="b_cond_skip",
-                     skip_va=0x40E765E8, orig_insn=0xF94362E0)
+        bad_cases = (
+            ("after_stage", 0x40E765DC, 0x40E765E0, "after", 0x40E765E8, 0xF94362E0),
+            ("pc_relative", 0x40E719F4, 0x40E719F8, "before", 0x40E71A00, 0xB4000060),
+            ("bad_fallthrough", 0x40E765DC, 0x40E765E4, "before", 0x40E765E8, 0xF94362E0),
+        )
+        for label, tva, ft, stg, sk, insn in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    HookSpec(tva, ft, "fn_a", stage=stg, kind="b_cond_skip", skip_va=sk, orig_insn=insn)
         # Valid b_cond_skip compiles & links cleanly for AArch64
         specs = [
             HookSpec(0x40E765DC, 0x40E765E0, "cond_cb", stage="before", priority=20,
