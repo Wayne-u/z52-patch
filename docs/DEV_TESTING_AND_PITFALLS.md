@@ -4,17 +4,18 @@
 
 ## 构建核验记录
 
-以下是新增取景重建槽 54、55 后的一次 full 构建。临时目录重建的 Loader MAIN 和 WL.PATCH 与 `build/nraw-replan/` 下的测试文件逐字节一致。其他构建请读取自己的 manifest 和日志。
+当前主干基线为 `HEAD=999e772`（Loader v2 + `raw_precapture` + 清理重构，[详见里程碑与复现命令](#静态闭环h1loader-v2-与-raw-预拍实装核验)）。具体构建请始终核对同版 `manifest.json` / `loader_manifest.json` 与自检日志。
 
-| 对象 | 核对结果 |
+| 维度 | 核对结果 |
 | --- | --- |
-| 宿主 | `python3 tools/selftest.py` 五阶段通过，含 65 个单测、重打包校验和全预设 dry-run |
-| Loader | ABI v1，`loader_id=0xcab91fa3`，56/64 槽，代码洞 22,632 / 180,224 B |
-| WL.PATCH | 243,616 B，含 64 B 头，代码 243,552 B，data 和 bss 均为 0，CRC32 `0xe4e83f99` |
-| 动态注册 | 6 ticks，103 个挂点订阅（其中 N-RAW 48 处、91 个订阅），构建生成 6 个菜单和 28 条运行期数据补丁 |
-| 静态 full | 代码洞 254,562 B，102 处编辑，RAM 布局结束于 +0x1C40（含核心区共 7,232 B） |
+| **宿主（Host）** | `PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py` **5/5 阶段通过**（90 项单测、`verify_package_pair` VERIFIED、全预设 dry-run）；Unicorn 2.1.4 `unittest` **56/56 通过（0 跳过）**，含 **13/13 实编译 C 故障注入测试**；AArch64 ELF Pure-RO 核验全部通过（`data=0 B, bss=0 B`、零 `.data.rel.ro`、零 libc/libm） |
+| **常驻 Loader v2** | `abi_version=2`，`loader_id=0x325d8374`，73 物理点 → **38 活跃稀疏逻辑槽**（31 现有 + 7 静照 `P1..P6b` IDs `30..36`，保留槽 19/62，零常驻业务策略），通用 `b_cond_skip`；代码洞 `21,976 / 180,224 B`，`sizeof(z52_loader_ram_t)=3,536 B`（`api_size=144 B`）；`eg2270_loader.bi` 重构前后逐字节一致（SHA-256 `754e0b37d993a6271a8dc5fa567590e2113575ad256f86b738bb851c39fe93bf`） |
+| **`raw_precapture` 模块** | 第二层 `runtime/z52_still.{h,c}` + 第三层 `features/photo/raw_precapture/`，`ram_bytes=5,888`（`+0xB7C0..+0xCEC0 <= 0xD000`），默认**不进入 `full` 预设**，0 新增菜单、0 新增 SNOR 位 |
+| **无头 QEMU**（SD/JPEG 桩 + TCG 计时） | **L3 Loader v2**：`NO_FILE` / `SKIPPED`（`WL.SKIP` + 8.3 `WL~1.SKI`）/ `BAD_ABI` / `BAD_ID`（`0` 与 `0xDEADBEEF`）/ `BAD_CRC` 全透传；动态 `full`（`WL~1.PAT` 与 `loader-inject --manifest`）`46 hooks, 6 ticks`，视频菜单 + 实体 OK `0x2B7` + LiveView `1024×682` + N-RAW `6k3x2` + 槽 62 SNOR 冷重启持久化通过。<br>**Q1 `full + raw_precapture`**：动态 `WL.PATCH` 加载 `OK`（`57 hooks, 7 ticks`，State RAM `Z5RP` 初始化、菜单/LiveView、正常 `power=off`）；静态 `eg2270_full_raw_precap.bi` `--wake-hud` 进入 `1024×682` NV12 取景 |
+| **实机（T1）** | **未测试（UNTESTED）**——真机 IMX410 HE 码流有效长度、12b vs 14b 真实位深、NX Studio/Lightroom 真 RAW 解码、物理 UHS-II 写速/停顿、散热与真机刷写均待实机确认 |
 
-**使用旧 Loader 的机身需要重刷匹配的 Loader 才能使用这版补丁。** ABI v1 相同仍需核对完整 ID。构建提示 UNCHANGED 仅说明指定的 manifest 匹配。保留 `.DO_NOT_FLASH`，校验成功不能证明刷写安全。
+> [!WARNING]
+> **ABI v1 → v2 重刷与回退**：Loader v2（`abi_version=2`，`loader_id=0x325d8374`）与旧版 v1 互拒，部署至机身**必须重刷匹配的 `eg2270_loader.bi` 并同步替换 `SD:/Z52/WL.PATCH`**。运行期可通过 `SD:/Z52/WL.SKIP`（或 8.3 `WL~1.SKI`）停用动态策略并透传原厂；若需退回旧版常驻 Loader，须经授权重刷原版本 `eg2270_loader.bi`。全部默认包保留 `.DO_NOT_FLASH`，校验通过不证明刷写安全。
 
 ## QEMU 快速验证
 
@@ -123,7 +124,7 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 | `lv_pipe_ctrl` | `0x0A165F00C0` | `+0x00 fc_lut_va`, `+0x18 fc_frames`, `+0x30 active_owner`, `+0x34 skip_count`, `+0x38 last_y_va` (`0x0C..`/`0x0E..`) | 确认伪色 WB 缓存路径与 8 槽去重环 |
 | `isp_mipu_state` | `0x0A165FD000` | `+0x00 magic (0x5A354D50)`, `active`, `fit_count`, `s1_apply_count`, `s2_apply_count` | 验证 Photo LUT 硬件 `MIPU_LV` |
 | `disp_va_state` | `0x0A165FE000` | `+0x00 magic (0x5A355641)`, `m0_owner`, `m1_override_active`, `upload_count`, `cb_inv_count` | 验证 Video Log LUT 硬件 View Assist |
-| `loader_state` | `0x0A165FF000` | `+0x00 magic (0x5A353244)`, `+0x08 loaded`, `+0x1C tick_count`, `+0x20 hook_count`, `+0x2C last_status`, `+0x30 probe_ticks`, `+0x34 done` | 验证 `NO_FILE / BAD_CRC / BAD_ID / SKIPPED / OK` 及注册数 |
+| `loader_state` | `0x0A165FF000` | `+0x00 magic (0x5A353244)`, `+0x04 abi_version (2)`, `+0x08 loaded`, `+0x1C tick_count`, `+0x20 hook_count`, `+0x2C last_status`, `+0x34 done`, `+0x38 loader_id`, `+0x3C active_slots` | 验证 v2 状态机（`NO_FILE / BAD_ABI / BAD_ID / BAD_CRC / SKIPPED / OK`）与注册数 |
 
 - **四大同步模式**：
   1. **打开视频主菜单**：循环按 `menu` 直到 `menu_state.video_entry_cnt > 0`（同时证明 `.data` 菜单钩子已生效，尤其适用于 `WL.PATCH` 动态加载后的首测）。
@@ -283,6 +284,31 @@ rm -rf "$deps"
   - **D0 架构决策**：否定方案 A（v1 无原厂 `E` refcount 且不可表达 `0x40E765D4..E4`），当前决策为**暂停实写**；允许继续离线工作（如获授权后的 H1 配对检查与 `[vol+0x28]` SDHC DMA 静态闭合）；四项实写前提均标注阻塞项。
 - **QEMU —— 未运行（不适用离线 D0 阶段）**：本轮严格禁止修改固件代码、Loader、ABI、槽表或生成刷机包，未启动 QEMU；且 QEMU 的 SD/JPEG 桩与 TCG 计时无法替代真实硬件 TENC/TDEC、SDHC DMA 与 UHS-II 写卡背压验证。
 - **实机 —— 未运行（阻塞实写）**：未刷机、未写卡、未生成 NEF。实机 TICO HE 有效字节数与头尾边界、C15/C30 真实位深（12b vs 14b）与 NX Studio/Lightroom 真解码、G1 SDHC `[vol+0x28]` DMA 同步与 50 ms 刷盘休眠顺序、UHS-II 长尾停顿、Photo 3D LUT C15/C30 耗时与 LV HUD 实际刷新通道均待后续获批 O1/T1 分级验证。
+
+### 静态闭环、H1、Loader v2 与 RAW 预拍实装核验
+
+在 `a970e09`（B0+R1–R5+D0）之后，按授权于 2026-12-18 依次完成 5 个里程碑至 `HEAD=999e772`（顶层指标、Host / QEMU / Hardware 三端边界及重刷/回退说明见[页首构建核验记录](#构建核验记录)）：
+
+| 提交 | 里程碑 | 关键核验结论 |
+| --- | --- | --- |
+| `5753bc8` | **H1 构建配对与原子发布** | `patch.py` / `z52patch/wl_patch.py` 构建前强制校验结构化 manifest（拒缺清单/零 ID/槽错配），先临时目录校验再原子写入 `WL.PATCH` |
+| `6c99f81` | **D0 静态闭环** | 见 [D0_STATIC_CLOSURE.md](research/raw_precapture/D0_STATIC_CLOSURE.md) 与 `tools/research/d0_static_closure.py --emulate`（Unicorn 4/4 切片 PASS）：闭合 SDHC `[vol+0x28]=0x402E99EC` 全 4 路同步 DMA、DAG 执行器 `0x40D1A038` 对 `PID 0x35`（G1）/ `PID 0x36`（G2）超时 `rc=1` 原地重试不析构、DX（`4000×2672`）CropArea `(8,8,3984,2656)` 与 `PID 0x3E=4,128,256 B (1u)`，以及全部 10 处 `P1..P6b` ROM 原指令与寄存器审计 |
+| `6f59a03` | **Loader v2（L1–L3）** | ABI v2（`loader_id=0x325d8374`）、73 物理点 → 38 活跃稀疏逻辑槽（31 现有 + 7 静照 `30..36`，保留 19/62，零常驻业务策略）、通用 `b_cond_skip` 原语（P1 `0x40E765DC` / P5 `0x40E719F0` 零 clobber 快路径）、v1/v2 互拒、结构化 manifest、FAT32 8.3 回退；全宿主 + Unicorn + 无头 QEMU L3 通过 |
+| `7b2a05c` | **`raw_precapture`（F1–F3 + Q1）** | 第二层 `runtime/z52_still.{h,c}` + 第三层 `features/photo/raw_precapture/`（`ram_bytes=5,888` 位于 `+0xB7C0..+0xCEC0 <= 0xD000`，默认排除出 `full` 预设，0 新增菜单/SNOR 位，保持 `M+0x294==3` 与 `Y` 只读），13/13 实编译 C 故障注入测试 + 无头 QEMU Q1 动态/静态通过 |
+| `999e772` | **精简重构** | 10 文件净删 `-513` 行，重建 `eg2270_loader.bi` 与重构前 100% 逐字节一致（SHA-256 `754e0b37d993a6271a8dc5fa567590e2113575ad256f86b738bb851c39fe93bf`） |
+
+**复现命令**（仓库根目录）：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
+deps=$(mktemp -d)
+python3 -m pip install --quiet --target "$deps" --only-binary=:all: unicorn==2.1.4
+PYTHONPATH="$deps" python3 -B tools/research/d0_static_closure.py --emulate
+PYTHONPATH="$deps" python3 -B -m unittest \
+  tests.test_wl_patch tests.test_raw_precapture tests.test_architecture_audit \
+  tests.test_nraw_opengate tests.test_toolchain -v
+rm -rf "$deps"
+```
 
 ## 复核 ROM 调用点
 
