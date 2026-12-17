@@ -1,8 +1,8 @@
-"""Build-time shared BL / B-tail call-site hook bus for Z5 II C1.20.
+"""Build-time shared BL / B-tail / b_cond_skip call-site hook bus for Z5 II C1.20.
 
-Multiple features can subscribe to the same stock branch site via HookSpec.
+Multiple features can subscribe to the same stock site via HookSpec.
 At build time, hooks targeting the same VA are grouped and compiled into a
-single AArch64 trampoline supporting three generic branch kinds:
+single AArch64 trampoline supporting four generic hook kinds:
 
   1. kind="bl" (default, link=True):
      Replaces stock `BL orig_callee` with `BL tramp`. Saves x29/x30 and x0..x7
@@ -19,6 +19,14 @@ single AArch64 trampoline supporting three generic branch kinds:
      Saves x29/x30, all GPRs x0..x28 into regs[0..28], and FP/SIMD q0..q8,
      runs `before` subscribers (which may inspect/modify any regs[0..28]),
      reloads q0..q8 and x0..x28, restores x29/x30, and jumps via `B orig_target`.
+
+  4. kind="b_cond_skip" (link=False):
+     Replaces a single position-independent stock instruction `orig_insn` with
+     `B tramp`. Saves x29/x30, x0..x28 into regs[0..28], PSTATE.NZCV into
+     regs[29], skip=0 into regs[30], and q0..q8; runs `before` subscribers in
+     order; restores q0..q8, NZCV, x0..x28, x29/x30, and SP; if regs[30] != 0
+     branches to `skip_va`, else executes `.inst orig_insn` and branches to
+     `orig_callee` (`fallthrough_va == target_va + 4`).
 """
 from __future__ import annotations
 
@@ -28,12 +36,36 @@ from pathlib import Path
 from .image import require
 
 VALID_STAGES = ("before", "after")
-VALID_KINDS = ("bl", "b_call", "b_tail_regs")
+VALID_KINDS = ("bl", "b_call", "b_tail_regs", "b_cond_skip")
+
+
+def is_aarch64_pc_relative(insn: int) -> bool:
+    """Return True if a 32-bit AArch64 instruction encoding is PC-relative and unsafe to relocate."""
+    w = insn & 0xFFFFFFFF
+    # B / BL
+    if (w & 0x7C000000) == 0x14000000:
+        return True
+    # B.cond
+    if (w & 0xFF000010) == 0x54000000:
+        return True
+    # CBZ / CBNZ
+    if (w & 0x7E000000) == 0x34000000:
+        return True
+    # TBZ / TBNZ
+    if (w & 0x7E000000) == 0x36000000:
+        return True
+    # ADR / ADRP
+    if (w & 0x1F000000) == 0x10000000:
+        return True
+    # LDR (literal) / LDRSW (literal) / PRFM (literal) / LDR SIMD&FP (literal)
+    if (w & 0x3B000000) == 0x18000000:
+        return True
+    return False
 
 
 @dataclass(frozen=True)
 class HookSpec:
-    """Declarative subscription to a stock BL or B branch site."""
+    """Declarative subscription to a stock BL, B, or b_cond_skip site."""
 
     target_va: int
     orig_callee: int
@@ -42,18 +74,44 @@ class HookSpec:
     priority: int = 50
     purpose: str = ""
     kind: str = "bl"
+    skip_va: int | None = None
+    orig_insn: int | None = None
 
     def __post_init__(self) -> None:
         require(self.stage in VALID_STAGES, f"Invalid HookSpec stage '{self.stage}' (expected {VALID_STAGES})")
         require(self.kind in VALID_KINDS, f"Invalid HookSpec kind '{self.kind}' (expected {VALID_KINDS})")
-        if self.kind == "b_tail_regs":
+        if self.kind in ("b_tail_regs", "b_cond_skip"):
             require(
                 self.stage == "before",
-                f"HookSpec kind='b_tail_regs' at {self.target_va:#x} only supports stage='before'",
+                f"HookSpec kind='{self.kind}' at {self.target_va:#x} only supports stage='before'",
             )
         require(bool(self.fn) and self.fn.isidentifier(), f"Invalid HookSpec C symbol name: {self.fn!r}")
         require((self.target_va & 3) == 0, f"HookSpec target_va must be 4-byte aligned: {self.target_va:#x}")
         require((self.orig_callee & 3) == 0, f"HookSpec orig_callee must be 4-byte aligned: {self.orig_callee:#x}")
+        if self.kind == "b_cond_skip":
+            require(
+                self.orig_callee == self.target_va + 4,
+                f"HookSpec kind='b_cond_skip' at {self.target_va:#x} requires fallthrough orig_callee="
+                f"{self.target_va + 4:#x}, got {self.orig_callee:#x}",
+            )
+            require(
+                self.skip_va is not None and (self.skip_va & 3) == 0 and self.skip_va != self.target_va,
+                f"HookSpec kind='b_cond_skip' at {self.target_va:#x} requires valid 4B-aligned skip_va",
+            )
+            require(
+                self.orig_insn is not None and 0 <= self.orig_insn <= 0xFFFFFFFF,
+                f"HookSpec kind='b_cond_skip' at {self.target_va:#x} requires 32-bit orig_insn",
+            )
+            require(
+                not is_aarch64_pc_relative(int(self.orig_insn)),
+                f"HookSpec kind='b_cond_skip' at {self.target_va:#x} forbids PC-relative orig_insn "
+                f"{int(self.orig_insn):#010x}",
+            )
+        else:
+            require(
+                self.skip_va is None and self.orig_insn is None,
+                f"HookSpec kind='{self.kind}' at {self.target_va:#x} must not set skip_va/orig_insn",
+            )
 
     @property
     def link(self) -> bool:
@@ -179,6 +237,95 @@ def _emit_tail_regs_trampoline_c(
     ]
 
 
+def _emit_cond_skip_trampoline_c(
+    tramp_sym: str,
+    orig_sym: str,
+    skip_sym: str,
+    orig_insn: int,
+    before_fns: list[str],
+) -> list[str]:
+    """Emit a generic register- & NZCV-preserving conditional-skip trampoline.
+
+    Matches Z52_DEFINE_COND_SKIP_TRAMPOLINE ABI identically:
+      regs[0..28] = x0..x28, regs[29] = nzcv, regs[30] = skip (initialized to 0).
+    """
+    insn_hex = f"{orig_insn:#010x}"
+    asm_lines = [
+        '        "sub sp, sp, #416\\n"',
+        '        "stp x29, x30, [sp, #0]\\n"',
+        '        "mov x29, sp\\n"',
+        '        "stp x0, x1, [sp, #16]\\n"',
+        '        "stp x2, x3, [sp, #32]\\n"',
+        '        "stp x4, x5, [sp, #48]\\n"',
+        '        "stp x6, x7, [sp, #64]\\n"',
+        '        "stp x8, x9, [sp, #80]\\n"',
+        '        "stp x10, x11, [sp, #96]\\n"',
+        '        "stp x12, x13, [sp, #112]\\n"',
+        '        "stp x14, x15, [sp, #128]\\n"',
+        '        "stp x16, x17, [sp, #144]\\n"',
+        '        "stp x18, x19, [sp, #160]\\n"',
+        '        "stp x20, x21, [sp, #176]\\n"',
+        '        "stp x22, x23, [sp, #192]\\n"',
+        '        "stp x24, x25, [sp, #208]\\n"',
+        '        "stp x26, x27, [sp, #224]\\n"',
+        '        "mrs x0, nzcv\\n"',
+        '        "stp x28, x0, [sp, #240]\\n"',
+        '        "stp xzr, xzr, [sp, #256]\\n"',
+        '        "stp q0, q1, [sp, #272]\\n"',
+        '        "stp q2, q3, [sp, #304]\\n"',
+        '        "stp q4, q5, [sp, #336]\\n"',
+        '        "stp q6, q7, [sp, #368]\\n"',
+        '        "str q8, [sp, #400]\\n"',
+    ]
+    for fn in before_fns:
+        asm_lines.append('        "add x0, sp, #16\\n"')
+        asm_lines.append(f'        "bl {fn}\\n"')
+
+    asm_lines.extend([
+        '        "ldr q8, [sp, #400]\\n"',
+        '        "ldp q6, q7, [sp, #368]\\n"',
+        '        "ldp q4, q5, [sp, #336]\\n"',
+        '        "ldp q2, q3, [sp, #304]\\n"',
+        '        "ldp q0, q1, [sp, #272]\\n"',
+        '        "ldr x0, [sp, #248]\\n"',
+        '        "msr nzcv, x0\\n"',
+        '        "ldr x28, [sp, #240]\\n"',
+        '        "ldp x26, x27, [sp, #224]\\n"',
+        '        "ldp x24, x25, [sp, #208]\\n"',
+        '        "ldp x22, x23, [sp, #192]\\n"',
+        '        "ldp x20, x21, [sp, #176]\\n"',
+        '        "ldp x18, x19, [sp, #160]\\n"',
+        '        "ldp x16, x17, [sp, #144]\\n"',
+        '        "ldp x14, x15, [sp, #128]\\n"',
+        '        "ldp x12, x13, [sp, #112]\\n"',
+        '        "ldp x10, x11, [sp, #96]\\n"',
+        '        "ldp x8, x9, [sp, #80]\\n"',
+        '        "ldp x6, x7, [sp, #64]\\n"',
+        '        "ldp x4, x5, [sp, #48]\\n"',
+        '        "ldp x2, x3, [sp, #32]\\n"',
+        '        "ldr x0, [sp, #256]\\n"',
+        '        "cbnz x0, 2f\\n"',
+        '        "ldp x0, x1, [sp, #16]\\n"',
+        '        "ldp x29, x30, [sp, #0]\\n"',
+        '        "add sp, sp, #416\\n"',
+        f'        ".inst {insn_hex}\\n"',
+        f'        "b {orig_sym}\\n"',
+        '        "2:\\n"',
+        '        "ldp x0, x1, [sp, #16]\\n"',
+        '        "ldp x29, x30, [sp, #0]\\n"',
+        '        "add sp, sp, #416\\n"',
+        f'        "b {skip_sym}\\n"',
+    ])
+
+    return [
+        f"__attribute__((naked)) void {tramp_sym}(void) {{",
+        "    __asm__ volatile(",
+        *asm_lines,
+        "    );",
+        "}",
+    ]
+
+
 def generate_hooks_source(hooks: list[HookSpec], out_c: Path) -> list[dict]:
     """Group HookSpecs by target_va, emit gen/z52_hooks.c, and return patch metadata."""
     require(len(hooks) > 0, "generate_hooks_source called with no hooks")
@@ -196,6 +343,8 @@ def generate_hooks_source(hooks: list[HookSpec], out_c: Path) -> list[dict]:
         entries = grouped[target_va]
         orig_callee = entries[0][1].orig_callee
         kind = entries[0][1].kind
+        skip_va = entries[0][1].skip_va
+        orig_insn = entries[0][1].orig_insn
         for _, spec in entries[1:]:
             require(
                 spec.orig_callee == orig_callee,
@@ -206,6 +355,16 @@ def generate_hooks_source(hooks: list[HookSpec], out_c: Path) -> list[dict]:
                 spec.kind == kind,
                 f"HookSpec kind mismatch at {target_va:#x}: "
                 f"{spec.kind!r} != {kind!r}",
+            )
+            require(
+                spec.skip_va == skip_va,
+                f"HookSpec skip_va mismatch at {target_va:#x}: "
+                f"{spec.skip_va!r} != {skip_va!r}",
+            )
+            require(
+                spec.orig_insn == orig_insn,
+                f"HookSpec orig_insn mismatch at {target_va:#x}: "
+                f"{spec.orig_insn!r} != {orig_insn!r}",
             )
 
         before = sorted(
@@ -227,35 +386,45 @@ def generate_hooks_source(hooks: list[HookSpec], out_c: Path) -> list[dict]:
         va_tag = f"{target_va:08x}"
         tramp_sym = f"z52_hook_chain_{va_tag}"
         orig_sym = f"z52_hook_orig_{va_tag}"
+        skip_sym = f"z52_hook_skip_{va_tag}" if kind == "b_cond_skip" else None
 
         if kind == "b_tail_regs":
             tramp_blocks.append(_emit_tail_regs_trampoline_c(tramp_sym, orig_sym, before_fns))
+        elif kind == "b_cond_skip":
+            assert skip_sym is not None and orig_insn is not None and skip_va is not None
+            tramp_blocks.append(_emit_cond_skip_trampoline_c(tramp_sym, orig_sym, skip_sym, orig_insn, before_fns))
         else:
             tramp_blocks.append(_emit_call_trampoline_c(tramp_sym, orig_sym, before_fns, after_fns))
 
-        records.append(
-            {
-                "target_va": target_va,
-                "target_va_hex": hex(target_va),
-                "orig_callee": orig_callee,
-                "orig_callee_hex": hex(orig_callee),
-                "kind": kind,
-                "link": (kind == "bl"),
-                "trampoline_sym": tramp_sym,
-                "orig_sym": orig_sym,
-                "before": [
-                    {"fn": t[2].fn, "priority": t[2].priority, "purpose": t[2].purpose}
-                    for t in before
-                ],
-                "after": [
-                    {"fn": t[2].fn, "priority": t[2].priority, "purpose": t[2].purpose}
-                    for t in after
-                ],
-            }
-        )
+        rec: dict = {
+            "target_va": target_va,
+            "target_va_hex": hex(target_va),
+            "orig_callee": orig_callee,
+            "orig_callee_hex": hex(orig_callee),
+            "kind": kind,
+            "link": (kind == "bl"),
+            "trampoline_sym": tramp_sym,
+            "orig_sym": orig_sym,
+            "before": [
+                {"fn": t[2].fn, "priority": t[2].priority, "purpose": t[2].purpose}
+                for t in before
+            ],
+            "after": [
+                {"fn": t[2].fn, "priority": t[2].priority, "purpose": t[2].purpose}
+                for t in after
+            ],
+        }
+        if kind == "b_cond_skip":
+            assert skip_va is not None and orig_insn is not None and skip_sym is not None
+            rec["skip_va"] = skip_va
+            rec["skip_va_hex"] = hex(skip_va)
+            rec["skip_sym"] = skip_sym
+            rec["orig_insn"] = orig_insn
+            rec["orig_insn_hex"] = f"{orig_insn:#010x}"
+        records.append(rec)
 
     lines: list[str] = [
-        "/* Auto-generated shared BL/B-tail call-site hook chains. Do not edit. */",
+        "/* Auto-generated shared BL/B-tail/b_cond_skip call-site hook chains. Do not edit. */",
         "#include <stdint.h>",
         "",
     ]
@@ -264,6 +433,8 @@ def generate_hooks_source(hooks: list[HookSpec], out_c: Path) -> list[dict]:
     lines.append("")
     for rec in records:
         lines.append(f"extern void {rec['orig_sym']}(void);")
+        if rec.get("skip_sym"):
+            lines.append(f"extern void {rec['skip_sym']}(void);")
     lines.append("")
     for block in tramp_blocks:
         lines.extend(block)

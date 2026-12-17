@@ -32,7 +32,7 @@ from firmware.z52_c120.symbols import (  # noqa: E402
 )
 from z52patch import PatchBuilder  # noqa: E402
 from z52patch.builder import BuildContext, CaveAllocator, RamAllocator  # noqa: E402
-from z52patch.image import movk, movz  # noqa: E402
+from z52patch.image import branch, movk, movz  # noqa: E402
 from z52patch.linker import compile_and_link  # noqa: E402
 from z52patch.menu_gen import (  # noqa: E402
     apply_menu_hooks,
@@ -40,9 +40,14 @@ from z52patch.menu_gen import (  # noqa: E402
 )
 from z52patch.wl_patch import (  # noqa: E402
     LOADER_ABI_VERSION,
+    LOADER_API_STRUCT_SIZE,
+    LOADER_BEFORE_ONLY_MASK,
+    LOADER_CALL_SITES,
     LOADER_HOOK_SLOTS,
-    LOADER_MAX_SUBS,
+    LOADER_MANIFEST_SCHEMA_VERSION,
+    LOADER_MAX_SLOTS,
     LOADER_TARGET,
+    LOADER_VALID_SLOT_MASK,
     WL_DATA_SAFE_LIMIT,
     WL_LOAD_VA,
     RuntimeDataPatcher,
@@ -51,7 +56,11 @@ from z52patch.wl_patch import (  # noqa: E402
     build_wl_patch,
     check_loader_reflash_needed,
     compute_loader_abi_hash,
+    generate_loader_slots_header,
+    generate_loader_tramps_source,
+    resolve_dynamic_hook_registrations,
     verify_loader_manifest,
+    verify_loader_slots_against_image,
     verify_wl_patch_against_manifest,
     write_loader_manifest,
 )
@@ -79,10 +88,16 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
     gen_dir.mkdir(parents=True, exist_ok=True)
     eg_name = f"eg2270_0120{args.eg_tag}0.bi"
 
-    print(f"[*] Mode:     Flash-Once Resident Loader (ABI v{LOADER_ABI_VERSION}, 100% menu-agnostic)")
+    print(
+        f"[*] Mode:     Flash-Once Resident Loader (ABI v{LOADER_ABI_VERSION}, "
+        f"{len(LOADER_HOOK_SLOTS)}/{LOADER_MAX_SLOTS} logical slots, {len(LOADER_CALL_SITES)} physical sites)"
+    )
     print(f"[*] Target:   Nikon Z5 II C1.20 ({eg_name})")
     print(f"[*] Cave:     {CAVE_CODE_START:#x}..{WL_LOAD_VA:#x} ({(WL_LOAD_VA - CAVE_CODE_START) // 1024} KB)")
     print(f"[*] Output:   {out_dir}")
+
+    generate_loader_slots_header(gen_dir / "z52_loader_slots_gen.h", LOADER_HOOK_SLOTS)
+    tramps_c = generate_loader_tramps_source(gen_dir / "z52_loader_tramps_gen.c", LOADER_HOOK_SLOTS)
 
     dispatch_c = gen_dir / "z52_dispatch.c"
     dispatch_c.write_text(
@@ -104,11 +119,13 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         RUNTIME_DIR / "z52_loader.c",
         RUNTIME_DIR / "z52_osd.c",
         RUNTIME_DIR / "z52_fwver.c",
+        tramps_c,
         dispatch_c,
     ]
 
     builder = PatchBuilder()
     builder.cave = CaveAllocator(start_va=CAVE_CODE_START, limit_va=WL_LOAD_VA)
+    verify_loader_slots_against_image(builder.img, LOADER_HOOK_SLOTS)
 
     blob_pre, syms, _relocs = compile_and_link(
         sources,
@@ -121,9 +138,8 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
 
     # Compute deterministic non-zero loader_id from the linked loader binary & ABI, then
     # patch z52_loader_id_const in .rodata so validate_header() enforces Z52_LOADER_ST_BAD_ID.
-    loader_hash, loader_id = compute_loader_abi_hash(blob_pre)
-    if loader_id == 0:
-        loader_id = 1
+    loader_hash, pre_crc32 = compute_loader_abi_hash(blob_pre)
+    loader_id = 1 if pre_crc32 == 0 else pre_crc32
     if "z52_loader_id_const" not in syms:
         raise RuntimeError("Missing z52_loader_id_const symbol in resident loader")
     id_off = syms["z52_loader_id_const"] - CAVE_CODE_START
@@ -136,7 +152,9 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
     blob = bytes(blob_ba)
 
     cave_va = builder.cave.reserve(
-        len(blob), f"resident loader runtime + {len(LOADER_HOOK_SLOTS)} trampolines", align=64
+        len(blob),
+        f"resident loader v{LOADER_ABI_VERSION} runtime + {len(LOADER_HOOK_SLOTS)} logical trampolines",
+        align=64,
     )
     if cave_va != CAVE_CODE_START:
         raise RuntimeError(f"Expected loader at {CAVE_CODE_START:#x}, got {cave_va:#x}")
@@ -165,15 +183,27 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         expected=struct.pack("<Q", FW_FUNCS["fw_fwver_entry"]),
     )
 
-    # All resident slots call the original function without a registered patch.
+    # Install ROM branches for all 73 physical sites -> 38 logical trampolines (100% stock passthrough when loaded=0).
     for slot in LOADER_HOOK_SLOTS:
-        builder.hook_bl(
-            int(slot["call_va"]),
-            int(slot["orig_callee"]),
-            syms[str(slot["tramp_sym"])],
-            f"loader trampoline slot {slot['id']} ({slot['name']}, {slot['kind']})",
-            link=bool(slot["link"]),
-        )
+        tramp_va = syms[slot.tramp_sym]
+        for site in slot.sites:
+            desc = f"loader v2 slot {slot.id} ({slot.name}/{site.hook_name}, {site.kind})"
+            if site.kind == "b_cond_skip":
+                assert site.orig_insn is not None
+                builder.img.put(
+                    site.call_va,
+                    branch(site.call_va, tramp_va, link=False),
+                    desc,
+                    expected=struct.pack("<I", site.orig_insn),
+                )
+            else:
+                builder.hook_bl(
+                    site.call_va,
+                    site.orig_callee,
+                    tramp_va,
+                    desc,
+                    link=site.link,
+                )
 
     exported_loader_syms = {
         k: hex(v) for k, v in sorted(syms.items()) if k.startswith("z52_")
@@ -189,11 +219,20 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         do_not_flash_suffix=not args.allow_flash,
         extra_manifest={
             "mode": "loader",
+            "schema_version": LOADER_MANIFEST_SCHEMA_VERSION,
+            "target": LOADER_TARGET,
             "abi_version": LOADER_ABI_VERSION,
+            "api_size": LOADER_API_STRUCT_SIZE,
             "loader_hash": loader_hash,
-            "loader_id": hex(loader_id),
-            "hook_slots": [s["name"] for s in LOADER_HOOK_SLOTS],
-            "loader_symbols": exported_loader_syms,
+            "pre_backfill_sha256": loader_hash,
+            "pre_backfill_crc32": f"{pre_crc32:#010x}",
+            "loader_id": f"{loader_id:#010x}",
+            "slot_count": len(LOADER_HOOK_SLOTS),
+            "physical_site_count": len(LOADER_CALL_SITES),
+            "slot_valid_mask": f"{LOADER_VALID_SLOT_MASK:#018x}",
+            "before_only_mask": f"{LOADER_BEFORE_ONLY_MASK:#018x}",
+            "slots": [s.to_manifest_dict() for s in LOADER_HOOK_SLOTS],
+            "symbols": exported_loader_syms,
         },
     )
 
@@ -201,6 +240,8 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         manifest_path,
         loader_hash=loader_hash,
         loader_id=loader_id,
+        pre_backfill_crc32=pre_crc32,
+        post_backfill_main_sha256=result["eg_sha256"],
         loader_symbols=exported_loader_syms,
     )
 
@@ -208,7 +249,11 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
     print(f"\n[+] Built & verified loader: {result['eg_output']}")
     print(f"    Package:                 {result['package_output']}")
     print(f"    Loader manifest:         {manifest_path}")
-    print(f"    Loader ID / ABI:         {loader_id:#010x} (ABI v{LOADER_ABI_VERSION})")
+    print(f"    Loader ID / ABI:         {loader_id:#010x} (ABI v{LOADER_ABI_VERSION}, api_size={LOADER_API_STRUCT_SIZE}B)")
+    print(
+        f"    Logical / Physical:      {len(LOADER_HOOK_SLOTS)}/{LOADER_MAX_SLOTS} logical slots, "
+        f"{len(LOADER_CALL_SITES)} physical sites"
+    )
     print(f"    Loader cave used:        {len(blob)} / {WL_LOAD_VA - CAVE_CODE_START} bytes")
     print(f"\n{banner}")
     if not reflash_needed:
@@ -261,49 +306,11 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
     if not dyn_features:
         raise SystemExit("No dynamic C features selected for WL.PATCH.")
 
-    # Map HookSpec call sites to resident LOADER_HOOK_SLOTS BEFORE touching disk or building
-    slot_by_va = {int(s["call_va"]): s for s in LOADER_HOOK_SLOTS}
-    used_slots: list[str] = []
-    hook_entries: list[tuple[int, int, int, int, str]] = []  # (slot_id, stage_id, priority, order_idx, fn)
-    slot_stage_counts: dict[tuple[int, int], int] = {}
-    order_idx = 0
-    for feat in resolved:
-        for hs in feat.hooks():
-            if hs.target_va not in slot_by_va:
-                raise SystemExit(
-                    f"Feature '{feat.name}' hooks {hs.target_va:#x} which is not in LOADER_HOOK_SLOTS; "
-                    "add a fixed trampoline to the resident loader and reflash."
-                )
-            slot = slot_by_va[hs.target_va]
-            expected_callee = int(slot["orig_callee"])
-            if hs.orig_callee != expected_callee:
-                raise SystemExit(
-                    f"Feature '{feat.name}' HookSpec at {hs.target_va:#x} has orig_callee "
-                    f"{hs.orig_callee:#x}, but loader trampoline '{slot['name']}' expects {expected_callee:#x}."
-                )
-            expected_kind = str(slot["kind"])
-            if hs.kind != expected_kind:
-                raise SystemExit(
-                    f"Feature '{feat.name}' HookSpec at {hs.target_va:#x} has kind '{hs.kind}', "
-                    f"but loader trampoline '{slot['name']}' expects '{expected_kind}'."
-                )
-            sname = str(slot["name"])
-            if sname not in used_slots:
-                used_slots.append(sname)
-            sid = int(slot["id"])
-            stage_id = 0 if hs.stage == "before" else 1
-            key = (sid, stage_id)
-            slot_stage_counts[key] = slot_stage_counts.get(key, 0) + 1
-            if slot_stage_counts[key] > LOADER_MAX_SUBS:
-                raise SystemExit(
-                    f"Loader trampoline slot '{sname}' stage={hs.stage} exceeded "
-                    f"Z52_LOADER_MAX_SUBS ({LOADER_MAX_SUBS})."
-                )
-            hook_entries.append((sid, stage_id, hs.priority, order_idx, hs.fn))
-            order_idx += 1
-
-    hook_entries.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
-    hook_regs: list[tuple[int, int, str]] = [(sid, st, fn) for sid, st, _prio, _ord, fn in hook_entries]
+    # Map HookSpec call sites onto Loader v2 logical slots BEFORE touching disk or building
+    try:
+        used_slots, hook_regs = resolve_dynamic_hook_registrations(resolved, slots=LOADER_HOOK_SLOTS)
+    except ValueError as exc:
+        raise SystemExit(f"ERROR: {exc}")
 
     # Strict pre-build manifest pairing validation (NEVER touch out_dir if this fails!)
     try:
@@ -323,6 +330,7 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
         stage_dir = Path(stage_td)
         stage_gen = stage_dir / "gen"
         stage_gen.mkdir(parents=True, exist_ok=True)
+        generate_loader_slots_header(stage_gen / "z52_loader_slots_gen.h", LOADER_HOOK_SLOTS)
 
         # Reserve feature RAM slots in STATE_RAM_VA + CORE_RAM_SIZE (including gate's NV12 fast_lut cache)
         ram = RamAllocator()
@@ -407,6 +415,7 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
             '__attribute__((section(".text.entry")))',
             "int wl_patch_init(const z52_loader_api_t *api) {",
             "    if (!api || api->abi_version != Z52_LOADER_ABI_VERSION) return -1;",
+            "    if (api->struct_size < (uint32_t)sizeof(z52_loader_api_t) || api->loader_id == 0u) return -1;",
         ])
         for tfn in tick_fns:
             entry_lines.append(f"    if (api->register_tick({tfn}) != 0) return -2;")
@@ -498,10 +507,13 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
             "pairing": {
                 "baseline_source": validated.baseline_source,
                 "loader_manifest": str(validated.manifest_path),
+                "loader_schema_version": validated.schema_version,
                 "loader_abi_version": validated.abi_version,
+                "loader_api_size": validated.api_size,
                 "loader_id": f"{validated.loader_id:#010x}",
                 "loader_hash": validated.loader_hash,
-                "loader_slot_count": len(validated.hook_slots),
+                "loader_slot_count": validated.slot_count,
+                "loader_slot_valid_mask": f"{validated.slot_valid_mask:#018x}",
                 "used_slots": list(used_slots),
                 "verified_against_loader_main": validated.verified_loader_main,
                 "loader_main_sha256": validated.loader_main_sha256,

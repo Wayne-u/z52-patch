@@ -164,13 +164,35 @@ FW_FUNCS: dict[str, int] = {
     "fw_sd_active_slot":     0x40883B18,  # uint32_t () -> 0 (A:\) or 1 (B:\)
     "fw_sd_is_mounted":      0x40883C50,  # uint32_t (flag, &mounted) -> 0x04320080 on OK
     "fw_sd_slot_is_mounted": 0x40883CEC,  # uint32_t (slot 0|1, flag, &mounted) -> 0x04320080 on OK
+
+    # Still / Pre-Release Capture / TENC / TDEC / File Service / IMB helpers (D0_STATIC_CLOSURE.md §4)
+    "fw_still_reserve":           0x40F57710,  # P2: file ID reservation (x0=param, x1=R+0x14, x2=R+0x38)
+    "fw_file_prep":               0x406D49C4,  # P3: file service entry prepare (w0=grp, w1=mode, x2=entry+0x48)
+    "fw_file_write":              0x406D49C8,  # P4: file service entry write (w0=grp, w1=mode, x2=entry+0x48)
+    "fw_fe_be_handoff":           0x41031CB8,  # P6a: FE->BE metadata handoff (x0=A, x1=M)
+    "fw_precap_submit":           0x40F663B0,  # P6b: precap ring/live submit (x0=R, w1=seq)
+    "fw_prop_get_u32":            0x40FE72AC,  # Lock-free scalar property getter (CaptureService/BE safe)
+    "fw_he_strip_free":           0x41026488,  # uint32_t (void *e_obj); NEVER pass NULL
+    "fw_imb_pool_free_query":     0x41025700,  # uint32_t (uint32_t pid, uint32_t req_sz)
+    "fw_imb_pool_total_query":    0x41025744,  # uint32_t (uint32_t pid, uint32_t req_sz)
+    "fw_calc_crop_area":          0x41032324,  # void (const void *q_ptr, void *out_28b)
+    "fw_tdec_e_rel_fallthrough":  0x40E765E0,  # P1 b_cond_skip fallthrough (bl 0x41026488)
+    "fw_tdec_e_rel_skip":         0x40E765E8,  # P1 b_cond_skip skip target (mov x0, sp)
+    "fw_frame_dtor_e_fallthrough": 0x40E719F4,  # P5 b_cond_skip fallthrough (cbz x0, 0x40E71A00)
+    "fw_frame_dtor_e_skip":       0x40E71A00,  # P5 b_cond_skip skip target (ldr x0, [x19, #0x3f0])
 }
 FW_FUNCS.update(OG_FW_FUNCS)
 
 # ---------------------------------------------------------------------------
-# Verified BL / B call-site hook targets: name -> (call_site_va, orig_callee_va[, kind])
+# Verified BL / B / b_cond_skip call-site hook targets:
+#   - (call_va, orig_callee_va)                                 -> kind="bl"
+#   - (call_va, orig_callee_va, kind)                           -> "bl" | "b_call" | "b_tail_regs"
+#   - (call_va, fallthrough_va, "b_cond_skip", skip_va, insn)   -> kind="b_cond_skip"
 # ---------------------------------------------------------------------------
-FW_HOOKS: dict[str, tuple[int, int] | tuple[int, int, str]] = {
+FW_HOOKS: dict[
+    str,
+    tuple[int, int] | tuple[int, int, str] | tuple[int, int, str, int, int],
+] = {
     "early_boot_remap": (0x40D6C3A0, FW_FUNCS["fw_early_boot_remap"]),
     "periodic_tick":  (0x41013668, FW_FUNCS["fw_periodic_log"]),
     "boot_batt_temp": (0x40E86A04, FW_FUNCS["fw_set_batt_temp"]),
@@ -206,6 +228,17 @@ FW_HOOKS: dict[str, tuple[int, int] | tuple[int, int, str]] = {
     "mipu_lv_s1_dual":   (0x40E5F724, FW_FUNCS["fw_mipu_lv_s1_dual"]),
     "mipu_lv_s2_single": (0x40E5F8FC, FW_FUNCS["fw_mipu_lv_s2_single"]),
     "mipu_lv_s2_dual":   (0x40E5F8E0, FW_FUNCS["fw_mipu_lv_s2_dual"]),
+    # Verified Still / Pre-Release Capture P1..P6b physical sites (D0_STATIC_CLOSURE.md §4)
+    "tdec_e_rel":        (0x40E765DC, FW_FUNCS["fw_tdec_e_rel_fallthrough"], "b_cond_skip", FW_FUNCS["fw_tdec_e_rel_skip"], 0xF94362E0),
+    "frame_dtor_e":      (0x40E719F0, FW_FUNCS["fw_frame_dtor_e_fallthrough"], "b_cond_skip", FW_FUNCS["fw_frame_dtor_e_skip"], 0xF9436260),
+    "still_reserve":     (0x40F66554, FW_FUNCS["fw_still_reserve"]),
+    "file_prep_0":       (0x40E7EAE0, FW_FUNCS["fw_file_prep"]),
+    "file_prep_1":       (0x40E7F104, FW_FUNCS["fw_file_prep"]),
+    "file_write_0":      (0x40E70CA0, FW_FUNCS["fw_file_write"]),
+    "file_write_1":      (0x40E70E84, FW_FUNCS["fw_file_write"]),
+    "fe_be_handoff":     (0x40F431B8, FW_FUNCS["fw_fe_be_handoff"]),
+    "precap_submit_0":   (0x40F436CC, FW_FUNCS["fw_precap_submit"]),
+    "precap_submit_1":   (0x40F43774, FW_FUNCS["fw_precap_submit"]),
 }
 FW_HOOKS.update(OG_FW_HOOKS)
 

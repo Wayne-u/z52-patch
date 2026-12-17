@@ -16,9 +16,16 @@ from z52patch.builder import RamAllocator
 from z52patch.linker import _parse_elf, compile_and_link
 from z52patch.wl_patch import (
     LOADER_ABI_VERSION,
+    LOADER_BEFORE_ONLY_MASK,
+    LOADER_CALL_SITES,
     LOADER_HOOK_SLOTS,
+    LOADER_MAX_SLOTS,
+    LOADER_SLOT_BY_ID,
+    LOADER_VALID_SLOT_MASK,
     WL_LOAD_VA,
     compute_loader_abi_hash,
+    generate_loader_slots_header,
+    generate_loader_tramps_source,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,36 +36,85 @@ STOCK_MAIN_BI = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
 
 
 class TestLoaderBoundary(unittest.TestCase):
-    """Section 6A: Frozen Loader boundary, ABI/ID identity, 63 slots, and FAT32 fallback."""
+    """Section 6A: Frozen Loader v2 boundary, ABI v2, 38 sparse logical / 73 physical sites, and FAT32 fallback."""
 
-    def test_canonical_63_slots_order_and_semantics(self) -> None:
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 63)
-        ids = [int(s["id"]) for s in LOADER_HOOK_SLOTS]
-        self.assertEqual(ids, list(range(63)))
+    def test_canonical_v2_38_logical_73_physical_slots_and_semantics(self) -> None:
+        self.assertEqual(LOADER_ABI_VERSION, 2)
+        self.assertEqual(LOADER_MAX_SLOTS, 64)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 38)
+        self.assertEqual(len(LOADER_CALL_SITES), 73)
+
+        ids = [s.id for s in LOADER_HOOK_SLOTS]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(len(set(ids)), 38)
+        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 38)
 
         # Slot 19 must call stock og_plan_type_mov directly (no resident 6K fallback)
-        slot19 = LOADER_HOOK_SLOTS[19]
-        self.assertEqual(slot19["name"], "og_plan_type_mov")
-        self.assertEqual(int(slot19["call_va"]), 0x4103BB48)
-        self.assertEqual(int(slot19["orig_callee"]), 0x4103E540)
-        self.assertEqual(slot19["kind"], "b_call")
+        slot19 = LOADER_SLOT_BY_ID[19]
+        self.assertEqual(slot19.name, "og_plan_type_mov")
+        self.assertEqual(slot19.mode, "single")
+        self.assertEqual(slot19.orig_sym, "fw_og_plan_type_mov")
+        self.assertEqual(slot19.sites[0].call_va, 0x4103BB48)
+        self.assertEqual(slot19.sites[0].orig_callee, 0x4103E540)
+        self.assertEqual(slot19.sites[0].kind, "b_call")
 
-        # Slot 62 must be generic settings_save
-        slot62 = LOADER_HOOK_SLOTS[62]
-        self.assertEqual(slot62["name"], "settings_save")
-        self.assertEqual(int(slot62["call_va"]), 0x40FE6AB8)
-        self.assertEqual(int(slot62["orig_callee"]), 0x40D6F958)
-        self.assertEqual(slot62["kind"], "bl")
+        # Slot 62 must be generic settings_save; slot 63 must remain an unassigned sparse hole
+        slot62 = LOADER_SLOT_BY_ID[62]
+        self.assertEqual(slot62.name, "settings_save")
+        self.assertEqual(slot62.mode, "single")
+        self.assertEqual(slot62.sites[0].call_va, 0x40FE6AB8)
+        self.assertEqual(slot62.sites[0].orig_callee, 0x40D6F958)
+        self.assertEqual(slot62.sites[0].kind, "bl")
+        self.assertNotIn(63, LOADER_SLOT_BY_ID)
+        self.assertEqual((LOADER_VALID_SLOT_MASK >> 63) & 1, 0)
+        self.assertEqual((LOADER_VALID_SLOT_MASK >> 62) & 1, 1)
 
+        # Verify all 9 shared existing slots keep exact minimum v1 IDs
+        for exp_id, exp_name, exp_sites in (
+            (2, "nraw_rate", 3),
+            (6, "og_active", 3),
+            (8, "og_coded", 2),
+            (11, "og_reduced", 5),
+            (16, "og_plan", 2),
+            (20, "og_dims", 5),
+            (28, "og_cls", 17),
+            (45, "og_budget", 2),
+            (47, "og_nraw_hdr", 2),
+        ):
+            s = LOADER_SLOT_BY_ID[exp_id]
+            self.assertEqual(s.name, exp_name)
+            self.assertEqual(s.mode, "shared")
+            self.assertEqual(len(s.sites), exp_sites)
+
+        # Verify 7 new verified still/precapture slots in sparse IDs 30..36 (10 physical sites)
+        for exp_id, exp_name, exp_mode, exp_kind, exp_sites in (
+            (30, "tdec_e_rel", "single", "cond_skip", 1),
+            (31, "frame_dtor_e", "single", "cond_skip", 1),
+            (32, "still_reserve", "single", "call", 1),
+            (33, "file_prep", "shared", "call", 2),
+            (34, "file_write", "shared", "call", 2),
+            (35, "fe_be_handoff", "single", "call", 1),
+            (36, "precap_submit", "shared", "call", 2),
+        ):
+            s = LOADER_SLOT_BY_ID[exp_id]
+            self.assertEqual(s.name, exp_name)
+            self.assertEqual(s.mode, exp_mode)
+            self.assertEqual(s.tramp_kind, exp_kind)
+            self.assertEqual(len(s.sites), exp_sites)
+
+        # Verify before_only_mask covers exactly tail_regs (26, 27, 59, 60) + cond_skip (30, 31)
+        expected_bom = (1 << 26) | (1 << 27) | (1 << 30) | (1 << 31) | (1 << 59) | (1 << 60)
+        self.assertEqual(LOADER_BEFORE_ONLY_MASK, expected_bom)
+
+        # Archived v1 baseline (nraw-safe) must remain untouched as historical v1 reference (strictly rejected by v2)
         if BASELINE_LOADER_MANIFEST.exists():
             doc = json.loads(BASELINE_LOADER_MANIFEST.read_text(encoding="utf-8"))
-            self.assertEqual(doc["abi_version"], LOADER_ABI_VERSION)
+            self.assertEqual(doc["abi_version"], 1)
             self.assertEqual(doc["loader_id"], "0x2bad793d")
-            self.assertEqual(doc["hook_slots"], [s["name"] for s in LOADER_HOOK_SLOTS])
 
     def test_loader_contains_no_feature_policy_and_preserves_fat32_fallbacks(self) -> None:
         loader_c = (ROOT / "runtime" / "z52_loader.c").read_text(encoding="utf-8")
-        # Resident loader must NOT contain feature implementations or resident 6K plan fallback
+        # Resident loader must NOT contain feature implementations, resident 6K fallback, or RAW business logic
         for forbidden in (
             "z52_resident_movie_plan",
             "z52_og_settings_before",
@@ -66,6 +122,9 @@ class TestLoaderBoundary(unittest.TestCase):
             "z52_log_lut",
             "z52_false_color",
             "z52_shutter_sound",
+            "raw_precapture",
+            "FW_PROP_USER_QUAL",
+            "FW_IMB_PID_HE_STRIP",
         ):
             self.assertNotIn(forbidden, loader_c)
 
@@ -80,53 +139,67 @@ class TestLoaderBoundary(unittest.TestCase):
             'Z52_LOADER_ST_NO_FILE',
             'Z52_LOADER_ST_SKIPPED',
             'Z52_LOADER_ST_BAD_ID',
+            'Z52_LOADER_ST_BAD_ABI',
             'Z52_LOADER_ST_BAD_CRC',
+            'Z52_LOADER_ST_INIT_FAIL',
             'Z52_LOADER_ST_OK',
+            'Z52_LOADER_VALID_SLOT_MASK',
+            'Z52_LOADER_BEFORE_ONLY_MASK',
+            'loader_clear_registrations',
         ):
             self.assertIn(required, loader_c)
 
         # Dispatch hook must immediately return when loaded == 0
         self.assertIn("if (ram->st.magic != Z52_LOADER_MAGIC || ram->st.loaded == 0u)", loader_c)
 
-    @unittest.skipUnless(
-        BASELINE_LOADER_MANIFEST.exists() and shutil.which("clang"),
-        "baseline loader manifest and clang required",
-    )
-    def test_rebuilt_loader_id_and_hash_match_baseline_byte_for_byte(self) -> None:
-        baseline = json.loads(BASELINE_LOADER_MANIFEST.read_text(encoding="utf-8"))
-        with tempfile.TemporaryDirectory() as td:
-            gen_dir = Path(td)
-            dispatch_c = gen_dir / "z52_dispatch.c"
-            dispatch_c.write_text(
-                "/* Auto-generated resident loader tick bridge. */\n"
-                '#include "z52_loader.h"\n\n'
-                "void z52_modules_tick(void) {\n"
-                "    z52_loader_tick();\n"
-                "}\n",
-                encoding="utf-8",
-            )
-            sources = [
-                ROOT / "runtime" / "z52_gate.c",
-                ROOT / "runtime" / "z52_persist.c",
-                ROOT / "runtime" / "z52_fs.c",
-                ROOT / "runtime" / "z52_loader.c",
-                ROOT / "runtime" / "z52_osd.c",
-                ROOT / "runtime" / "z52_fwver.c",
-                dispatch_c,
-            ]
-            blob_pre, syms, _relocs = compile_and_link(
-                sources,
-                CAVE_CODE_START,
-                WL_LOAD_VA,
-                entry="z52_gate_periodic_trampoline",
-                external_symbols=FW_FUNCS,
-                include_dirs=[gen_dir, ROOT / "runtime", ROOT / "firmware" / "z52_c120"],
-            )
-            loader_hash, loader_id = compute_loader_abi_hash(blob_pre)
-            self.assertEqual(hex(loader_id), baseline["loader_id"])
-            self.assertEqual(loader_hash, baseline["loader_hash"])
-            for sym_name, expected_va in baseline["loader_symbols"].items():
-                self.assertEqual(hex(syms[sym_name]), expected_va, f"Loader symbol shifted: {sym_name}")
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_rebuilt_v2_loader_deterministic_hash_id_and_pure_ro(self) -> None:
+        blobs: list[bytes] = []
+        ids: list[int] = []
+        hashes: list[str] = []
+        for _ in range(2):
+            with tempfile.TemporaryDirectory() as td:
+                gen_dir = Path(td)
+                generate_loader_slots_header(gen_dir / "z52_loader_slots_gen.h")
+                tramps_c = generate_loader_tramps_source(gen_dir / "z52_loader_tramps_gen.c")
+                dispatch_c = gen_dir / "z52_dispatch.c"
+                dispatch_c.write_text(
+                    "/* Auto-generated resident loader tick bridge. */\n"
+                    '#include "z52_loader.h"\n\n'
+                    "void z52_modules_tick(void) {\n"
+                    "    z52_loader_tick();\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                sources = [
+                    ROOT / "runtime" / "z52_gate.c",
+                    ROOT / "runtime" / "z52_persist.c",
+                    ROOT / "runtime" / "z52_fs.c",
+                    ROOT / "runtime" / "z52_loader.c",
+                    ROOT / "runtime" / "z52_osd.c",
+                    ROOT / "runtime" / "z52_fwver.c",
+                    tramps_c,
+                    dispatch_c,
+                ]
+                blob_pre, syms, _relocs = compile_and_link(
+                    sources,
+                    CAVE_CODE_START,
+                    WL_LOAD_VA,
+                    entry="z52_gate_periodic_trampoline",
+                    external_symbols=FW_FUNCS,
+                    include_dirs=[gen_dir, ROOT / "runtime", ROOT / "firmware" / "z52_c120"],
+                )
+                loader_hash, pre_crc = compute_loader_abi_hash(blob_pre)
+                loader_id = 1 if pre_crc == 0 else pre_crc
+                blobs.append(blob_pre)
+                ids.append(loader_id)
+                hashes.append(loader_hash)
+                for slot in LOADER_HOOK_SLOTS:
+                    self.assertIn(slot.tramp_sym, syms)
+        self.assertEqual(blobs[0], blobs[1])
+        self.assertEqual(ids[0], ids[1])
+        self.assertEqual(hashes[0], hashes[1])
+        self.assertNotEqual(ids[0], 0)
 
 
 class TestPersistenceCrossModuleBehavior(unittest.TestCase):

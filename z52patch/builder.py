@@ -360,6 +360,8 @@ class PatchBuilder:
             c_sources.append(hooks_c)
             for rec in ctx.hook_chains:
                 hook_ext_syms[rec["orig_sym"]] = rec["orig_callee"]
+                if rec.get("skip_sym"):
+                    hook_ext_syms[rec["skip_sym"]] = rec["skip_va"]
 
         # Generate native Multi-Domain Menu tables & include z52_menu_kit.c if needed
         if menu_specs:
@@ -392,18 +394,26 @@ class PatchBuilder:
         # 5. Install Multi-Domain Menu .data descriptor hooks (delegated to menu_gen)
         apply_menu_hooks(self, ctx, menu_specs)
 
-        # 6. Install build-time shared BL / B hook trampolines
+        # 6. Install build-time shared BL / B / b_cond_skip hook trampolines
         for rec in ctx.hook_chains:
             fn_names = [h["fn"] for h in rec["before"] + rec["after"]]
             is_link = bool(rec.get("link", True))
             kind_lbl = str(rec.get("kind", "bl" if is_link else "b_call"))
-            self.hook_bl(
-                rec["target_va"],
-                rec["orig_callee"],
-                ctx.symbols[rec["trampoline_sym"]],
-                f"shared {kind_lbl} hook {rec['target_va_hex']} -> {rec['trampoline_sym']} ({', '.join(fn_names)})",
-                link=is_link,
-            )
+            if kind_lbl == "b_cond_skip":
+                self.img.put(
+                    rec["target_va"],
+                    branch(rec["target_va"], ctx.symbols[rec["trampoline_sym"]], link=False),
+                    f"shared b_cond_skip hook {rec['target_va_hex']} -> {rec['trampoline_sym']} ({', '.join(fn_names)})",
+                    expected=struct.pack("<I", int(rec["orig_insn"])),
+                )
+            else:
+                self.hook_bl(
+                    rec["target_va"],
+                    rec["orig_callee"],
+                    ctx.symbols[rec["trampoline_sym"]],
+                    f"shared {kind_lbl} hook {rec['target_va_hex']} -> {rec['trampoline_sym']} ({', '.join(fn_names)})",
+                    link=is_link,
+                )
 
         # 7. Apply per-feature binary hooks
         for feat in features:

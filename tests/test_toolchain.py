@@ -163,7 +163,11 @@ class TestAllocators(unittest.TestCase):
         self.assertIn("z52_loader_id_const", src)
 
         with tempfile.TemporaryDirectory() as td:
-            obj = Path(td) / "z52_loader_id.o"
+            from z52patch.wl_patch import generate_loader_slots_header
+
+            td_p = Path(td)
+            generate_loader_slots_header(td_p / "z52_loader_slots_gen.h")
+            obj = td_p / "z52_loader_id.o"
             cmd = [
                 "clang",
                 "--target=aarch64-none-elf",
@@ -174,6 +178,7 @@ class TestAllocators(unittest.TestCase):
                 "-Wextra",
                 "-Werror",
                 "-DZ52_LOADER_ID_VALUE=0xCAFEBABEu",
+                f"-I{td_p}",
                 f"-I{ROOT / 'runtime'}",
                 f"-I{ROOT / 'firmware' / 'z52_c120'}",
                 "-c",
@@ -233,6 +238,51 @@ class TestHookBus(unittest.TestCase):
                 cave_va=0x408D4000,
                 limit_va=0x408E0000,
                 external_symbols={rec["orig_sym"]: rec["orig_callee"]},
+            )
+            self.assertGreater(len(blob), 0)
+            self.assertIn(rec["trampoline_sym"], syms)
+
+    def test_cond_skip_hook_validation_and_static_link(self) -> None:
+        # Reject stage="after" on b_cond_skip
+        with self.assertRaises(ValueError):
+            HookSpec(0x40E765DC, 0x40E765E0, "fn_a", stage="after", kind="b_cond_skip",
+                     skip_va=0x40E765E8, orig_insn=0xF94362E0)
+        # Reject PC-relative orig_insn (cbz x0, +0xc @ 0x40E719F4)
+        with self.assertRaises(ValueError):
+            HookSpec(0x40E719F4, 0x40E719F8, "fn_a", stage="before", kind="b_cond_skip",
+                     skip_va=0x40E71A00, orig_insn=0xB4000060)
+        # Reject wrong fallthrough_va != target_va + 4
+        with self.assertRaises(ValueError):
+            HookSpec(0x40E765DC, 0x40E765E4, "fn_a", stage="before", kind="b_cond_skip",
+                     skip_va=0x40E765E8, orig_insn=0xF94362E0)
+        # Valid b_cond_skip compiles & links cleanly for AArch64
+        specs = [
+            HookSpec(0x40E765DC, 0x40E765E0, "cond_cb", stage="before", priority=20,
+                     kind="b_cond_skip", skip_va=0x40E765E8, orig_insn=0xF94362E0),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            hooks_c = td_path / "z52_hooks.c"
+            records = generate_hooks_source(specs, hooks_c)
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertEqual(rec["kind"], "b_cond_skip")
+            self.assertFalse(rec["link"])
+            self.assertEqual(rec["skip_va"], 0x40E765E8)
+            self.assertEqual(rec["orig_insn"], 0xF94362E0)
+            stubs_c = td_path / "stubs.c"
+            stubs_c.write_text(
+                "#include <stdint.h>\nvoid cond_cb(uint64_t *r) { r[30] = 1ULL; }\n",
+                encoding="utf-8",
+            )
+            blob, syms, _ = compile_and_link(
+                [hooks_c, stubs_c],
+                cave_va=0x408D4000,
+                limit_va=0x408E0000,
+                external_symbols={
+                    rec["orig_sym"]: rec["orig_callee"],
+                    rec["skip_sym"]: rec["skip_va"],
+                },
             )
             self.assertGreater(len(blob), 0)
             self.assertIn(rec["trampoline_sym"], syms)

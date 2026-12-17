@@ -1,13 +1,16 @@
-"""Nikon Z5 II (C1.20) Dynamic SD Patch (`Z52/WL.PATCH`) Builder & Loader ABI Checker.
+"""Nikon Z5 II (C1.20) Dynamic SD Patch (`Z52/WL.PATCH`) Builder & Loader v2 ABI Checker.
 
-Implements the flash-once loader + SD card dynamic patch workflow:
-  - Compiles and links feature C sources at fixed Dual-View W^X addresses:
+Implements the flash-once Loader v2 + SD card dynamic patch workflow:
+  - Parses Layer-1 canonical sparse logical slots (`firmware/z52_c120/loader_slots.py`)
+    into typed `LoaderSlotSpec` / `CallSiteSpec` objects (73 physical sites -> 38 logical slots).
+  - Generates `gen/z52_loader_slots_gen.h` and `gen/z52_loader_tramps_gen.c`.
+  - Verifies every physical call-site instruction/target against stock C1.20 MAIN.
+  - Resolves dynamic feature `HookSpec` subscriptions onto shared/single logical slots.
+  - Compiles & links feature C sources at fixed Dual-View W^X addresses:
       * .text + .rodata -> load_va = 0x40900000 (written via RW alias 0x0A16300000)
       * .data + .bss    -> data_va = 0x0A16580000 (RW- DRAM)
   - Wraps the payload in the 64-byte `WL52` header with IEEE CRC32.
-  - Tracks resident loader ABI/trampoline hash in `loader_manifest.json` and
-    tells the user unambiguously whether they ONLY need to copy `Z52/WL.PATCH`
-    or must reflash `eg2270_loader.bi`.
+  - Enforces strict v2 structured manifest pairing (`loader_manifest.json`) and atomic publish.
 """
 from __future__ import annotations
 
@@ -18,10 +21,11 @@ import os
 import struct
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from firmware.z52_c120.loader_slots import LOADER_SLOT_DEFS
 from firmware.z52_c120.symbols import (
     CAVE_CODE_START,
     FW_DATA,
@@ -33,6 +37,7 @@ from firmware.z52_c120.symbols import (
     STATE_RAM_VA,
 )
 
+from .hooks import HookSpec, is_aarch64_pc_relative
 from .image import DATA_BYTES, DATA_VA, MAIN_BYTES, Image, branch, movk, movz, require, va_to_offset
 from .linker import (
     R_AARCH64_ABS32,
@@ -63,11 +68,13 @@ R_AARCH64_MOVW_UABS_G2 = 267
 R_AARCH64_MOVW_UABS_G2_NC = 268
 R_AARCH64_MOVW_UABS_G3 = 269
 
-# Constants matching runtime/z52_loader_api.h & runtime/z52_loader.h
+# Constants matching runtime/z52_loader_api.h & runtime/z52_loader.h (ABI v2)
 LOADER_TARGET = "z52_c120"
 WL_MAGIC = b"WL52"
 WL_MAGIC_U32 = 0x32354C57
-LOADER_ABI_VERSION = 1
+LOADER_ABI_VERSION = 2
+LOADER_MANIFEST_SCHEMA_VERSION = 2
+LOADER_API_STRUCT_SIZE = 144  # sizeof(z52_loader_api_t) on 64-bit AArch64
 LOADER_MAX_SLOTS = 64
 LOADER_MAX_SUBS = 3
 
@@ -123,96 +130,511 @@ WL_FLAG_AUTO_ARM = 1 << 0
 WL_HEADER_STRUCT = struct.Struct("<4sIIIIIQIIIII12s")
 assert WL_HEADER_STRUCT.size == 64
 
-# Canonical fixed resident trampoline slots (capacity LOADER_MAX_SLOTS = 64; sourced from Layer-1 tables)
-_LOADER_SLOT_NAMES: tuple[str, ...] = (
-    "jpeg_kick_0",
-    "jpeg_kick_1",
-    "nraw_rate_0",
-    "nraw_rate_1",
-    "nraw_rate_2",
-    "lv_window_0",
-    "og_active_0",
-    "og_active_1",
-    "og_coded_0",
-    "og_coded_1",
-    "og_active_2",
-    "og_reduced_0",
-    "og_reduced_1",
-    "og_reduced_2",
-    "og_reduced_3",
-    "og_reduced_4",
-    "og_plan_0",
-    "lv_disp_submit",
-    "og_plan_1",
-    "og_plan_type_mov",
-    "og_dims_0",
-    "og_dims_1",
-    "og_dims_2",
-    "og_dims_3",
-    "og_dims_4",
-    "og_sens_copy",
-    "og_size_6k",
-    "og_size_4k",
-    "og_cls_0",
-    "og_cls_1",
-    "og_cls_2",
-    "og_cls_3",
-    "og_cls_4",
-    "og_cls_5",
-    "og_cls_6",
-    "og_cls_7",
-    "og_cls_8",
-    "og_cls_9",
-    "og_cls_10",
-    "og_cls_11",
-    "og_cls_12",
-    "og_cls_13",
-    "og_cls_14",
-    "og_cls_15",
-    "og_cls_16",
-    "og_budget_0",
-    "og_budget_1",
-    "og_nraw_hdr_0",
-    "og_nraw_hdr_1",
-    "mipu_lv_s1_single",
-    "mipu_lv_s1_dual",
-    "mipu_lv_s2_single",
-    "mipu_lv_s2_dual",
-    "lv_disp_task_submit",
-    "lv_compare",
-    "lv_apply",
-    "lv_window_1",
-    "lv_window_2",
-    "lv_window_3",
-    "lv_mask_0",
-    "lv_mask_1",
-    "avcc_sps",
-    "settings_save",
-)
-assert len(_LOADER_SLOT_NAMES) <= LOADER_MAX_SLOTS
 
+# ---------------------------------------------------------------------------
+# Loader v2 Logical Slot & Physical Call-Site Model
+# ---------------------------------------------------------------------------
 
-def _resolve_hook_entry(name: str) -> tuple[int, int, str]:
-    entry = FW_HOOKS[name]
-    if len(entry) >= 3:
-        return int(entry[0]), int(entry[1]), str(entry[2])
-    return int(entry[0]), int(entry[1]), "bl"
+@dataclass(frozen=True)
+class CallSiteSpec:
+    """One verified physical ROM call site mapped to a Loader v2 logical slot."""
 
+    hook_name: str               # Key in FW_HOOKS (e.g. "og_cls_0", "tdec_e_rel")
+    call_va: int                 # Stock instruction VA
+    orig_callee: int             # Verified stock branch target VA (or fallthrough_va for b_cond_skip)
+    kind: str                    # "bl" | "b_call" | "b_tail_regs" | "b_cond_skip"
+    skip_va: int | None = None   # Only for kind == "b_cond_skip"
+    orig_insn: int | None = None # Only for kind == "b_cond_skip" (exact 32-bit stock word)
 
-LOADER_HOOK_SLOTS: tuple[dict[str, object], ...] = tuple(
-    (
-        lambda idx, sname, resolved: {
-            "id": idx,
-            "name": sname,
-            "call_va": resolved[0],
-            "orig_callee": resolved[1],
-            "kind": resolved[2],
-            "link": (resolved[2] == "bl"),
-            "tramp_sym": f"z52_tramp_{sname}",
+    @property
+    def link(self) -> bool:
+        return self.kind == "bl"
+
+    def to_manifest_dict(self) -> dict[str, object]:
+        d: dict[str, object] = {
+            "hook_name": self.hook_name,
+            "call_va": f"{self.call_va:#010x}",
+            "orig_callee": f"{self.orig_callee:#010x}",
+            "kind": self.kind,
         }
-    )(idx, sname, _resolve_hook_entry(sname))
-    for idx, sname in enumerate(_LOADER_SLOT_NAMES)
-)
+        if self.kind == "b_cond_skip":
+            assert self.skip_va is not None and self.orig_insn is not None
+            d["skip_va"] = f"{self.skip_va:#010x}"
+            d["orig_insn"] = f"{self.orig_insn:#010x}"
+        return d
+
+
+@dataclass(frozen=True)
+class LoaderSlotSpec:
+    """One logical resident Loader v2 trampoline slot (sparse ID in 0..63)."""
+
+    id: int                          # Stable sparse ID in 0..63
+    name: str                        # Logical slot name (e.g. "og_cls", "tdec_e_rel")
+    mode: str                        # "shared" | "single"
+    orig_callee: int                 # Common stock target VA (or fallthrough_va for cond_skip)
+    orig_sym: str                    # Linker symbol in FW_FUNCS (or fallthrough_sym for cond_skip)
+    tramp_kind: str                  # "call" | "tail_regs" | "cond_skip"
+    tramp_sym: str                   # Generated symbol: f"z52_tramp_{name}"
+    sites: tuple[CallSiteSpec, ...]  # >=1 physical ROM call sites
+    skip_va: int | None = None       # Only for tramp_kind == "cond_skip"
+    skip_sym: str | None = None      # Only for tramp_kind == "cond_skip"
+    orig_insn: int | None = None     # Only for tramp_kind == "cond_skip"
+
+    @property
+    def before_only(self) -> bool:
+        return self.tramp_kind in ("tail_regs", "cond_skip")
+
+    def to_manifest_dict(self) -> dict[str, object]:
+        d: dict[str, object] = {
+            "id": self.id,
+            "name": self.name,
+            "mode": self.mode,
+            "tramp_kind": self.tramp_kind,
+            "tramp_sym": self.tramp_sym,
+            "orig_sym": self.orig_sym,
+            "orig_callee": f"{self.orig_callee:#010x}",
+            "sites": [site.to_manifest_dict() for site in self.sites],
+        }
+        if self.tramp_kind == "cond_skip":
+            assert self.skip_sym is not None and self.skip_va is not None and self.orig_insn is not None
+            d["skip_sym"] = self.skip_sym
+            d["skip_va"] = f"{self.skip_va:#010x}"
+            d["orig_insn"] = f"{self.orig_insn:#010x}"
+        return d
+
+
+def _resolve_hook_entry(
+    hook_name: str,
+    fw_hooks: Mapping[str, tuple[object, ...]] = FW_HOOKS,
+) -> CallSiteSpec:
+    if hook_name not in fw_hooks:
+        raise ValueError(f"Unknown FW_HOOKS key in loader slot definition: {hook_name!r}")
+    entry = fw_hooks[hook_name]
+    if len(entry) == 2:
+        call_va, orig_callee = int(entry[0]), int(entry[1])  # type: ignore[arg-type]
+        return CallSiteSpec(hook_name=hook_name, call_va=call_va, orig_callee=orig_callee, kind="bl")
+    if len(entry) == 3:
+        call_va, orig_callee, kind = int(entry[0]), int(entry[1]), str(entry[2])  # type: ignore[arg-type]
+        if kind not in ("bl", "b_call", "b_tail_regs"):
+            raise ValueError(f"Unsupported 3-tuple hook kind for '{hook_name}': {kind!r}")
+        return CallSiteSpec(hook_name=hook_name, call_va=call_va, orig_callee=orig_callee, kind=kind)
+    if len(entry) == 5:
+        call_va = int(entry[0])       # type: ignore[arg-type]
+        fallthrough = int(entry[1])   # type: ignore[arg-type]
+        kind = str(entry[2])
+        skip_va = int(entry[3])       # type: ignore[arg-type]
+        orig_insn = int(entry[4])     # type: ignore[arg-type]
+        if kind != "b_cond_skip":
+            raise ValueError(f"Unsupported 5-tuple hook kind for '{hook_name}': {kind!r}")
+        return CallSiteSpec(
+            hook_name=hook_name,
+            call_va=call_va,
+            orig_callee=fallthrough,
+            kind=kind,
+            skip_va=skip_va,
+            orig_insn=orig_insn,
+        )
+    raise ValueError(f"Invalid FW_HOOKS tuple length for '{hook_name}': {len(entry)}")
+
+
+def parse_loader_slots(
+    slot_defs: Iterable[Mapping[str, object]],
+    *,
+    fw_hooks: Mapping[str, tuple[object, ...]] = FW_HOOKS,
+    fw_funcs: Mapping[str, int] = FW_FUNCS,
+) -> tuple[LoaderSlotSpec, ...]:
+    """Parse & strictly validate Layer-1 sparse slot definitions into LoaderSlotSpec tuples."""
+    parsed: list[LoaderSlotSpec] = []
+    seen_ids: set[int] = set()
+    seen_names: set[str] = set()
+    seen_hooks: set[str] = set()
+    seen_vas: dict[int, str] = {}
+    prev_id = -1
+
+    for raw in slot_defs:
+        sid = raw.get("id")
+        if isinstance(sid, bool) or not isinstance(sid, int) or not (0 <= sid < LOADER_MAX_SLOTS):
+            raise ValueError(f"Loader slot id out of range (0..{LOADER_MAX_SLOTS - 1}): {sid!r}")
+        if sid in seen_ids:
+            raise ValueError(f"Duplicate loader slot id: {sid}")
+        if sid <= prev_id:
+            raise ValueError(f"Loader slot definitions must be strictly sorted by id ({sid} <= {prev_id})")
+        prev_id = sid
+        seen_ids.add(sid)
+
+        name = raw.get("name")
+        if not isinstance(name, str) or not name.isidentifier():
+            raise ValueError(f"Invalid loader slot name for id={sid}: {name!r}")
+        if name in seen_names:
+            raise ValueError(f"Duplicate loader slot name: {name!r}")
+        seen_names.add(name)
+
+        mode = raw.get("mode")
+        if mode not in ("single", "shared"):
+            raise ValueError(f"Invalid loader slot mode for '{name}': {mode!r}")
+
+        tramp_kind = raw.get("tramp_kind")
+        if tramp_kind not in ("call", "tail_regs", "cond_skip"):
+            raise ValueError(f"Invalid loader slot tramp_kind for '{name}': {tramp_kind!r}")
+
+        orig_sym = raw.get("orig_sym")
+        if not isinstance(orig_sym, str) or orig_sym not in fw_funcs:
+            raise ValueError(f"Loader slot '{name}' orig_sym not found in FW_FUNCS: {orig_sym!r}")
+        orig_callee = int(fw_funcs[orig_sym])
+
+        raw_hooks = raw.get("hooks")
+        if not isinstance(raw_hooks, (tuple, list)) or len(raw_hooks) == 0:
+            raise ValueError(f"Loader slot '{name}' must declare >=1 hook key")
+        if mode == "single" and len(raw_hooks) != 1:
+            raise ValueError(f"Single loader slot '{name}' must have exactly 1 site, got {len(raw_hooks)}")
+        if mode == "shared":
+            if tramp_kind != "call":
+                raise ValueError(f"Shared loader slot '{name}' only supports tramp_kind='call', got {tramp_kind!r}")
+            if len(raw_hooks) < 2:
+                raise ValueError(f"Shared loader slot '{name}' must have >=2 sites, got {len(raw_hooks)}")
+
+        sites: list[CallSiteSpec] = []
+        for hkey in raw_hooks:
+            if not isinstance(hkey, str):
+                raise ValueError(f"Loader slot '{name}' has non-string hook key: {hkey!r}")
+            if hkey in seen_hooks:
+                raise ValueError(f"Duplicate hook key across loader slots: {hkey!r}")
+            seen_hooks.add(hkey)
+            site = _resolve_hook_entry(hkey, fw_hooks=fw_hooks)
+            if (site.call_va & 3) != 0 or (site.orig_callee & 3) != 0:
+                raise ValueError(f"Unaligned VA in loader slot '{name}' site '{hkey}'")
+            if site.call_va in seen_vas:
+                raise ValueError(
+                    f"Duplicate physical call_va {site.call_va:#x} across loader slots "
+                    f"('{seen_vas[site.call_va]}' and '{hkey}')"
+                )
+            seen_vas[site.call_va] = hkey
+            if site.orig_callee != orig_callee:
+                raise ValueError(
+                    f"Loader slot '{name}' site '{hkey}' orig_callee {site.orig_callee:#x} != "
+                    f"FW_FUNCS['{orig_sym}'] ({orig_callee:#x})"
+                )
+            if tramp_kind == "call" and site.kind not in ("bl", "b_call"):
+                raise ValueError(f"Loader slot '{name}' (call) incompatible with site kind '{site.kind}'")
+            if tramp_kind == "tail_regs" and site.kind != "b_tail_regs":
+                raise ValueError(f"Loader slot '{name}' (tail_regs) incompatible with site kind '{site.kind}'")
+            if tramp_kind == "cond_skip" and site.kind != "b_cond_skip":
+                raise ValueError(f"Loader slot '{name}' (cond_skip) incompatible with site kind '{site.kind}'")
+            sites.append(site)
+
+        skip_sym: str | None = None
+        skip_va: int | None = None
+        orig_insn: int | None = None
+        if tramp_kind == "cond_skip":
+            raw_skip_sym = raw.get("skip_sym")
+            if not isinstance(raw_skip_sym, str) or raw_skip_sym not in fw_funcs:
+                raise ValueError(f"cond_skip slot '{name}' requires valid skip_sym in FW_FUNCS: {raw_skip_sym!r}")
+            skip_sym = raw_skip_sym
+            skip_va = int(fw_funcs[skip_sym])
+            site0 = sites[0]
+            if site0.orig_callee != site0.call_va + 4:
+                raise ValueError(
+                    f"cond_skip slot '{name}' fallthrough {site0.orig_callee:#x} != call_va+4 ({site0.call_va + 4:#x})"
+                )
+            if site0.skip_va != skip_va or skip_va == site0.call_va or (skip_va & 3) != 0:
+                raise ValueError(
+                    f"cond_skip slot '{name}' skip_va {site0.skip_va!r} != FW_FUNCS['{skip_sym}'] ({skip_va:#x})"
+                )
+            if site0.orig_insn is None or not (0 <= site0.orig_insn <= 0xFFFFFFFF):
+                raise ValueError(f"cond_skip slot '{name}' missing valid 32-bit orig_insn")
+            if is_aarch64_pc_relative(site0.orig_insn):
+                raise ValueError(
+                    f"cond_skip slot '{name}' forbids PC-relative orig_insn {site0.orig_insn:#010x}"
+                )
+            orig_insn = site0.orig_insn
+        elif raw.get("skip_sym") is not None:
+            raise ValueError(f"Non-cond_skip slot '{name}' must not declare skip_sym")
+
+        parsed.append(
+            LoaderSlotSpec(
+                id=sid,
+                name=name,
+                mode=str(mode),
+                orig_callee=orig_callee,
+                orig_sym=orig_sym,
+                tramp_kind=str(tramp_kind),
+                tramp_sym=f"z52_tramp_{name}",
+                sites=tuple(sites),
+                skip_va=skip_va,
+                skip_sym=skip_sym,
+                orig_insn=orig_insn,
+            )
+        )
+
+    if not parsed:
+        raise ValueError("Loader slot definition list cannot be empty")
+    return tuple(parsed)
+
+
+def compute_slot_valid_mask(slots: Iterable[LoaderSlotSpec]) -> int:
+    """Compute the 64-bit sparse valid-slot bitmap for Loader v2."""
+    mask = 0
+    for s in slots:
+        require(0 <= s.id < LOADER_MAX_SLOTS, f"Slot id out of range: {s.id}")
+        bit = 1 << s.id
+        require((mask & bit) == 0, f"Duplicate slot id in bitmap: {s.id}")
+        mask |= bit
+    return mask
+
+
+def compute_before_only_mask(slots: Iterable[LoaderSlotSpec]) -> int:
+    """Compute the 64-bit bitmap of slots that only allow stage='before' (tail_regs & cond_skip)."""
+    mask = 0
+    for s in slots:
+        if s.before_only:
+            mask |= 1 << s.id
+    return mask
+
+
+LOADER_HOOK_SLOTS: tuple[LoaderSlotSpec, ...] = parse_loader_slots(LOADER_SLOT_DEFS)
+LOADER_CALL_SITES: tuple[CallSiteSpec, ...] = tuple(site for s in LOADER_HOOK_SLOTS for site in s.sites)
+LOADER_VALID_SLOT_MASK: int = compute_slot_valid_mask(LOADER_HOOK_SLOTS)
+LOADER_BEFORE_ONLY_MASK: int = compute_before_only_mask(LOADER_HOOK_SLOTS)
+LOADER_SLOT_BY_ID: dict[int, LoaderSlotSpec] = {s.id: s for s in LOADER_HOOK_SLOTS}
+LOADER_SLOT_BY_NAME: dict[str, LoaderSlotSpec] = {s.name: s for s in LOADER_HOOK_SLOTS}
+LOADER_SLOT_BY_VA: dict[int, tuple[LoaderSlotSpec, CallSiteSpec]] = {
+    site.call_va: (s, site) for s in LOADER_HOOK_SLOTS for site in s.sites
+}
+assert len(LOADER_HOOK_SLOTS) <= LOADER_MAX_SLOTS
+
+
+def verify_loader_slots_against_image(
+    img: Image,
+    slots: Iterable[LoaderSlotSpec] = LOADER_HOOK_SLOTS,
+) -> None:
+    """Verify every physical call site's exact stock 32-bit instruction & target against stock MAIN."""
+    seen_vas: dict[int, str] = {}
+    for slot in slots:
+        for site in slot.sites:
+            if site.call_va in seen_vas:
+                raise ValueError(
+                    f"Duplicate physical call_va {site.call_va:#x}: '{seen_vas[site.call_va]}' vs '{site.hook_name}'"
+                )
+            seen_vas[site.call_va] = site.hook_name
+            actual = img.read(site.call_va, 4)
+            if site.kind == "b_cond_skip":
+                require(site.orig_insn is not None, f"Missing orig_insn for b_cond_skip '{site.hook_name}'")
+                assert site.orig_insn is not None
+                require(
+                    not is_aarch64_pc_relative(site.orig_insn),
+                    f"PC-relative orig_insn forbidden for b_cond_skip '{site.hook_name}': {site.orig_insn:#010x}",
+                )
+                require(
+                    site.orig_callee == site.call_va + 4,
+                    f"Invalid fallthrough_va for b_cond_skip '{site.hook_name}': {site.orig_callee:#x}",
+                )
+                require(
+                    site.skip_va is not None and (site.skip_va & 3) == 0 and site.skip_va != site.call_va,
+                    f"Invalid skip_va for b_cond_skip '{site.hook_name}': {site.skip_va!r}",
+                )
+                expected = struct.pack("<I", site.orig_insn)
+                if actual != expected:
+                    got_w = struct.unpack("<I", actual)[0]
+                    raise ValueError(
+                        f"Stock instruction mismatch for b_cond_skip '{site.hook_name}' at {site.call_va:#x}: "
+                        f"got {got_w:#010x}, expected {site.orig_insn:#010x}"
+                    )
+            else:
+                expected = branch(site.call_va, site.orig_callee, link=site.link)
+                if actual != expected:
+                    got_w = struct.unpack("<I", actual)[0]
+                    exp_w = struct.unpack("<I", expected)[0]
+                    raise ValueError(
+                        f"Stock branch mismatch for '{site.hook_name}' ({site.kind}) at {site.call_va:#x} -> "
+                        f"{site.orig_callee:#x}: got {got_w:#010x}, expected {exp_w:#010x}"
+                    )
+
+
+def generate_loader_slots_header(
+    out_h: Path,
+    slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
+) -> Path:
+    """Emit gen/z52_loader_slots_gen.h from the canonical sparse logical slot table."""
+    valid_mask = compute_slot_valid_mask(slots)
+    before_only_mask = compute_before_only_mask(slots)
+    max_id = max(s.id for s in slots)
+    phys_count = sum(len(s.sites) for s in slots)
+
+    lines: list[str] = [
+        "/* Auto-generated Loader v2 sparse logical slot table. Do not edit. */",
+        "#ifndef Z52_LOADER_SLOTS_GEN_H",
+        "#define Z52_LOADER_SLOTS_GEN_H",
+        "",
+        f"#define Z52_LOADER_ACTIVE_SLOT_COUNT   {len(slots)}u",
+        f"#define Z52_LOADER_MAX_ACTIVE_SLOT_ID  {max_id}u",
+        f"#define Z52_LOADER_PHYSICAL_SITE_COUNT {phys_count}u",
+        f"#define Z52_LOADER_VALID_SLOT_MASK     {valid_mask:#018x}ULL",
+        f"#define Z52_LOADER_BEFORE_ONLY_MASK    {before_only_mask:#018x}ULL",
+        "",
+        "/* Active sparse logical slot IDs (0..63; unassigned holes are rejected at runtime) */",
+    ]
+    for s in slots:
+        macro = f"Z52_HOOK_{s.name.upper()}"
+        site_desc = f"{len(s.sites)} site{'s' if len(s.sites) != 1 else ''}"
+        lines.append(f"#define {macro:<32} {s.id}u /* {s.mode}, {s.tramp_kind}, {site_desc} -> {s.orig_sym} */")
+    lines.extend(["", "/* Resident trampoline entry points (defined in gen/z52_loader_tramps_gen.c) */"])
+    for s in slots:
+        lines.append(f"void {s.tramp_sym}(void);")
+    lines.extend(["", "#endif /* Z52_LOADER_SLOTS_GEN_H */", ""])
+
+    out_h.parent.mkdir(parents=True, exist_ok=True)
+    out_h.write_text("\n".join(lines), encoding="utf-8")
+    return out_h
+
+
+def generate_loader_tramps_source(
+    out_c: Path,
+    slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
+) -> Path:
+    """Emit gen/z52_loader_tramps_gen.c instantiating all resident Loader v2 trampolines."""
+    lines: list[str] = [
+        "/* Auto-generated Loader v2 resident AArch64 trampolines. Do not edit. */",
+        '#include "z52_loader.h"',
+        '#include "z52_loader_slots_gen.h"',
+        "",
+    ]
+    for s in slots:
+        if s.tramp_kind == "call":
+            lines.append(f'Z52_DEFINE_TRAMPOLINE({s.tramp_sym}, "{s.id}", "{s.orig_sym}")')
+        elif s.tramp_kind == "tail_regs":
+            lines.append(f'Z52_DEFINE_TRAMPOLINE_TAIL_REGS({s.tramp_sym}, "{s.id}", "{s.orig_sym}")')
+        elif s.tramp_kind == "cond_skip":
+            assert s.orig_insn is not None and s.skip_sym is not None
+            lines.append(
+                f'Z52_DEFINE_COND_SKIP_TRAMPOLINE({s.tramp_sym}, "{s.id}", '
+                f'"{s.orig_insn:#010x}", "{s.orig_sym}", "{s.skip_sym}")'
+            )
+        else:
+            raise ValueError(f"Unsupported tramp_kind: {s.tramp_kind!r}")
+    lines.append("")
+
+    out_c.parent.mkdir(parents=True, exist_ok=True)
+    out_c.write_text("\n".join(lines), encoding="utf-8")
+    return out_c
+
+
+def resolve_hook_specs_to_slots(
+    hook_specs: Iterable[HookSpec],
+    *,
+    slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
+) -> tuple[list[str], list[tuple[int, int, str]]]:
+    """Resolve feature HookSpecs onto Loader v2 logical slots with strict group-subscription invariants.
+
+    For every logical slot (in ascending ID order):
+      - Sorts each physical site's `before` and `after` subscriptions by `(priority, discovery_order)`
+        preserving multiplicity.
+      - For `shared` slots, compares the full `(before_seq, after_seq)` across ALL physical sites:
+          * All empty -> skip slot.
+          * All identical -> register ONE sequence for the logical slot.
+          * Any partial subscription, order difference, or multiplicity difference -> raise ValueError.
+      - Enforces `<= LOADER_MAX_SUBS` (3) per logical slot per stage (never summing duplicates across
+        sites of a shared slot) and rejects `after` on `tail_regs` and `cond_skip` slots.
+    """
+    site_lookup: dict[int, tuple[LoaderSlotSpec, CallSiteSpec]] = {}
+    for slot in slots:
+        for site in slot.sites:
+            if site.call_va in site_lookup:
+                raise ValueError(f"Duplicate physical call_va {site.call_va:#x} in loader slots")
+            site_lookup[site.call_va] = (slot, site)
+
+    per_site: dict[int, dict[str, list[tuple[int, int, str]]]] = {
+        va: {"before": [], "after": []} for va in site_lookup
+    }
+
+    for discovery_order, hs in enumerate(hook_specs):
+        if hs.target_va not in site_lookup:
+            raise ValueError(
+                f"HookSpec targets {hs.target_va:#x} ({hs.fn}) which is not in LOADER_HOOK_SLOTS; "
+                "add a fixed trampoline to the resident loader and reflash."
+            )
+        slot, site = site_lookup[hs.target_va]
+        if hs.orig_callee != site.orig_callee:
+            raise ValueError(
+                f"HookSpec at {hs.target_va:#x} ({hs.fn}) has orig_callee {hs.orig_callee:#x}, "
+                f"but loader slot '{slot.name}' site '{site.hook_name}' expects {site.orig_callee:#x}."
+            )
+        if hs.kind != site.kind:
+            raise ValueError(
+                f"HookSpec at {hs.target_va:#x} ({hs.fn}) has kind '{hs.kind}', "
+                f"but loader slot '{slot.name}' site '{site.hook_name}' expects '{site.kind}'."
+            )
+        if hs.kind == "b_cond_skip":
+            if hs.skip_va != site.skip_va or hs.orig_insn != site.orig_insn:
+                raise ValueError(
+                    f"HookSpec b_cond_skip at {hs.target_va:#x} ({hs.fn}) skip_va/orig_insn mismatch "
+                    f"against loader slot '{slot.name}'."
+                )
+        if hs.stage == "after" and slot.before_only:
+            raise ValueError(
+                f"Loader slot '{slot.name}' (id={slot.id}, kind={slot.tramp_kind}) rejects stage='after'."
+            )
+        per_site[site.call_va][hs.stage].append((hs.priority, discovery_order, hs.fn))
+
+    used_slots: list[str] = []
+    hook_regs: list[tuple[int, int, str]] = []
+
+    for slot in sorted(slots, key=lambda s: s.id):
+        site_seqs: list[tuple[CallSiteSpec, tuple[str, ...], tuple[str, ...]]] = []
+        for site in slot.sites:
+            b_sorted = sorted(per_site[site.call_va]["before"], key=lambda t: (t[0], t[1]))
+            a_sorted = sorted(per_site[site.call_va]["after"], key=lambda t: (t[0], t[1]))
+            b_seq = tuple(fn for _p, _o, fn in b_sorted)
+            a_seq = tuple(fn for _p, _o, fn in a_sorted)
+            site_seqs.append((site, b_seq, a_seq))
+
+        if all(not b and not a for _site, b, a in site_seqs):
+            continue
+
+        ref_site, ref_before, ref_after = site_seqs[0]
+        if slot.mode == "shared":
+            for other_site, ob, oa in site_seqs[1:]:
+                if (ob, oa) != (ref_before, ref_after):
+                    raise ValueError(
+                        f"Shared loader slot '{slot.name}' (id={slot.id}) has inconsistent subscriptions across "
+                        f"sites: '{ref_site.hook_name}' ({ref_site.call_va:#x}) has "
+                        f"before={ref_before}, after={ref_after}, but '{other_site.hook_name}' "
+                        f"({other_site.call_va:#x}) has before={ob}, after={oa}"
+                    )
+
+        if slot.before_only and ref_after:
+            raise ValueError(
+                f"Loader slot '{slot.name}' (id={slot.id}, kind={slot.tramp_kind}) rejects stage='after'"
+            )
+        if len(ref_before) > LOADER_MAX_SUBS:
+            raise ValueError(
+                f"Loader trampoline slot '{slot.name}' (id={slot.id}) stage=before exceeded "
+                f"Z52_LOADER_MAX_SUBS ({LOADER_MAX_SUBS}): got {len(ref_before)}"
+            )
+        if len(ref_after) > LOADER_MAX_SUBS:
+            raise ValueError(
+                f"Loader trampoline slot '{slot.name}' (id={slot.id}) stage=after exceeded "
+                f"Z52_LOADER_MAX_SUBS ({LOADER_MAX_SUBS}): got {len(ref_after)}"
+            )
+
+        used_slots.append(slot.name)
+        for fn in ref_before:
+            hook_regs.append((slot.id, 0, fn))
+        for fn in ref_after:
+            hook_regs.append((slot.id, 1, fn))
+
+    return used_slots, hook_regs
+
+
+def resolve_dynamic_hook_registrations(
+    features: Iterable[object],
+    *,
+    slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
+) -> tuple[list[str], list[tuple[int, int, str]]]:
+    """Collect HookSpecs from resolved Feature objects and map them to Loader v2 logical slots."""
+    all_specs: list[HookSpec] = []
+    for feat in features:
+        all_specs.extend(feat.hooks())  # type: ignore[attr-defined]
+    return resolve_hook_specs_to_slots(all_specs, slots=slots)
 
 
 @dataclass(frozen=True)
@@ -344,14 +766,14 @@ def validate_wl_patch(
     *,
     expected_abi: int = LOADER_ABI_VERSION,
     expected_loader_id: int = 0,
-    require_nonzero_loader_id: bool = False,
+    require_nonzero_loader_id: bool | None = None,
     expected_load_va: int = WL_LOAD_VA,
     expected_data_va: int = WL_DATA_VA,
     max_code_size: int = WL_CODE_MAX,
     max_data_size: int = WL_DATA_MAX,
     max_file_size: int = WL_FILE_MAX,
 ) -> WlPatchHeader:
-    """Validate `WL52` header, ABI version, loader_id, bounds, and IEEE CRC32."""
+    """Validate `WL52` header, ABI version, strict non-zero loader_id (v2), bounds, and IEEE CRC32."""
     hdr, code_bytes, data_bytes = unpack_wl_patch(raw)
     if hdr.magic != WL_MAGIC:
         raise ValueError(f"Bad WL.PATCH magic: {hdr.magic!r} (expected {WL_MAGIC!r})")
@@ -360,9 +782,10 @@ def validate_wl_patch(
             f"WL.PATCH ABI version mismatch: patch has v{hdr.abi_version}, "
             f"resident loader requires v{expected_abi} (reflash loader)"
         )
-    if require_nonzero_loader_id and hdr.loader_id == 0:
-        raise ValueError("WL.PATCH loader_id must be non-zero for paired builds")
-    if expected_loader_id != 0 and (require_nonzero_loader_id or hdr.loader_id != 0) and hdr.loader_id != expected_loader_id:
+    enforce_nonzero = (expected_abi >= 2) if require_nonzero_loader_id is None else require_nonzero_loader_id
+    if enforce_nonzero and hdr.loader_id == 0:
+        raise ValueError("WL.PATCH loader_id must be non-zero in ABI v2 / paired builds")
+    if expected_loader_id != 0 and (enforce_nonzero or hdr.loader_id != 0) and hdr.loader_id != expected_loader_id:
         raise ValueError(
             f"WL.PATCH loader_id mismatch: patch={hdr.loader_id:#010x}, "
             f"resident={expected_loader_id:#010x} (reflash loader)"
@@ -610,6 +1033,7 @@ def build_wl_patch(
     include_dirs: list[Path] | None = None,
     external_symbols: dict[str, int] | None = None,
     entry: str = "wl_patch_init",
+    abi_version: int = LOADER_ABI_VERSION,
     loader_id: int = 0,
     feature_mask: int = 0xFFFFFFFF,
     build_tag: str = "z52-dev",
@@ -670,6 +1094,7 @@ def build_wl_patch(
             entry_va=syms[entry],
             data_bytes=data_bytes,
             bss_size=bss_size,
+            abi_version=abi_version,
             loader_id=loader_id,
             flags=flags,
             load_va=load_va,
@@ -681,7 +1106,9 @@ def build_wl_patch(
         )
         hdr = validate_wl_patch(
             patch_bytes,
+            expected_abi=abi_version,
             expected_loader_id=loader_id,
+            require_nonzero_loader_id=(loader_id != 0),
             expected_load_va=load_va,
             expected_data_va=data_va,
             max_code_size=eff_code_max,
@@ -694,7 +1121,7 @@ def build_wl_patch(
 
 
 # ---------------------------------------------------------------------------
-# Resident Loader Manifest, Pairing Verification & Reflash Detection
+# Resident Loader Manifest (v2 Structured), Pairing Verification & Reflash Detection
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -703,8 +1130,15 @@ class ValidatedLoaderManifest:
     schema_version: int
     target: str
     abi_version: int
+    api_size: int
     loader_id: int
     loader_hash: str
+    pre_backfill_sha256: str
+    pre_backfill_crc32: int
+    post_backfill_main_sha256: str | None
+    slot_count: int
+    slot_valid_mask: int
+    before_only_mask: int
     load_va: int
     code_max: int
     data_va: int
@@ -712,6 +1146,7 @@ class ValidatedLoaderManifest:
     state_ram_va: int
     loader_ram_va: int
     hook_slots: tuple[str, ...]
+    slots: tuple[LoaderSlotSpec, ...]
     symbols: dict[str, int]
     baseline_source: str
     verified_loader_main: bool
@@ -744,10 +1179,11 @@ def _is_sha256_hex(raw: object) -> bool:
     return all(ch in "0123456789abcdefABCDEF" for ch in raw)
 
 
-def _extract_manifest_slots(raw_slots: object) -> tuple[list[str], list[dict[str, object]] | None]:
-    """Parse v1 (`list[str]`) or v2 (`list[dict]`) `hook_slots` cleanly."""
+def _extract_manifest_slots(doc: Mapping[str, object]) -> tuple[list[str], list[dict[str, object]] | None]:
+    """Extract slot names and optional structured slot dicts from v2 ('slots') or v1 ('hook_slots')."""
+    raw_slots = doc.get("slots") if "slots" in doc else doc.get("hook_slots")
     if not isinstance(raw_slots, list) or len(raw_slots) == 0:
-        raise ValueError("Loader manifest 'hook_slots' must be a non-empty list")
+        raise ValueError("Loader manifest 'slots' / 'hook_slots' must be a non-empty list")
 
     first = raw_slots[0]
     if isinstance(first, str):
@@ -763,51 +1199,68 @@ def _extract_manifest_slots(raw_slots: object) -> tuple[list[str], list[dict[str
         structured: list[dict[str, object]] = []
         for idx, item in enumerate(raw_slots):
             if not isinstance(item, dict):
-                raise ValueError(f"Loader manifest hook_slots[{idx}] must be an object (mixed slot types forbidden)")
+                raise ValueError(f"Loader manifest slots[{idx}] must be an object (mixed slot types forbidden)")
             sname = item.get("name")
             if not isinstance(sname, str) or not sname.strip():
-                raise ValueError(f"Loader manifest hook_slots[{idx}] missing valid 'name'")
+                raise ValueError(f"Loader manifest slots[{idx}] missing valid 'name'")
             names.append(sname)
             structured.append(item)
         return names, structured
 
-    raise ValueError(f"Loader manifest hook_slots[0] has unsupported type: {type(first).__name__}")
+    raise ValueError(f"Loader manifest slots[0] has unsupported type: {type(first).__name__}")
 
 
-def _validate_slot_list(
-    raw_slots: object,
+def _validate_structured_v2_slots(
+    doc: Mapping[str, object],
     *,
-    expected_slots: tuple[dict[str, object], ...] = LOADER_HOOK_SLOTS,
-    declared_slot_count: object = None,
+    expected_slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
     required_slots: Iterable[str] | None = None,
-) -> tuple[tuple[str, ...], list[dict[str, object]] | None]:
-    """Strictly validate ordered hook_slots against expected_slots (catches count, dupes, unknown, reorder)."""
-    got_names, structured = _extract_manifest_slots(raw_slots)
-    expected_names = [str(s["name"]) for s in expected_slots]
+) -> tuple[tuple[str, ...], int, int]:
+    """Strictly validate v2 structured `slots`, `slot_count`, `slot_valid_mask`, and every physical site."""
+    got_names, structured = _extract_manifest_slots(doc)
+    if structured is None:
+        raise ValueError("Loader v2 manifest must provide structured 'slots' list (flat string list rejected)")
+
+    expected_names = [s.name for s in expected_slots]
     expected_set = set(expected_names)
+    expected_valid_mask = compute_slot_valid_mask(expected_slots)
+    expected_before_only_mask = compute_before_only_mask(expected_slots)
 
-    if declared_slot_count is not None:
-        if isinstance(declared_slot_count, bool) or not isinstance(declared_slot_count, int):
-            raise ValueError(f"Loader manifest 'slot_count' must be an integer, got {declared_slot_count!r}")
-        if declared_slot_count <= 0 or declared_slot_count > LOADER_MAX_SLOTS:
-            raise ValueError(f"Loader manifest 'slot_count' out of range: {declared_slot_count}")
-        if declared_slot_count != len(got_names):
+    declared_count = doc.get("slot_count")
+    if isinstance(declared_count, bool) or not isinstance(declared_count, int):
+        raise ValueError(f"Loader manifest 'slot_count' must be an integer, got {declared_count!r}")
+    if declared_count <= 0 or declared_count > LOADER_MAX_SLOTS:
+        raise ValueError(f"Loader manifest 'slot_count' out of range: {declared_count}")
+    if declared_count != len(got_names) or declared_count != len(expected_slots):
+        raise ValueError(
+            f"Loader manifest slot_count mismatch: declared={declared_count}, list={len(got_names)}, "
+            f"expected={len(expected_slots)}"
+        )
+
+    if "slot_valid_mask" not in doc:
+        raise ValueError("Loader v2 manifest missing required 'slot_valid_mask'")
+    got_valid_mask = _parse_uint(doc["slot_valid_mask"], "slot_valid_mask")
+    if got_valid_mask != expected_valid_mask:
+        raise ValueError(
+            f"Loader manifest slot_valid_mask mismatch: got {got_valid_mask:#018x}, "
+            f"expected {expected_valid_mask:#018x}"
+        )
+
+    got_before_only_mask = expected_before_only_mask
+    if "before_only_mask" in doc:
+        got_before_only_mask = _parse_uint(doc["before_only_mask"], "before_only_mask")
+        if got_before_only_mask != expected_before_only_mask:
             raise ValueError(
-                f"Loader manifest slot_count ({declared_slot_count}) does not match "
-                f"len(hook_slots) ({len(got_names)})"
-            )
-        if declared_slot_count != len(expected_names):
-            raise ValueError(
-                f"Loader manifest slot_count mismatch: manifest declares {declared_slot_count} slots, "
-                f"expected {len(expected_names)}"
+                f"Loader manifest before_only_mask mismatch: got {got_before_only_mask:#018x}, "
+                f"expected {expected_before_only_mask:#018x}"
             )
 
-    seen: set[str] = set()
+    seen_names: set[str] = set()
     dups: list[str] = []
     for sname in got_names:
-        if sname in seen and sname not in dups:
+        if sname in seen_names and sname not in dups:
             dups.append(sname)
-        seen.add(sname)
+        seen_names.add(sname)
     if dups:
         raise ValueError(f"Loader manifest has duplicate hook slot(s): {', '.join(dups)}")
 
@@ -815,80 +1268,126 @@ def _validate_slot_list(
     if unknown:
         raise ValueError(f"Loader manifest has unknown hook slot(s): {', '.join(unknown[:8])}")
 
-    if len(got_names) != len(expected_names):
-        missing = [sname for sname in expected_names if sname not in seen]
-        suffix = f" (missing: {', '.join(missing[:8])}{', ...' if len(missing) > 8 else ''})" if missing else ""
-        raise ValueError(
-            f"Loader manifest hook_slots count mismatch: manifest has {len(got_names)} slots, "
-            f"expected {len(expected_names)}{suffix}"
-        )
-
     if got_names != expected_names:
         for idx, (got_n, exp_n) in enumerate(zip(got_names, expected_names)):
             if got_n != exp_n:
                 raise ValueError(
-                    f"Loader manifest hook_slots order mismatch at slot #{idx}: "
+                    f"Loader manifest slots order mismatch at index #{idx}: "
                     f"manifest has '{got_n}', expected '{exp_n}'"
                 )
 
-    if structured is not None:
-        for idx, (entry, exp) in enumerate(zip(structured, expected_slots)):
-            if "id" in entry:
-                eid = entry["id"]
-                if isinstance(eid, bool) or not isinstance(eid, int) or eid != int(exp["id"]):
-                    raise ValueError(
-                        f"Loader manifest hook_slots[{idx}] ('{exp['name']}') id mismatch: "
-                        f"got {eid!r}, expected {exp['id']}"
-                    )
-            if "call_va" in entry:
-                cva = _parse_uint(entry["call_va"], f"hook_slots[{idx}].call_va")
-                if cva != int(exp["call_va"]):
-                    raise ValueError(
-                        f"Loader manifest hook_slots[{idx}] ('{exp['name']}') call_va mismatch: "
-                        f"got {cva:#x}, expected {int(exp['call_va']):#x}"
-                    )
-            if "orig_callee" in entry:
-                oc = _parse_uint(entry["orig_callee"], f"hook_slots[{idx}].orig_callee")
-                if oc != int(exp["orig_callee"]):
-                    raise ValueError(
-                        f"Loader manifest hook_slots[{idx}] ('{exp['name']}') orig_callee mismatch: "
-                        f"got {oc:#x}, expected {int(exp['orig_callee']):#x}"
-                    )
-            if "kind" in entry and entry["kind"] != exp["kind"]:
+    seen_ids: set[int] = set()
+    seen_vas: set[int] = set()
+    for idx, (entry, exp) in enumerate(zip(structured, expected_slots)):
+        eid = entry.get("id")
+        if isinstance(eid, bool) or not isinstance(eid, int) or eid != exp.id:
+            raise ValueError(
+                f"Loader manifest slots[{idx}] ('{exp.name}') id mismatch: got {eid!r}, expected {exp.id}"
+            )
+        if eid in seen_ids:
+            raise ValueError(f"Duplicate slot id {eid} in manifest")
+        seen_ids.add(eid)
+
+        if entry.get("mode") != exp.mode:
+            raise ValueError(
+                f"Loader manifest slots[{idx}] ('{exp.name}') mode mismatch: got {entry.get('mode')!r}, expected {exp.mode!r}"
+            )
+        if entry.get("tramp_kind") != exp.tramp_kind:
+            raise ValueError(
+                f"Loader manifest slots[{idx}] ('{exp.name}') tramp_kind mismatch: "
+                f"got {entry.get('tramp_kind')!r}, expected {exp.tramp_kind!r}"
+            )
+        if "tramp_sym" in entry and entry.get("tramp_sym") != exp.tramp_sym:
+            raise ValueError(
+                f"Loader manifest slots[{idx}] ('{exp.name}') tramp_sym mismatch: "
+                f"got {entry.get('tramp_sym')!r}, expected {exp.tramp_sym!r}"
+            )
+        if entry.get("orig_sym") != exp.orig_sym:
+            raise ValueError(
+                f"Loader manifest slots[{idx}] ('{exp.name}') orig_sym mismatch: "
+                f"got {entry.get('orig_sym')!r}, expected {exp.orig_sym!r}"
+            )
+        if "orig_callee" in entry:
+            oc = _parse_uint(entry["orig_callee"], f"slots[{idx}].orig_callee")
+            if oc != exp.orig_callee:
                 raise ValueError(
-                    f"Loader manifest hook_slots[{idx}] ('{exp['name']}') kind mismatch: "
-                    f"got {entry['kind']!r}, expected {exp['kind']!r}"
+                    f"Loader manifest slots[{idx}] ('{exp.name}') orig_callee mismatch: "
+                    f"got {oc:#x}, expected {exp.orig_callee:#x}"
                 )
-            if "sites" in entry:
-                sites = entry["sites"]
-                if not isinstance(sites, list) or len(sites) == 0:
-                    raise ValueError(f"Loader manifest hook_slots[{idx}] ('{exp['name']}') has invalid 'sites'")
-                for sidx, site in enumerate(sites):
-                    if not isinstance(site, dict):
-                        raise ValueError(f"Loader manifest hook_slots[{idx}].sites[{sidx}] must be an object")
-                    if "call_va" in site:
-                        _parse_uint(site["call_va"], f"hook_slots[{idx}].sites[{sidx}].call_va")
-                    if "orig_callee" in site:
-                        _parse_uint(site["orig_callee"], f"hook_slots[{idx}].sites[{sidx}].orig_callee")
+        if exp.tramp_kind == "cond_skip":
+            assert exp.skip_va is not None and exp.orig_insn is not None and exp.skip_sym is not None
+            if entry.get("skip_sym") != exp.skip_sym:
+                raise ValueError(f"Loader manifest slots[{idx}] ('{exp.name}') skip_sym mismatch")
+            sv = _parse_uint(entry.get("skip_va"), f"slots[{idx}].skip_va")
+            if sv != exp.skip_va:
+                raise ValueError(f"Loader manifest slots[{idx}] ('{exp.name}') skip_va mismatch")
+            oi = _parse_uint(entry.get("orig_insn"), f"slots[{idx}].orig_insn")
+            if oi != exp.orig_insn:
+                raise ValueError(f"Loader manifest slots[{idx}] ('{exp.name}') orig_insn mismatch")
+
+        raw_sites = entry.get("sites")
+        if not isinstance(raw_sites, list) or len(raw_sites) != len(exp.sites):
+            raise ValueError(
+                f"Loader manifest slots[{idx}] ('{exp.name}') sites count mismatch: "
+                f"got {len(raw_sites) if isinstance(raw_sites, list) else raw_sites!r}, expected {len(exp.sites)}"
+            )
+        for sidx, (gs, es) in enumerate(zip(raw_sites, exp.sites)):
+            if not isinstance(gs, dict):
+                raise ValueError(f"Loader manifest slots[{idx}].sites[{sidx}] must be an object")
+            if gs.get("hook_name") != es.hook_name:
+                raise ValueError(
+                    f"Loader manifest slots[{idx}].sites[{sidx}] hook_name mismatch: "
+                    f"got {gs.get('hook_name')!r}, expected {es.hook_name!r}"
+                )
+            cva = _parse_uint(gs.get("call_va"), f"slots[{idx}].sites[{sidx}].call_va")
+            if cva != es.call_va:
+                raise ValueError(
+                    f"Loader manifest slots[{idx}].sites[{sidx}] call_va mismatch: "
+                    f"got {cva:#x}, expected {es.call_va:#x}"
+                )
+            if cva in seen_vas:
+                raise ValueError(f"Duplicate physical call_va {cva:#x} in loader manifest")
+            seen_vas.add(cva)
+            sc = _parse_uint(gs.get("orig_callee"), f"slots[{idx}].sites[{sidx}].orig_callee")
+            if sc != es.orig_callee:
+                raise ValueError(
+                    f"Loader manifest slots[{idx}].sites[{sidx}] orig_callee mismatch: "
+                    f"got {sc:#x}, expected {es.orig_callee:#x}"
+                )
+            if gs.get("kind") != es.kind:
+                raise ValueError(
+                    f"Loader manifest slots[{idx}].sites[{sidx}] kind mismatch: "
+                    f"got {gs.get('kind')!r}, expected {es.kind!r}"
+                )
+            if es.kind == "b_cond_skip":
+                assert es.skip_va is not None and es.orig_insn is not None
+                gsv = _parse_uint(gs.get("skip_va"), f"slots[{idx}].sites[{sidx}].skip_va")
+                goi = _parse_uint(gs.get("orig_insn"), f"slots[{idx}].sites[{sidx}].orig_insn")
+                if gsv != es.skip_va or goi != es.orig_insn:
+                    raise ValueError(
+                        f"Loader manifest slots[{idx}].sites[{sidx}] b_cond_skip skip_va/orig_insn mismatch"
+                    )
 
     if required_slots is not None:
-        missing_req = [s for s in required_slots if s not in seen]
+        missing_req = [s for s in required_slots if s not in seen_names]
         if missing_req:
             raise ValueError(f"Loader manifest missing required hook slot(s): {', '.join(missing_req)}")
 
-    return tuple(got_names), structured
+    return tuple(got_names), got_valid_mask, got_before_only_mask
 
 
 def _verify_companion_loader_artifacts(
     manifest_path: Path,
     *,
     abi_version: int,
+    api_size: int,
     loader_id: int,
-    loader_hash: str,
+    pre_backfill_sha256: str,
+    post_backfill_main_sha256: str | None,
     load_va: int,
     hook_slots: tuple[str, ...],
     symbols: dict[str, int],
-    expected_slots: tuple[dict[str, object], ...],
+    expected_slots: tuple[LoaderSlotSpec, ...],
     loader_main_path: Path | str | None = None,
 ) -> tuple[str, bool, str | None]:
     """Cross-verify manifest against sibling eg2270_loader.bi & manifest.json when present."""
@@ -922,14 +1421,16 @@ def _verify_companion_loader_artifacts(
                 f"Companion manifest.json loader_id ({b_lid:#010x}) disagrees with "
                 f"loader_manifest.json ({loader_id:#010x})"
             )
-        if build_doc.get("loader_hash") != loader_hash:
-            raise ValueError("Companion manifest.json loader_hash disagrees with loader_manifest.json")
-        if isinstance(build_doc.get("hook_slots"), list):
-            b_names, _ = _extract_manifest_slots(build_doc["hook_slots"])
+        b_hash = build_doc.get("pre_backfill_sha256", build_doc.get("loader_hash"))
+        if b_hash != pre_backfill_sha256:
+            raise ValueError("Companion manifest.json pre_backfill_sha256 disagrees with loader_manifest.json")
+        if "slots" in build_doc or "hook_slots" in build_doc:
+            b_names, _ = _extract_manifest_slots(build_doc)
             if tuple(b_names) != hook_slots:
-                raise ValueError("Companion manifest.json hook_slots disagrees with loader_manifest.json")
-        if isinstance(build_doc.get("loader_symbols"), dict):
-            for k, v in build_doc["loader_symbols"].items():
+                raise ValueError("Companion manifest.json slots disagrees with loader_manifest.json")
+        b_syms = build_doc.get("symbols") or build_doc.get("loader_symbols")
+        if isinstance(b_syms, dict):
+            for k, v in b_syms.items():
                 b_va = _parse_uint(v, f"manifest.json symbol '{k}'")
                 if k not in symbols or symbols[k] != b_va:
                     raise ValueError(
@@ -944,6 +1445,12 @@ def _verify_companion_loader_artifacts(
     if len(raw_main) != MAIN_BYTES:
         raise ValueError(f"Companion loader MAIN size mismatch: got {len(raw_main)}B, expected {MAIN_BYTES}B")
     main_sha = hashlib.sha256(raw_main).hexdigest()
+
+    if post_backfill_main_sha256 is not None and main_sha != post_backfill_main_sha256:
+        raise ValueError(
+            f"Companion loader MAIN SHA-256 ({main_sha[:12]}) does not match manifest "
+            f"post_backfill_main_sha256 ({post_backfill_main_sha256[:12]})"
+        )
 
     id_va = symbols["z52_loader_id_const"]
     actual_id = struct.unpack_from("<I", raw_main, va_to_offset(id_va))[0]
@@ -982,16 +1489,18 @@ def _verify_companion_loader_artifacts(
             f"expected z52_fwver_entry ({symbols['z52_fwver_entry']:#x})"
         )
 
+    # Verify EVERY physical site across all 38 logical slots (73 physical sites)
     for slot in expected_slots:
-        cva = int(slot["call_va"])
-        tsym = str(slot["tramp_sym"])
-        exp_insn = branch(cva, symbols[tsym], link=bool(slot["link"]))
-        c_off = va_to_offset(cva)
-        if raw_main[c_off : c_off + 4] != exp_insn:
-            raise ValueError(
-                f"Companion loader MAIN slot '{slot['name']}' at {cva:#x} does not branch to "
-                f"{tsym} ({symbols[tsym]:#x})"
-            )
+        tsym = slot.tramp_sym
+        tramp_va = symbols[tsym]
+        for site in slot.sites:
+            exp_insn = branch(site.call_va, tramp_va, link=site.link)
+            c_off = va_to_offset(site.call_va)
+            if raw_main[c_off : c_off + 4] != exp_insn:
+                raise ValueError(
+                    f"Companion loader MAIN slot '{slot.name}' site '{site.hook_name}' at "
+                    f"{site.call_va:#x} does not branch to {tsym} ({tramp_va:#x})"
+                )
 
     if build_doc is not None:
         if build_doc.get("eg_sha256") != main_sha:
@@ -1010,15 +1519,17 @@ def _verify_companion_loader_artifacts(
             if rel_id_off < 0 or rel_id_off + 4 > len(blob_pre):
                 raise ValueError(f"z52_loader_id_const ({id_va:#x}) outside loader blob ({cave_used}B)")
             struct.pack_into("<I", blob_pre, rel_id_off, 0)
-            calc_hash, calc_id = compute_loader_abi_hash(
-                bytes(blob_pre), abi_version=abi_version, hook_slots=expected_slots
+            calc_hash, calc_crc = compute_loader_abi_hash(
+                bytes(blob_pre),
+                abi_version=abi_version,
+                hook_slots=expected_slots,
+                api_size=api_size,
             )
-            if calc_id == 0:
-                calc_id = 1
-            if calc_hash != loader_hash or calc_id != loader_id:
+            calc_id = 1 if calc_crc == 0 else calc_crc
+            if calc_hash != pre_backfill_sha256 or calc_id != loader_id:
                 raise ValueError(
                     f"Companion loader MAIN cave digest mismatch: computed id={calc_id:#010x} "
-                    f"hash={calc_hash[:12]}, manifest has id={loader_id:#010x} hash={loader_hash[:12]}"
+                    f"hash={calc_hash[:12]}, manifest has id={loader_id:#010x} hash={pre_backfill_sha256[:12]}"
                 )
         return "manifest+loader_main+build_manifest", True, main_sha
 
@@ -1030,13 +1541,14 @@ def verify_loader_manifest(
     *,
     expected_abi: int = LOADER_ABI_VERSION,
     expected_target: str = LOADER_TARGET,
-    expected_slots: tuple[dict[str, object], ...] = LOADER_HOOK_SLOTS,
+    expected_slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
+    expected_api_size: int = LOADER_API_STRUCT_SIZE,
     required_slots: Iterable[str] | None = None,
     required_symbols: Iterable[str] | None = None,
     verify_companion: bool = True,
     loader_main_path: Path | str | None = None,
 ) -> ValidatedLoaderManifest:
-    """Strictly validate a resident loader manifest before building/pairing `Z52/WL.PATCH`."""
+    """Strictly validate a resident Loader v2 manifest before building/pairing `Z52/WL.PATCH`."""
     path = Path(loader_manifest_path)
     if not path.is_file():
         raise ValueError(
@@ -1051,25 +1563,7 @@ def verify_loader_manifest(
     if not isinstance(doc, dict):
         raise ValueError(f"Loader manifest must be a JSON object: {path}")
 
-    # 1. Schema version (optional in legacy v1, validated if present)
-    schema_version = 1
-    if "schema_version" in doc:
-        sv = doc["schema_version"]
-        if isinstance(sv, bool) or not isinstance(sv, int) or sv not in (1, 2):
-            raise ValueError(f"Unsupported loader manifest schema_version: {sv!r}")
-        schema_version = sv
-
-    # 2. Target (optional in legacy v1, strictly checked if present)
-    target = expected_target
-    if "target" in doc:
-        raw_target = doc["target"]
-        if not isinstance(raw_target, str) or raw_target != expected_target:
-            raise ValueError(
-                f"Loader manifest target mismatch: got {raw_target!r}, expected {expected_target!r}"
-            )
-        target = raw_target
-
-    # 3. ABI version (required)
+    # 1. ABI version (checked early so v1/v2 mismatch yields an unmistakable ABI error)
     if "abi_version" not in doc:
         raise ValueError("Loader manifest missing required 'abi_version'")
     abi_val = doc["abi_version"]
@@ -1077,10 +1571,36 @@ def verify_loader_manifest(
         raise ValueError(f"Loader manifest 'abi_version' must be an integer, got {abi_val!r}")
     if abi_val != expected_abi:
         raise ValueError(
-            f"Loader manifest ABI version mismatch: manifest has v{abi_val}, expected v{expected_abi}"
+            f"Loader manifest ABI version mismatch: manifest has v{abi_val}, expected v{expected_abi} "
+            "(strict v1/v2 mutual rejection; reflash matching eg2270_loader.bi)"
         )
 
-    # 4. Non-zero uint32 loader_id (required)
+    # 2. Schema version (must be 2 for Loader v2)
+    sv = doc.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, int) or sv != LOADER_MANIFEST_SCHEMA_VERSION:
+        raise ValueError(
+            f"Unsupported loader manifest schema_version: {sv!r} (expected {LOADER_MANIFEST_SCHEMA_VERSION})"
+        )
+    schema_version = sv
+
+    # 3. Target (required in v2)
+    raw_target = doc.get("target")
+    if not isinstance(raw_target, str) or raw_target != expected_target:
+        raise ValueError(
+            f"Loader manifest target mismatch: got {raw_target!r}, expected {expected_target!r}"
+        )
+    target = raw_target
+
+    # 4. API struct size (required in v2)
+    if "api_size" not in doc:
+        raise ValueError("Loader v2 manifest missing required 'api_size'")
+    api_size = _parse_uint(doc["api_size"], "api_size")
+    if api_size != expected_api_size:
+        raise ValueError(
+            f"Loader manifest api_size mismatch: got {api_size}, expected {expected_api_size}"
+        )
+
+    # 5. Non-zero uint32 loader_id (required)
     if "loader_id" not in doc:
         raise ValueError("Loader manifest missing required 'loader_id'")
     loader_id = _parse_uint(doc["loader_id"], "loader_id")
@@ -1089,13 +1609,39 @@ def verify_loader_manifest(
             f"Loader manifest 'loader_id' must be a non-zero uint32 (1..0xFFFFFFFF), got {loader_id:#x}"
         )
 
-    # 5. SHA-256 loader_hash (required)
-    loader_hash = doc.get("loader_hash")
-    if not _is_sha256_hex(loader_hash):
-        raise ValueError(f"Loader manifest 'loader_hash' must be a 64-char hex SHA-256, got {loader_hash!r}")
+    # 6. Pre-backfill SHA-256 / CRC32 and optional post-backfill MAIN SHA-256
+    pre_sha = doc.get("pre_backfill_sha256")
+    if not _is_sha256_hex(pre_sha):
+        raise ValueError(f"Loader manifest 'pre_backfill_sha256' must be a 64-char hex SHA-256, got {pre_sha!r}")
+    assert isinstance(pre_sha, str)
+
+    loader_hash = doc.get("loader_hash", pre_sha)
+    if not _is_sha256_hex(loader_hash) or loader_hash != pre_sha:
+        raise ValueError("Loader manifest 'loader_hash' disagrees with 'pre_backfill_sha256'")
     assert isinstance(loader_hash, str)
 
-    # 6. Memory layout & size bounds (supports both v1 load_va/code_max and load_addr/max_size)
+    if "pre_backfill_crc32" not in doc:
+        raise ValueError("Loader v2 manifest missing required 'pre_backfill_crc32'")
+    pre_crc32 = _parse_uint(doc["pre_backfill_crc32"], "pre_backfill_crc32")
+    if pre_crc32 > 0xFFFFFFFF:
+        raise ValueError(f"Loader manifest 'pre_backfill_crc32' out of uint32 range: {pre_crc32:#x}")
+    expected_lid_from_crc = 1 if pre_crc32 == 0 else pre_crc32
+    if loader_id != expected_lid_from_crc:
+        raise ValueError(
+            f"Loader manifest loader_id ({loader_id:#010x}) disagrees with pre_backfill_crc32 ({pre_crc32:#010x})"
+        )
+
+    post_main_sha: str | None = None
+    if "post_backfill_main_sha256" in doc and doc["post_backfill_main_sha256"] is not None:
+        raw_post = doc["post_backfill_main_sha256"]
+        if not _is_sha256_hex(raw_post):
+            raise ValueError(
+                f"Loader manifest 'post_backfill_main_sha256' must be a 64-char hex SHA-256, got {raw_post!r}"
+            )
+        assert isinstance(raw_post, str)
+        post_main_sha = raw_post
+
+    # 7. Memory layout & size bounds
     has_load_va = "load_va" in doc
     has_load_addr = "load_addr" in doc
     if not has_load_va and not has_load_addr:
@@ -1136,13 +1682,13 @@ def verify_loader_manifest(
             f"Loader manifest data_max out of bounds: got {data_max:#x} (allowed 4..{WL_DATA_MAX:#x})"
         )
 
-    state_ram_va = STATE_RAM_VA
-    if "state_ram_va" in doc:
-        state_ram_va = _parse_uint(doc["state_ram_va"], "state_ram_va")
-        if state_ram_va != STATE_RAM_VA:
-            raise ValueError(
-                f"Loader manifest state_ram_va out of bounds: got {state_ram_va:#x}, expected {STATE_RAM_VA:#x}"
-            )
+    if "state_ram_va" not in doc:
+        raise ValueError("Loader v2 manifest missing required 'state_ram_va'")
+    state_ram_va = _parse_uint(doc["state_ram_va"], "state_ram_va")
+    if state_ram_va != STATE_RAM_VA:
+        raise ValueError(
+            f"Loader manifest state_ram_va out of bounds: got {state_ram_va:#x}, expected {STATE_RAM_VA:#x}"
+        )
 
     loader_ram_va = LOADER_RAM_VA
     if "loader_ram_va" in doc:
@@ -1152,21 +1698,20 @@ def verify_loader_manifest(
                 f"Loader manifest loader_ram_va out of bounds: got {loader_ram_va:#x}, expected {LOADER_RAM_VA:#x}"
             )
 
-    # 7. Hook slots (exact count, no duplicates/unknowns, exact ordered names, optional v2 struct fields)
-    hook_slots, _structured = _validate_slot_list(
-        doc.get("hook_slots"),
+    # 8. Structured v2 logical slots, valid mask, and physical sites
+    hook_slots, slot_valid_mask, before_only_mask = _validate_structured_v2_slots(
+        doc,
         expected_slots=expected_slots,
-        declared_slot_count=doc.get("slot_count"),
         required_slots=required_slots,
     )
 
-    # 8. Exported symbols (supports 'loader_symbols' and/or 'symbols')
-    raw_lsyms = doc.get("loader_symbols")
+    # 9. Exported symbols ('symbols' required in v2; also accepts 'loader_symbols' if equal)
     raw_syms = doc.get("symbols")
-    if raw_lsyms is None and raw_syms is None:
-        raise ValueError("Loader manifest missing required 'loader_symbols' / 'symbols' dictionary")
+    raw_lsyms = doc.get("loader_symbols")
+    if raw_syms is None and raw_lsyms is None:
+        raise ValueError("Loader manifest missing required 'symbols' dictionary")
     merged_raw_syms: dict[str, object] = {}
-    for field_name, mapping in (("loader_symbols", raw_lsyms), ("symbols", raw_syms)):
+    for field_name, mapping in (("symbols", raw_syms), ("loader_symbols", raw_lsyms)):
         if mapping is None:
             continue
         if not isinstance(mapping, dict) or len(mapping) == 0:
@@ -1177,7 +1722,7 @@ def verify_loader_manifest(
             va = _parse_uint(raw_va, f"{field_name}['{sym_name}']")
             if sym_name in merged_raw_syms and merged_raw_syms[sym_name] != va:
                 raise ValueError(
-                    f"Loader manifest symbol '{sym_name}' conflicts between loader_symbols and symbols"
+                    f"Loader manifest symbol '{sym_name}' conflicts between symbols and loader_symbols"
                 )
             merged_raw_syms[sym_name] = va
 
@@ -1217,9 +1762,8 @@ def verify_loader_manifest(
 
     needed_syms: list[str] = list(REQUIRED_LOADER_SYMBOLS)
     for slot in expected_slots:
-        tsym = str(slot["tramp_sym"])
-        if tsym not in needed_syms:
-            needed_syms.append(tsym)
+        if slot.tramp_sym not in needed_syms:
+            needed_syms.append(slot.tramp_sym)
     if required_symbols is not None:
         for extra in required_symbols:
             if extra not in needed_syms:
@@ -1232,7 +1776,7 @@ def verify_loader_manifest(
             f"Loader manifest missing required exported symbol(s): {', '.join(missing_syms[:8])}{suffix}"
         )
 
-    # 9. Optional cross-check against companion eg2270_loader.bi and manifest.json
+    # 10. Optional cross-check against companion eg2270_loader.bi and manifest.json
     baseline_source = "manifest_only"
     verified_loader_main = False
     loader_main_sha256: str | None = None
@@ -1240,8 +1784,10 @@ def verify_loader_manifest(
         baseline_source, verified_loader_main, loader_main_sha256 = _verify_companion_loader_artifacts(
             path,
             abi_version=abi_val,
+            api_size=api_size,
             loader_id=loader_id,
-            loader_hash=loader_hash,
+            pre_backfill_sha256=pre_sha,
+            post_backfill_main_sha256=post_main_sha,
             load_va=load_va,
             hook_slots=hook_slots,
             symbols=parsed_syms,
@@ -1254,8 +1800,15 @@ def verify_loader_manifest(
         schema_version=schema_version,
         target=target,
         abi_version=abi_val,
+        api_size=api_size,
         loader_id=loader_id,
         loader_hash=loader_hash,
+        pre_backfill_sha256=pre_sha,
+        pre_backfill_crc32=pre_crc32,
+        post_backfill_main_sha256=post_main_sha,
+        slot_count=len(hook_slots),
+        slot_valid_mask=slot_valid_mask,
+        before_only_mask=before_only_mask,
         load_va=load_va,
         code_max=code_max,
         data_va=data_va,
@@ -1263,6 +1816,7 @@ def verify_loader_manifest(
         state_ram_va=state_ram_va,
         loader_ram_va=loader_ram_va,
         hook_slots=hook_slots,
+        slots=expected_slots,
         symbols=parsed_syms,
         baseline_source=baseline_source,
         verified_loader_main=verified_loader_main,
@@ -1292,19 +1846,30 @@ def compute_loader_abi_hash(
     loader_bytes: bytes,
     *,
     abi_version: int = LOADER_ABI_VERSION,
-    hook_slots: tuple[dict[str, object], ...] = LOADER_HOOK_SLOTS,
+    hook_slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
+    api_size: int = LOADER_API_STRUCT_SIZE,
+    target: str = LOADER_TARGET,
 ) -> tuple[str, int]:
-    """Return (sha256_hex, crc32_loader_id) for the resident loader ABI + binary."""
+    """Return (pre_backfill_sha256, pre_backfill_crc32) for the resident loader ABI + binary."""
+    valid_mask = compute_slot_valid_mask(hook_slots)
+    before_only_mask = compute_before_only_mask(hook_slots)
     meta = json.dumps(
-        {"abi_version": abi_version, "hook_slots": list(hook_slots)},
+        {
+            "target": target,
+            "abi_version": abi_version,
+            "api_size": api_size,
+            "slot_valid_mask": f"{valid_mask:#018x}",
+            "before_only_mask": f"{before_only_mask:#018x}",
+            "slots": [s.to_manifest_dict() for s in hook_slots],
+        },
         sort_keys=True,
     ).encode("utf-8")
     h = hashlib.sha256()
     h.update(meta)
     h.update(loader_bytes)
     sha_hex = h.hexdigest()
-    loader_id = binascii.crc32(meta + loader_bytes) & 0xFFFFFFFF
-    return sha_hex, loader_id
+    crc32_val = binascii.crc32(meta + loader_bytes) & 0xFFFFFFFF
+    return sha_hex, crc32_val
 
 
 def write_loader_manifest(
@@ -1313,28 +1878,44 @@ def write_loader_manifest(
     loader_hash: str,
     loader_id: int,
     abi_version: int = LOADER_ABI_VERSION,
-    hook_slots: tuple[dict[str, object], ...] = LOADER_HOOK_SLOTS,
+    api_size: int = LOADER_API_STRUCT_SIZE,
+    hook_slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
     target: str = LOADER_TARGET,
     state_ram_va: int = STATE_RAM_VA,
+    loader_ram_va: int = LOADER_RAM_VA,
     loader_symbols: dict[str, str] | dict[str, int] | None = None,
+    pre_backfill_crc32: int | None = None,
+    post_backfill_main_sha256: str | None = None,
 ) -> dict[str, object]:
-    """Persist resident loader ABI metadata so future builds know if reflash is needed."""
+    """Persist structured Loader v2 manifest so future builds know if reflash is needed."""
+    valid_mask = compute_slot_valid_mask(hook_slots)
+    before_only_mask = compute_before_only_mask(hook_slots)
+    crc_val = loader_id if pre_backfill_crc32 is None else pre_backfill_crc32
     doc: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": LOADER_MANIFEST_SCHEMA_VERSION,
         "target": target,
         "abi_version": abi_version,
-        "loader_hash": loader_hash,
+        "api_size": api_size,
         "loader_id": f"{loader_id:#010x}",
+        "loader_hash": loader_hash,
+        "pre_backfill_sha256": loader_hash,
+        "pre_backfill_crc32": f"{crc_val:#010x}",
+        "post_backfill_main_sha256": post_backfill_main_sha256,
+        "slot_count": len(hook_slots),
+        "max_slots": LOADER_MAX_SLOTS,
+        "physical_site_count": sum(len(s.sites) for s in hook_slots),
+        "slot_valid_mask": f"{valid_mask:#018x}",
+        "before_only_mask": f"{before_only_mask:#018x}",
         "load_va": f"{WL_LOAD_VA:#010x}",
         "code_max": f"{WL_CODE_MAX:#x}",
         "data_va": f"{WL_DATA_VA:#012x}",
         "data_max": f"{WL_DATA_MAX:#x}",
         "state_ram_va": f"{state_ram_va:#012x}",
-        "slot_count": len(hook_slots),
-        "hook_slots": [str(s["name"]) for s in hook_slots],
+        "loader_ram_va": f"{loader_ram_va:#012x}",
+        "slots": [s.to_manifest_dict() for s in hook_slots],
     }
     if loader_symbols is not None:
-        doc["loader_symbols"] = {
+        doc["symbols"] = {
             k: (v if isinstance(v, str) else hex(v))
             for k, v in sorted(loader_symbols.items())
         }
@@ -1347,11 +1928,12 @@ def check_loader_reflash_needed(
     current_loader_hash: str,
     *,
     current_abi_version: int = LOADER_ABI_VERSION,
+    current_api_size: int = LOADER_API_STRUCT_SIZE,
     expected_target: str = LOADER_TARGET,
-    expected_slots: tuple[dict[str, object], ...] = LOADER_HOOK_SLOTS,
+    expected_slots: tuple[LoaderSlotSpec, ...] = LOADER_HOOK_SLOTS,
     required_slots: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[bool, str]:
-    """Compare current loader ABI/hash/ordered-slots against a flashed loader manifest.
+    """Compare current Loader v2 ABI/hash/structured-slots against a flashed loader manifest.
 
     Returns (reflash_needed, banner_text) with an unmistakable user-facing message.
     """
@@ -1399,6 +1981,14 @@ def check_loader_reflash_needed(
     elif raw_abi != current_abi_version:
         reasons.append(f"ABI version changed (v{raw_abi} -> v{current_abi_version})")
 
+    if doc.get("schema_version") != LOADER_MANIFEST_SCHEMA_VERSION:
+        reasons.append(
+            f"manifest schema changed ({doc.get('schema_version')!r} -> {LOADER_MANIFEST_SCHEMA_VERSION})"
+        )
+
+    if doc.get("api_size") != current_api_size:
+        reasons.append(f"api_size changed ({doc.get('api_size')!r} -> {current_api_size})")
+
     try:
         prev_lid = _parse_uint(doc.get("loader_id"), "loader_id")
         if prev_lid == 0 or prev_lid > 0xFFFFFFFF:
@@ -1406,24 +1996,22 @@ def check_loader_reflash_needed(
     except ValueError as exc:
         reasons.append(str(exc))
 
-    prev_hash = str(doc.get("loader_hash", ""))
+    prev_hash = str(doc.get("pre_backfill_sha256", doc.get("loader_hash", "")))
     if prev_hash != current_loader_hash:
         reasons.append(f"loader hash changed ({prev_hash[:12]} -> {current_loader_hash[:12]})")
 
     prev_slot_set: set[str] = set()
     try:
-        slot_names, _ = _validate_slot_list(
-            doc.get("hook_slots"),
+        slot_names, _vm, _bom = _validate_structured_v2_slots(
+            doc,
             expected_slots=expected_slots,
-            declared_slot_count=doc.get("slot_count"),
             required_slots=None,
         )
         prev_slot_set = set(slot_names)
     except ValueError as exc:
         reasons.append(str(exc))
-        # Still extract any valid slot names to also report missing required_slots clearly
         try:
-            raw_names, _ = _extract_manifest_slots(doc.get("hook_slots"))
+            raw_names, _ = _extract_manifest_slots(doc)
             prev_slot_set = set(raw_names)
         except ValueError:
             prev_slot_set = set()

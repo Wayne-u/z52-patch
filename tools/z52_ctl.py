@@ -1225,15 +1225,16 @@ def main(argv: list[str] | None = None) -> None:
     elif ns.action == "loader-status":
         qmp = QmpClient(sock)
         try:
-            words = read_words(qmp, LOADER_STATE_VA, 14)
+            words = read_words(qmp, LOADER_STATE_VA, 16)
+            api_words = read_words(qmp, LOADER_STATE_VA + 0xD40, 8) if words[1] >= 2 else None
         finally:
             qmp.close()
         (
             magic, abi_ver, loaded, source, patch_crc32, patch_size,
             feature_mask, tick_cnt, hook_cnt, menu_cnt, load_errs,
-            last_status, probe_ticks, done,
+            last_status, probe_ticks, done, loader_id_word, active_slots_word,
         ) = words
-        print(json.dumps({
+        info: dict[str, Any] = {
             "ram_va": hex(LOADER_STATE_VA),
             "magic": hex(magic),
             "magic_ok": magic == 0x5A353244,
@@ -1250,13 +1251,63 @@ def main(argv: list[str] | None = None) -> None:
             "last_status": LOADER_ST_NAMES.get(last_status, f"UNKNOWN({last_status:#x})"),
             "probe_ticks": probe_ticks,
             "done": bool(done),
-        }, indent=2))
+        }
+        if abi_ver >= 2:
+            info["loader_id"] = f"{loader_id_word:#010x}"
+            info["active_slots"] = active_slots_word
+            if api_words is not None:
+                api_abi, api_sz, api_lid, api_slots, vm_lo, vm_hi, bom_lo, bom_hi = api_words
+                info["api_abi_version"] = api_abi
+                info["api_size"] = api_sz
+                info["api_loader_id"] = f"{api_lid:#010x}"
+                info["api_hook_slot_count"] = api_slots
+                info["slot_valid_mask"] = f"{((vm_hi << 32) | vm_lo):#018x}"
+                info["before_only_mask"] = f"{((bom_hi << 32) | bom_lo):#018x}"
+        if ns.manifest is not None and ns.manifest.exists():
+            mdoc = json.loads(ns.manifest.read_text(encoding="utf-8"))
+            if "abi_version" in mdoc and ("slots" in mdoc or "hook_slots" in mdoc):
+                m_abi = mdoc.get("abi_version")
+                m_lid_raw = mdoc.get("loader_id")
+                m_lid = int(m_lid_raw, 0) if isinstance(m_lid_raw, str) else int(m_lid_raw or 0)
+                mismatches: list[str] = []
+                if m_abi != abi_ver:
+                    mismatches.append(f"abi_version live=v{abi_ver} != manifest=v{m_abi}")
+                if abi_ver >= 2 and m_lid != loader_id_word:
+                    mismatches.append(f"loader_id live={loader_id_word:#010x} != manifest={m_lid:#010x}")
+                if abi_ver >= 2 and "slot_count" in mdoc and int(mdoc["slot_count"]) != active_slots_word:
+                    mismatches.append(f"slot_count live={active_slots_word} != manifest={mdoc['slot_count']}")
+                info["manifest_schema_version"] = mdoc.get("schema_version", 1)
+                info["manifest_match"] = len(mismatches) == 0
+                if mismatches:
+                    info["manifest_mismatch_reasons"] = mismatches
+        print(json.dumps(info, indent=2))
     elif ns.action == "loader-inject":
         if not arg0:
             print("Usage: z52_ctl.py loader-inject <path-to-WL.PATCH>", file=sys.stderr)
             sys.exit(2)
         patch_path = Path(arg0)
         raw = patch_path.read_bytes()
+        hdr_summary = ""
+        if len(raw) >= 64:
+            p_magic, p_abi, p_lid, _p_flags, _p_lva, _p_eva, _p_dva, p_csz, p_dsz, _p_bsz, p_crc, _p_fm, _p_tag = (
+                struct.unpack_from("<4sIIIIIQIIIII12s", raw, 0)
+            )
+            if p_magic == b"WL52":
+                hdr_summary = f" [WL52 abi=v{p_abi} loader_id={p_lid:#010x} code={p_csz}B data={p_dsz}B crc={p_crc:#010x}]"
+                if ns.manifest is not None and ns.manifest.exists():
+                    mdoc = json.loads(ns.manifest.read_text(encoding="utf-8"))
+                    if "abi_version" in mdoc and ("slots" in mdoc or "hook_slots" in mdoc):
+                        m_abi = mdoc.get("abi_version")
+                        m_lid_raw = mdoc.get("loader_id")
+                        m_lid = int(m_lid_raw, 0) if isinstance(m_lid_raw, str) else int(m_lid_raw or 0)
+                        if m_abi != p_abi or (m_lid != 0 and p_lid != m_lid):
+                            print(
+                                f"ERROR: WL.PATCH header (abi=v{p_abi}, loader_id={p_lid:#010x}) does not match "
+                                f"manifest {ns.manifest} (abi=v{m_abi}, loader_id={m_lid:#010x}). "
+                                "Omit --manifest to force-inject for negative testing.",
+                                file=sys.stderr,
+                            )
+                            sys.exit(2)
         inline_max = 0xFFC0
         if len(raw) <= inline_max:
             payload_va = 0
@@ -1273,7 +1324,7 @@ def main(argv: list[str] | None = None) -> None:
             gdb.write_bytes(LOADER_STATE_VA + 0x34, (0).to_bytes(4, "little"))
         maybe_cont()
         print(
-            f"[+] Injected {patch_path} ({len(raw)} B) into QEMU SD mailbox {QEMU_STAGING_VA:#x} "
+            f"[+] Injected {patch_path} ({len(raw)} B){hdr_summary} into QEMU SD mailbox {QEMU_STAGING_VA:#x} "
             f"(payload @ {dst_va:#x}) via GDB :{gdb_port}"
         )
     elif ns.action == "vfs-status":

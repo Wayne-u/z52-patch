@@ -43,7 +43,15 @@ from features.video.nraw_opengate.feature import (
 from z52patch.hooks import generate_hooks_source
 from z52patch.image import Image
 from z52patch.linker import _parse_elf
-from z52patch.wl_patch import LOADER_HOOK_SLOTS, LOADER_MAX_SLOTS, LOADER_MAX_SUBS
+from z52patch.wl_patch import (
+    LOADER_CALL_SITES,
+    LOADER_HOOK_SLOTS,
+    LOADER_MAX_SLOTS,
+    LOADER_MAX_SUBS,
+    LOADER_SLOT_BY_VA,
+    generate_loader_slots_header,
+    generate_loader_tramps_source,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 NRAW_DIR = ROOT / "features" / "video" / "nraw_opengate"
@@ -137,11 +145,11 @@ class TestNrawOpengateFeature(unittest.TestCase):
         self.assertEqual(len(set(unique_sites)), 55)
         self.assertEqual(len(specs), 97)
 
-        # Verify every OpenGate hook site is covered by a matching resident loader slot
+        # Verify every OpenGate hook site is covered by a matching resident Loader v2 slot & physical call site
         self.assertEqual(LOADER_MAX_SLOTS, 64)
         self.assertEqual(LOADER_MAX_SUBS, 3)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 63)
-        slot_by_va = {int(s["call_va"]): s for s in LOADER_HOOK_SLOTS}
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 38)
+        self.assertEqual(len(LOADER_CALL_SITES), 73)
 
         by_site: dict[int, dict[str, tuple[int, str, str]]] = {}
         for s in specs:
@@ -149,11 +157,11 @@ class TestNrawOpengateFeature(unittest.TestCase):
             self.assertIn(s.kind, ("bl", "b_call", "b_tail_regs"))
             self.assertEqual(s.target_va & 3, 0)
             self.assertEqual(s.orig_callee & 3, 0)
-            self.assertIn(s.target_va, slot_by_va, f"Missing loader slot for {s.target_va:#x}")
-            slot = slot_by_va[s.target_va]
-            self.assertEqual(int(slot["orig_callee"]), s.orig_callee)
-            self.assertEqual(str(slot["kind"]), s.kind)
-            self.assertEqual(bool(slot["link"]), s.link)
+            self.assertIn(s.target_va, LOADER_SLOT_BY_VA, f"Missing loader slot for {s.target_va:#x}")
+            _slot, site = LOADER_SLOT_BY_VA[s.target_va]
+            self.assertEqual(site.orig_callee, s.orig_callee)
+            self.assertEqual(site.kind, s.kind)
+            self.assertEqual(site.link, s.link)
             by_site.setdefault(s.target_va, {})[s.stage] = (s.orig_callee, s.fn, s.kind)
 
         self.assertEqual(set(by_site.keys()), set(unique_sites))
@@ -232,7 +240,10 @@ class TestNrawOpengateFeature(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<QI", block), (0x0A03EA2348 + i * 704, 704))
         loader = (ROOT / "runtime/z52_loader.c").read_text()
         self.assertNotIn("z52_resident_movie_plan", loader)
-        self.assertIn('"fw_og_plan_type_mov"', loader)
+        # Slot 19 must remain stock og_plan_type_mov in canonical Loader v2 table
+        slot19 = next(s for s in LOADER_HOOK_SLOTS if s.id == 19)
+        self.assertEqual(slot19.name, "og_plan_type_mov")
+        self.assertEqual(slot19.orig_sym, "fw_og_plan_type_mov")
 
         # 1. Verify all BL and B hook call sites match exact AArch64 instruction encoding in stock ROM
         feat = NrawOpengateFeature()
@@ -297,11 +308,13 @@ class TestNrawOpengateFeature(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             generate_vft_fsfr_header(img, td_path / "z52_nraw_vft_fsfr_gen.h", fsfr_slot_base=292)
+            generate_loader_slots_header(td_path / "z52_loader_slots_gen.h")
+            tramps_c = generate_loader_tramps_source(td_path / "z52_loader_tramps_gen.c")
             hooks_c = td_path / "z52_hooks.c"
             records = generate_hooks_source(feat.hooks(), hooks_c)
             self.assertEqual(len(records), 55)
 
-            for src_path in (NRAW_DIR / "nraw_opengate.c", ROOT / "runtime" / "z52_loader.c", hooks_c):
+            for src_path in (NRAW_DIR / "nraw_opengate.c", ROOT / "runtime" / "z52_loader.c", tramps_c, hooks_c):
                 obj = td_path / f"{src_path.stem}.o"
                 cmd = [
                     "clang",

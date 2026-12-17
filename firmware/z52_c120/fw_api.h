@@ -275,10 +275,27 @@ extern void     fw_mipu_lv_s1_dual(void);
 extern void     fw_mipu_lv_s2_single(void);
 extern void     fw_mipu_lv_s2_dual(void);
 
-/* Layer-1 subsystem address headers (MMU, DISP View Assist, ISP MIPU_LV, OpenGate) */
+/* Verified Still / Pre-Release Capture / IMB helpers (D0_STATIC_CLOSURE.md §4) */
+extern uint32_t fw_prop_get_u32(uint32_t prop_id);
+extern uint32_t fw_he_strip_free(void *e_obj);
+extern uint32_t fw_imb_pool_free_query(uint32_t pid, uint32_t req_sz);
+extern uint32_t fw_imb_pool_total_query(uint32_t pid, uint32_t req_sz);
+extern void     fw_calc_crop_area(const void *q_ptr, void *out_28b);
+extern void     fw_still_reserve(void);
+extern void     fw_file_prep(void);
+extern void     fw_file_write(void);
+extern void     fw_fe_be_handoff(void);
+extern void     fw_precap_submit(void);
+extern void     fw_tdec_e_rel_fallthrough(void);
+extern void     fw_tdec_e_rel_skip(void);
+extern void     fw_frame_dtor_e_fallthrough(void);
+extern void     fw_frame_dtor_e_skip(void);
+
+/* Layer-1 subsystem address headers (MMU, DISP View Assist, ISP MIPU_LV, OpenGate, Still) */
 #include "z52_mmu_addrs.h"
 #include "z52_disp_va_addrs.h"
 #include "z52_isp_mipu_addrs.h"
 #include "z52_og_addrs.h"
+#include "z52_still_addrs.h"
 
 #endif /* Z52_FW_API_H */

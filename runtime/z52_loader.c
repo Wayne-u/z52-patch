@@ -3,6 +3,31 @@
 #include "z52_gate.h"
 #include "z52_persist.h"
 
+/* Generated sparse logical slot table is MANDATORY for building the resident loader.
+ * Never fall back to allowing all 64 IDs if the generated header is absent or malformed. */
+#include "z52_loader_slots_gen.h"
+
+#ifndef Z52_LOADER_SLOTS_GEN_H
+#  error "gen/z52_loader_slots_gen.h is required to build runtime/z52_loader.c"
+#endif
+#ifndef Z52_LOADER_VALID_SLOT_MASK
+#  error "gen/z52_loader_slots_gen.h must define Z52_LOADER_VALID_SLOT_MASK"
+#endif
+#ifndef Z52_LOADER_BEFORE_ONLY_MASK
+#  error "gen/z52_loader_slots_gen.h must define Z52_LOADER_BEFORE_ONLY_MASK"
+#endif
+#ifndef Z52_LOADER_ACTIVE_SLOT_COUNT
+#  error "gen/z52_loader_slots_gen.h must define Z52_LOADER_ACTIVE_SLOT_COUNT"
+#endif
+
+_Static_assert(Z52_LOADER_ACTIVE_SLOT_COUNT > 0u &&
+               Z52_LOADER_ACTIVE_SLOT_COUNT <= Z52_LOADER_MAX_SLOTS,
+               "Z52_LOADER_ACTIVE_SLOT_COUNT out of bounds");
+_Static_assert(Z52_LOADER_VALID_SLOT_MASK != 0ULL,
+               "Z52_LOADER_VALID_SLOT_MASK cannot be zero");
+_Static_assert((Z52_LOADER_BEFORE_ONLY_MASK & ~Z52_LOADER_VALID_SLOT_MASK) == 0ULL,
+               "Z52_LOADER_BEFORE_ONLY_MASK must be a subset of Z52_LOADER_VALID_SLOT_MASK");
+
 /*
  * Weak hook into multi-menu dynamic registration (implemented in z52_menu_kit.c).
  * When compiled standalone without z52_menu_kit.c, falls back cleanly.
@@ -14,9 +39,9 @@ int z52_menu_register_dynamic(uint32_t target, const void *item) {
     return 0;
 }
 
-/* Build-time patched .rodata loader_id (non-zero in eg2270_loader.bi; 0 = universal if unpatched).
- * Placed in read-only .rodata and patched by patch.py --build-loader so validate_header() enforces
- * Z52_LOADER_ST_BAD_ID whenever resident loader symbols shift. */
+/* Build-time patched .rodata loader_id (strictly non-zero in release eg2270_loader.bi).
+ * Placed in read-only .rodata and patched by patch.py --build-loader so validate_header()
+ * strictly enforces non-zero loader_id equality (Z52_LOADER_ST_BAD_ID on 0 or mismatch). */
 #ifndef Z52_LOADER_ID_VALUE
 #define Z52_LOADER_ID_VALUE 0u
 #endif
@@ -30,6 +55,20 @@ const volatile uint32_t z52_loader_id_const = Z52_LOADER_ID_VALUE;
 
 static inline z52_loader_ram_t *loader_ram(void) {
     return (z52_loader_ram_t *)(uintptr_t)Z52_RAM_LOADER_VA;
+}
+
+static inline int loader_slot_is_valid(uint32_t slot_id) {
+    if (slot_id >= Z52_LOADER_MAX_SLOTS) {
+        return 0;
+    }
+    return ((Z52_LOADER_VALID_SLOT_MASK >> slot_id) & 1ULL) != 0ULL;
+}
+
+static inline int loader_slot_is_before_only(uint32_t slot_id) {
+    if (slot_id >= Z52_LOADER_MAX_SLOTS) {
+        return 0;
+    }
+    return ((Z52_LOADER_BEFORE_ONLY_MASK >> slot_id) & 1ULL) != 0ULL;
 }
 
 /* IEEE 802.3 CRC32 (compact nibble-free bitwise loop: zero 1 KB LUT bloat in loader) */
@@ -70,6 +109,29 @@ static void z52_sync_icache_alias(uintptr_t va_rw, uint32_t len) {
     );
 }
 
+static void loader_clear_registrations(z52_loader_ram_t *ram) {
+    ram->st.loaded       = 0u;
+    ram->st.source       = Z52_LOADER_SRC_NONE;
+    ram->st.patch_crc32  = 0u;
+    ram->st.patch_size   = 0u;
+    ram->st.feature_mask = 0u;
+    ram->st.tick_count   = 0u;
+    ram->st.hook_count   = 0u;
+    ram->st.menu_count   = 0u;
+    for (uint32_t i = 0u; i < Z52_LOADER_MAX_TICKS; i++) {
+        ram->ticks[i] = NULL;
+    }
+    for (uint32_t s = 0u; s < Z52_LOADER_MAX_SLOTS; s++) {
+        ram->hook_counts[s][0] = 0u;
+        ram->hook_counts[s][1] = 0u;
+        for (uint32_t k = 0u; k < Z52_LOADER_MAX_SUBS; k++) {
+            ram->hooks[s][0][k] = NULL;
+            ram->hooks[s][1][k] = NULL;
+        }
+    }
+    __asm__ volatile("dmb ishst" ::: "memory");
+}
+
 static void loader_init_ram_if_needed(z52_loader_ram_t *ram) {
     if (ram->st.magic == Z52_LOADER_MAGIC) {
         return;
@@ -78,13 +140,18 @@ static void loader_init_ram_if_needed(z52_loader_ram_t *ram) {
     for (uint32_t i = 0u; i < sizeof(z52_loader_ram_t); i++) {
         raw[i] = 0u;
     }
-    ram->st.abi_version = Z52_LOADER_ABI_VERSION;
-    ram->st.last_status = Z52_LOADER_ST_IDLE;
+    uint32_t lid = z52_loader_id_const;
+    ram->st.abi_version  = Z52_LOADER_ABI_VERSION;
+    ram->st.last_status  = Z52_LOADER_ST_IDLE;
+    ram->st.loader_id    = lid;
+    ram->st.active_slots = Z52_LOADER_ACTIVE_SLOT_COUNT;
 
     ram->api.abi_version        = Z52_LOADER_ABI_VERSION;
     ram->api.struct_size        = (uint32_t)sizeof(z52_loader_api_t);
-    ram->api.loader_id          = z52_loader_id_const;
-    ram->api.hook_slot_count    = Z52_HOOK_SLOT_COUNT;
+    ram->api.loader_id          = lid;
+    ram->api.hook_slot_count    = Z52_LOADER_ACTIVE_SLOT_COUNT;
+    ram->api.slot_valid_mask    = Z52_LOADER_VALID_SLOT_MASK;
+    ram->api.before_only_mask   = Z52_LOADER_BEFORE_ONLY_MASK;
     ram->api.register_tick      = z52_loader_register_tick;
     ram->api.register_hook      = z52_loader_register_hook;
     ram->api.register_menu_item = z52_loader_register_menu_item;
@@ -159,7 +226,10 @@ int z52_loader_register_tick(z52_tick_cb_t fn) {
 int z52_loader_register_hook(uint32_t slot_id, uint32_t stage, z52_hook_cb_t fn) {
     z52_loader_ram_t *ram = loader_ram();
     loader_init_ram_if_needed(ram);
-    if (!fn || slot_id >= Z52_HOOK_SLOT_COUNT || stage > Z52_HOOK_STAGE_AFTER) {
+    if (!fn || !loader_slot_is_valid(slot_id) || stage > Z52_HOOK_STAGE_AFTER) {
+        return -1;
+    }
+    if (stage == Z52_HOOK_STAGE_AFTER && loader_slot_is_before_only(slot_id)) {
         return -1;
     }
     uint32_t cnt = (uint32_t)ram->hook_counts[slot_id][stage];
@@ -191,10 +261,16 @@ void z52_loader_dispatch_hook(uint32_t slot_id, uint32_t stage, uint64_t *regs) 
     if (ram->st.magic != Z52_LOADER_MAGIC || ram->st.loaded == 0u) {
         return;
     }
-    if (slot_id >= Z52_HOOK_SLOT_COUNT || stage > Z52_HOOK_STAGE_AFTER) {
+    if (!loader_slot_is_valid(slot_id) || stage > Z52_HOOK_STAGE_AFTER) {
+        return;
+    }
+    if (stage == Z52_HOOK_STAGE_AFTER && loader_slot_is_before_only(slot_id)) {
         return;
     }
     uint32_t cnt = ram->hook_counts[slot_id][stage];
+    if (cnt > Z52_LOADER_MAX_SUBS) {
+        cnt = Z52_LOADER_MAX_SUBS;
+    }
     for (uint32_t i = 0u; i < cnt; i++) {
         z52_hook_cb_t cb = ram->hooks[slot_id][stage][i];
         if (cb) {
@@ -211,7 +287,7 @@ static uint32_t validate_header(const z52_wl_header_t *hdr, uint32_t total_file_
         return Z52_LOADER_ST_BAD_ABI;
     }
     uint32_t expected_id = z52_loader_id_const;
-    if (hdr->loader_id != 0u && expected_id != 0u && hdr->loader_id != expected_id) {
+    if (hdr->loader_id == 0u || expected_id == 0u || hdr->loader_id != expected_id) {
         return Z52_LOADER_ST_BAD_ID;
     }
     if (hdr->load_va != Z52_WL_LOAD_VA || hdr->data_va != Z52_WL_DATA_VA) {
@@ -353,23 +429,35 @@ uint32_t z52_loader_try_load(void) {
         return Z52_LOADER_ST_IDLE;
     }
 
-    /* 9. Record metadata & invoke wl_patch_init(&ram->api) at VA_EXEC */
-    ram->st.source       = (drive == 'Q') ? Z52_LOADER_SRC_QEMU_MB
-                         : (drive == 'A') ? Z52_LOADER_SRC_SD_A
-                         : (drive == 'B') ? Z52_LOADER_SRC_SD_B : Z52_LOADER_SRC_NONE;
-    ram->st.patch_crc32  = hdr.crc32;
-    ram->st.patch_size   = file_len;
-    ram->st.feature_mask = hdr.feature_mask;
-
-    z52_wl_patch_init_fn entry_fn = (z52_wl_patch_init_fn)(uintptr_t)hdr.entry_va;
-    int init_rc = entry_fn(&ram->api);
-    if (init_rc != 0) {
+    /* 9. Clean registration tables, run wl_patch_init(&ram->api) while loaded=0,
+     *    and atomically roll back EVERY partial registration if init fails. */
+    loader_clear_registrations(ram);
+    if (ram->api.struct_size != (uint32_t)sizeof(z52_loader_api_t)) {
         ram->st.load_errors++;
         ram->st.last_status = Z52_LOADER_ST_INIT_FAIL;
         ram->st.done        = 1u;
         write_wl_log(drive, Z52_LOADER_ST_INIT_FAIL, &hdr);
         return Z52_LOADER_ST_INIT_FAIL;
     }
+
+    z52_wl_patch_init_fn entry_fn = (z52_wl_patch_init_fn)(uintptr_t)hdr.entry_va;
+    int init_rc = entry_fn(&ram->api);
+    if (init_rc != 0) {
+        loader_clear_registrations(ram);
+        ram->st.load_errors++;
+        ram->st.last_status = Z52_LOADER_ST_INIT_FAIL;
+        ram->st.done        = 1u;
+        write_wl_log(drive, Z52_LOADER_ST_INIT_FAIL, &hdr);
+        return Z52_LOADER_ST_INIT_FAIL;
+    }
+
+    /* 10. Publish patch metadata and flip loaded=1 only after full init succeeds. */
+    ram->st.source       = (drive == 'Q') ? Z52_LOADER_SRC_QEMU_MB
+                         : (drive == 'A') ? Z52_LOADER_SRC_SD_A
+                         : (drive == 'B') ? Z52_LOADER_SRC_SD_B : Z52_LOADER_SRC_NONE;
+    ram->st.patch_crc32  = hdr.crc32;
+    ram->st.patch_size   = file_len;
+    ram->st.feature_mask = hdr.feature_mask;
 
     __asm__ volatile("dmb ishst" ::: "memory");
     ram->st.loaded      = 1u;
@@ -410,6 +498,9 @@ void z52_loader_tick(void) {
 
     if (ram->st.loaded != 0u) {
         uint32_t cnt = ram->st.tick_count;
+        if (cnt > Z52_LOADER_MAX_TICKS) {
+            cnt = Z52_LOADER_MAX_TICKS;
+        }
         for (uint32_t i = 0u; i < cnt; i++) {
             z52_tick_cb_t fn = ram->ticks[i];
             if (fn) {
@@ -418,169 +509,3 @@ void z52_loader_tick(void) {
         }
     }
 }
-
-/*
- * Fixed resident AArch64 trampolines (up to Z52_LOADER_MAX_SLOTS = 64).
- *
- * 1) Z52_DEFINE_TRAMPOLINE ("bl" and "b_call"):
- *    Saves x29/x30 and x0..x7, dispatches stage=0 (before), reloads x0..x7,
- *    calls the original stock callee via BL, saves x0..x1, dispatches stage=1
- *    (after), reloads x0..x1, restores x29/x30, and returns cleanly.
- *    Works identically for stock BL call sites and stock B tail-call sites.
- *
- * 2) Z52_DEFINE_TRAMPOLINE_TAIL_REGS ("b_tail_regs"):
- *    For intra-function straight-line block-tail B sites where arbitrary GPRs
- *    (x0..x28) and FP/SIMD regs (q0..q8) are live across the jump. Saves x29/x30,
- *    x0..x28, and q0..q8, dispatches stage=0 with regs=&x0..x28, reloads all
- *    registers (including any modifications to regs[0..28]), and leaves via B.
- */
-#define Z52_DEFINE_TRAMPOLINE(fn_name, slot_id_str, orig_sym)               \
-    __attribute__((naked)) void fn_name(void) {                             \
-        __asm__ volatile(                                                   \
-            "sub sp, sp, #80\n"                                             \
-            "stp x29, x30, [sp, #0]\n"                                      \
-            "mov x29, sp\n"                                                 \
-            "stp x0, x1, [sp, #16]\n"                                       \
-            "stp x2, x3, [sp, #32]\n"                                       \
-            "stp x4, x5, [sp, #48]\n"                                       \
-            "stp x6, x7, [sp, #64]\n"                                       \
-            "mov w0, #" slot_id_str "\n"                                    \
-            "mov w1, #0\n"                                                  \
-            "add x2, sp, #16\n"                                             \
-            "bl z52_loader_dispatch_hook\n"                                 \
-            "ldp x0, x1, [sp, #16]\n"                                       \
-            "ldp x2, x3, [sp, #32]\n"                                       \
-            "ldp x4, x5, [sp, #48]\n"                                       \
-            "ldp x6, x7, [sp, #64]\n"                                       \
-            "bl " orig_sym "\n"                                             \
-            "stp x0, x1, [sp, #16]\n"                                       \
-            "mov w0, #" slot_id_str "\n"                                    \
-            "mov w1, #1\n"                                                  \
-            "add x2, sp, #16\n"                                             \
-            "bl z52_loader_dispatch_hook\n"                                 \
-            "ldp x0, x1, [sp, #16]\n"                                       \
-            "ldp x29, x30, [sp, #0]\n"                                      \
-            "add sp, sp, #80\n"                                             \
-            "ret\n"                                                         \
-        );                                                                  \
-    }
-
-#define Z52_DEFINE_TRAMPOLINE_TAIL_REGS(fn_name, slot_id_str, orig_sym)     \
-    __attribute__((naked)) void fn_name(void) {                             \
-        __asm__ volatile(                                                   \
-            "sub sp, sp, #400\n"                                            \
-            "stp x29, x30, [sp, #0]\n"                                      \
-            "mov x29, sp\n"                                                 \
-            "stp x0, x1, [sp, #16]\n"                                       \
-            "stp x2, x3, [sp, #32]\n"                                       \
-            "stp x4, x5, [sp, #48]\n"                                       \
-            "stp x6, x7, [sp, #64]\n"                                       \
-            "stp x8, x9, [sp, #80]\n"                                       \
-            "stp x10, x11, [sp, #96]\n"                                     \
-            "stp x12, x13, [sp, #112]\n"                                    \
-            "stp x14, x15, [sp, #128]\n"                                    \
-            "stp x16, x17, [sp, #144]\n"                                    \
-            "stp x18, x19, [sp, #160]\n"                                    \
-            "stp x20, x21, [sp, #176]\n"                                    \
-            "stp x22, x23, [sp, #192]\n"                                    \
-            "stp x24, x25, [sp, #208]\n"                                    \
-            "stp x26, x27, [sp, #224]\n"                                    \
-            "str x28, [sp, #240]\n"                                         \
-            "stp q0, q1, [sp, #256]\n"                                      \
-            "stp q2, q3, [sp, #288]\n"                                      \
-            "stp q4, q5, [sp, #320]\n"                                      \
-            "stp q6, q7, [sp, #352]\n"                                      \
-            "str q8, [sp, #384]\n"                                          \
-            "mov w0, #" slot_id_str "\n"                                    \
-            "mov w1, #0\n"                                                  \
-            "add x2, sp, #16\n"                                             \
-            "bl z52_loader_dispatch_hook\n"                                 \
-            "ldr q8, [sp, #384]\n"                                          \
-            "ldp q6, q7, [sp, #352]\n"                                      \
-            "ldp q4, q5, [sp, #320]\n"                                      \
-            "ldp q2, q3, [sp, #288]\n"                                      \
-            "ldp q0, q1, [sp, #256]\n"                                      \
-            "ldr x28, [sp, #240]\n"                                         \
-            "ldp x26, x27, [sp, #224]\n"                                    \
-            "ldp x24, x25, [sp, #208]\n"                                    \
-            "ldp x22, x23, [sp, #192]\n"                                    \
-            "ldp x20, x21, [sp, #176]\n"                                    \
-            "ldp x18, x19, [sp, #160]\n"                                    \
-            "ldp x16, x17, [sp, #144]\n"                                    \
-            "ldp x14, x15, [sp, #128]\n"                                    \
-            "ldp x12, x13, [sp, #112]\n"                                    \
-            "ldp x10, x11, [sp, #96]\n"                                     \
-            "ldp x8, x9, [sp, #80]\n"                                       \
-            "ldp x6, x7, [sp, #64]\n"                                       \
-            "ldp x4, x5, [sp, #48]\n"                                       \
-            "ldp x2, x3, [sp, #32]\n"                                       \
-            "ldp x0, x1, [sp, #16]\n"                                       \
-            "ldp x29, x30, [sp, #0]\n"                                      \
-            "add sp, sp, #400\n"                                            \
-            "b " orig_sym "\n"                                              \
-        );                                                                  \
-    }
-
-Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_0,          "0",  "fw_jpeg_kick")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_jpeg_kick_1,          "1",  "fw_jpeg_kick")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_0,          "2",  "fw_nraw_rate_row")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_1,          "3",  "fw_nraw_rate_row")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_nraw_rate_2,          "4",  "fw_nraw_rate_row")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_window_0,          "5",  "fw_lv_window")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_0,          "6",  "fw_og_active_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_1,          "7",  "fw_og_active_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_0,           "8",  "fw_og_coded_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_coded_1,           "9",  "fw_og_coded_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_active_2,          "10", "fw_og_active_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_0,         "11", "fw_og_reduced_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_1,         "12", "fw_og_reduced_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_2,         "13", "fw_og_reduced_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_3,         "14", "fw_og_reduced_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_reduced_4,         "15", "fw_og_reduced_geom")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_plan_0,            "16", "fw_og_plan")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_disp_submit,       "17", "fw_disp_lv_submit")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_plan_1,            "18", "fw_og_plan")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_plan_type_mov,     "19", "fw_og_plan_type_mov")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_0,            "20", "fw_og_dims")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_1,            "21", "fw_og_dims")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_2,            "22", "fw_og_dims")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_3,            "23", "fw_og_dims")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_dims_4,            "24", "fw_og_dims")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_sens_copy,         "25", "fw_memcpy")
-Z52_DEFINE_TRAMPOLINE_TAIL_REGS(z52_tramp_og_size_6k, "26", "fw_og_size_6k_target")
-Z52_DEFINE_TRAMPOLINE_TAIL_REGS(z52_tramp_og_size_4k, "27", "fw_og_size_4k_target")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_0,             "28", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_1,             "29", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_2,             "30", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_3,             "31", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_4,             "32", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_5,             "33", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_6,             "34", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_7,             "35", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_8,             "36", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_9,             "37", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_10,            "38", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_11,            "39", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_12,            "40", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_13,            "41", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_14,            "42", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_15,            "43", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_cls_16,            "44", "fw_og_classify")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_budget_0,          "45", "fw_og_nraw_budget")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_budget_1,          "46", "fw_og_nraw_budget")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_nraw_hdr_0,        "47", "fw_og_nraw_header")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_og_nraw_hdr_1,        "48", "fw_og_nraw_header")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s1_single,    "49", "fw_mipu_lv_s1_single")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s1_dual,      "50", "fw_mipu_lv_s1_dual")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s2_single,    "51", "fw_mipu_lv_s2_single")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_mipu_lv_s2_dual,      "52", "fw_mipu_lv_s2_dual")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_disp_task_submit,  "53", "fw_disp_lv_task_submit")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_compare,           "54", "fw_lv_compare")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_apply,             "55", "fw_lv_apply")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_window_1,          "56", "fw_lv_window")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_window_2,          "57", "fw_lv_window")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_lv_window_3,          "58", "fw_lv_window")
-Z52_DEFINE_TRAMPOLINE_TAIL_REGS(z52_tramp_lv_mask_0,  "59", "fw_lv_mask_join")
-Z52_DEFINE_TRAMPOLINE_TAIL_REGS(z52_tramp_lv_mask_1,  "60", "fw_lv_mask_join")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_avcc_sps,             "61", "fw_avcc_copy")
-Z52_DEFINE_TRAMPOLINE(z52_tramp_settings_save,        "62", "fw_settings_save")
