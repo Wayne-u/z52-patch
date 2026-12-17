@@ -29,17 +29,17 @@ GRID_SIZE = 17
 TABLE_BYTES = GRID_SIZE * GRID_SIZE * GRID_SIZE * 3  # 14,739 bytes
 ZLUT_MAGIC = b"ZLUT"
 ZLUT_MAGIC_U32 = 0x54554C5A
-ZLUT_VERSION_V1 = 1
-ZLUT_VERSION_V2 = 2
-ZLUT_VERSION = ZLUT_VERSION_V2
-ZLUT_HDR_SIZE_V1 = 16
-ZLUT_HDR_SIZE_V2 = 64
-ZLUT_FILE_SIZE_V1 = ZLUT_HDR_SIZE_V1 + TABLE_BYTES  # 14,755 bytes
-ZLUT_FILE_SIZE_V2 = ZLUT_HDR_SIZE_V2 + TABLE_BYTES  # 14,803 bytes
+ZLUT_VERSION_V3 = 3
+ZLUT_VERSION = ZLUT_VERSION_V3
+ZLUT_HDR_SIZE_V3 = 64
+ZLUT_VA_BUNDLE_SIZE = 448
+ZLUT_VA_BUNDLE_MAGIC = 0x56414654  # "VAFT"
+ZLUT_FILE_SIZE_V3 = ZLUT_HDR_SIZE_V3 + TABLE_BYTES + ZLUT_VA_BUNDLE_SIZE  # 15,251 bytes
 ZLUT_CS_YCBCR_BT601_FULL = 1
 
 ZLUT_FLAG_PHOTO = 1 << 0
 ZLUT_FLAG_VIDEO = 1 << 1
+ZLUT_FLAG_VA_PREFIT = 1 << 2
 
 ZLUT_NAME_FIELD_LEN = 32
 ZLUT_NAME_MAX_CHARS = 31
@@ -64,7 +64,7 @@ class CubeLut:
 
 @dataclass(frozen=True)
 class ZlutFile:
-    """Parsed .ZLUT v1 or v2 binary container."""
+    """Parsed .ZLUT v1, v2, or v3 binary container."""
 
     version: int
     grid: int
@@ -76,6 +76,7 @@ class ZlutFile:
     flags: int
     reserved: int
     table: bytes
+    va_bundle: bytes = b""
 
 
 def clamp01(x: float) -> float:
@@ -430,43 +431,76 @@ def pack_zlut_v2(
     return header + table
 
 
+def pack_zlut_v3(
+    table: bytes,
+    va_bundle: bytes,
+    name: str = "",
+    short_name: str = "",
+    flags: int = ZLUT_FLAG_VIDEO | ZLUT_FLAG_VA_PREFIT,
+) -> bytes:
+    """Pack a 17^3 YCbCr table + 448 B host pre-fitted EXPEED 7 DISP VA bundle into .ZLUT v3 (15,251 B)."""
+    if len(table) != TABLE_BYTES:
+        raise ValueError(f"Expected {TABLE_BYTES} bytes, got {len(table)}")
+    if len(va_bundle) != ZLUT_VA_BUNDLE_SIZE:
+        raise ValueError(f"Expected {ZLUT_VA_BUNDLE_SIZE}-byte VA bundle, got {len(va_bundle)}")
+    crc = zlib.crc32(table) & 0xFFFFFFFF
+    va_magic, va_crc = struct.unpack_from("<II", va_bundle, 0)
+    if va_magic != ZLUT_VA_BUNDLE_MAGIC or va_crc != crc:
+        raise ValueError(f"VA bundle magic/crc mismatch: magic={va_magic:#x} crc={va_crc:#x} != {crc:#x}")
+    clean_name = _sanitize_ascii_str(name, ZLUT_NAME_MAX_CHARS)
+    clean_short = (
+        _sanitize_ascii_str(short_name, ZLUT_SHORT_MAX_CHARS)
+        if short_name
+        else derive_short_name(clean_name, ZLUT_SHORT_MAX_CHARS)
+    )
+    name_field = _encode_fixed_ascii(clean_name, ZLUT_NAME_FIELD_LEN, ZLUT_NAME_MAX_CHARS)
+    short_field = _encode_fixed_ascii(clean_short, ZLUT_SHORT_FIELD_LEN, ZLUT_SHORT_MAX_CHARS)
+    header = struct.pack(
+        "<4sHHHHI32s8sII",
+        ZLUT_MAGIC,
+        ZLUT_VERSION_V3,
+        GRID_SIZE,
+        ZLUT_CS_YCBCR_BT601_FULL,
+        ZLUT_HDR_SIZE_V3,
+        crc,
+        name_field,
+        short_field,
+        (flags | ZLUT_FLAG_VA_PREFIT) & 0xFFFFFFFF,
+        0,
+    )
+    assert len(header) == ZLUT_HDR_SIZE_V3
+    return header + table + va_bundle
+
+
 def unpack_zlut(raw: bytes) -> ZlutFile:
-    """Parse and validate a .ZLUT v1 (14,755 B) or v2 (14,803 B) binary container."""
-    if len(raw) < ZLUT_HDR_SIZE_V1:
-        raise ValueError(f".ZLUT too small ({len(raw)} B)")
+    """Parse and validate a .ZLUT v3 (15,251 B) binary container."""
+    if len(raw) != ZLUT_FILE_SIZE_V3:
+        raise ValueError(f"Invalid .ZLUT v3 size: {len(raw)} B (expected {ZLUT_FILE_SIZE_V3})")
     magic, version, grid, cs, hdr_size, crc = struct.unpack_from("<4sHHHHI", raw, 0)
     if magic != ZLUT_MAGIC:
         raise ValueError(f"Bad .ZLUT magic: {magic!r}")
+    if version != ZLUT_VERSION_V3:
+        raise ValueError(f"Unsupported .ZLUT version: {version} (expected {ZLUT_VERSION_V3})")
     if grid != GRID_SIZE:
         raise ValueError(f"Unsupported .ZLUT grid size: {grid} (expected {GRID_SIZE})")
     if cs != ZLUT_CS_YCBCR_BT601_FULL:
         raise ValueError(f"Unsupported .ZLUT colorspace: {cs} (expected {ZLUT_CS_YCBCR_BT601_FULL})")
+    if hdr_size != ZLUT_HDR_SIZE_V3:
+        raise ValueError(f"Invalid v3 hdr_size: {hdr_size} (expected {ZLUT_HDR_SIZE_V3})")
 
-    if version == ZLUT_VERSION_V1:
-        if hdr_size not in (0, ZLUT_HDR_SIZE_V1):
-            raise ValueError(f"Invalid v1 hdr_size: {hdr_size}")
-        if len(raw) != ZLUT_FILE_SIZE_V1:
-            raise ValueError(f"Invalid v1 .ZLUT size: {len(raw)} (expected {ZLUT_FILE_SIZE_V1})")
-        name = ""
-        short_name = ""
-        flags = 0
-        reserved = 0
-        table = raw[ZLUT_HDR_SIZE_V1:]
-    elif version == ZLUT_VERSION_V2:
-        if hdr_size != ZLUT_HDR_SIZE_V2:
-            raise ValueError(f"Invalid v2 hdr_size: {hdr_size} (expected {ZLUT_HDR_SIZE_V2})")
-        if len(raw) != ZLUT_FILE_SIZE_V2:
-            raise ValueError(f"Invalid v2 .ZLUT size: {len(raw)} (expected {ZLUT_FILE_SIZE_V2})")
-        name_raw, short_raw, flags, reserved = struct.unpack_from("<32s8sII", raw, ZLUT_HDR_SIZE_V1)
-        name = name_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
-        short_name = short_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
-        table = raw[ZLUT_HDR_SIZE_V2:]
-    else:
-        raise ValueError(f"Unsupported .ZLUT version: {version}")
+    name_raw, short_raw, flags, reserved = struct.unpack_from("<32s8sII", raw, 16)
+    name = name_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    short_name = short_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    table = raw[ZLUT_HDR_SIZE_V3 : ZLUT_HDR_SIZE_V3 + TABLE_BYTES]
+    va_bundle = raw[ZLUT_HDR_SIZE_V3 + TABLE_BYTES :]
 
     actual_crc = zlib.crc32(table) & 0xFFFFFFFF
     if actual_crc != crc:
         raise ValueError(f".ZLUT CRC32 mismatch: header={crc:#010x} actual={actual_crc:#010x}")
+
+    va_magic, va_crc = struct.unpack_from("<II", va_bundle, 0)
+    if va_magic != ZLUT_VA_BUNDLE_MAGIC or va_crc != crc:
+        raise ValueError(f"Invalid v3 VA bundle header: magic={va_magic:#x} crc={va_crc:#x}")
 
     return ZlutFile(
         version=version,
@@ -479,7 +513,602 @@ def unpack_zlut(raw: bytes) -> ZlutFile:
         flags=flags,
         reserved=reserved,
         table=table,
+        va_bundle=va_bundle,
     )
+
+
+# ---- Offline EXPEED 7 DISP View Assist Pre-Fitter (.ZLUT v3) ----
+
+_VA_CRA_X_STOCK = tuple(32 * i for i in range(1, 32))
+_VA_CRB_X_STOCK = (
+    2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512,
+    768, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680,
+)
+_VA_CRB_KNOTS = (0.0,) + tuple(x / 8192.0 for x in _VA_CRB_X_STOCK) + (1.0,)
+_VA_EVF_PANEL_MAT = (
+    (892.0 / 1024.0, 123.0 / 1024.0, 9.0 / 1024.0),
+    (6.0 / 1024.0, 1041.0 / 1024.0, -23.0 / 1024.0),
+    (6.0 / 1024.0, -19.0 / 1024.0, 1037.0 / 1024.0),
+)
+_VA_CRB_M0_EVF_Y = (
+    0, 256, 342, 404, 456, 540, 608, 720, 812, 962, 1084, 1284, 1448, 1714, 1934, 2288,
+    2580, 3056, 3444, 4078, 4598, 5046, 5444, 5804, 6138, 6446, 6736, 7008, 7266, 7514, 7748, 7974, 8190,
+)
+_VA_CRA_SRGB_Y = (
+    0, 20, 42, 74, 118, 172, 240, 322, 416, 526, 652, 792, 950, 1124, 1316, 1526,
+    1754, 2000, 2266, 2550, 2854, 3180, 3526, 3892, 4280, 4690, 5122, 5576, 6052, 6552, 7076, 7622, 8192,
+)
+_VA_LOG_PROFILES = {
+    "linear":  (0, (0.0, 1.0)),
+    "sdr":     (1, (0.0, 1.0)),
+    "slog3":   (2, (0.093, 0.90)),
+    "nlog":    (3, (0.125, 0.95)),
+    "log3g10": (4, (0.00, 0.85)),
+    "exp2":    (5, (0.04, 0.95)),
+}
+
+
+def _va_cra_y_for_profile(profile_name: str) -> list[int]:
+    if profile_name == "linear":
+        return [int(round(8192.0 * i / 32.0)) for i in range(33)]
+    if profile_name == "sdr":
+        return list(_VA_CRA_SRGB_Y)
+    if profile_name == "slog3":
+        def eotf(u: float) -> float:
+            c = u * 1023.0
+            if c >= 171.2102946929:
+                return max(0.0, (10.0 ** ((c - 420.0) / 261.5)) * 0.19 - 0.01)
+            return max(0.0, (c - 95.0) * 0.01125 / (171.2102946929 - 95.0))
+        raw = [eotf(i / 32.0) for i in range(33)]
+    elif profile_name == "nlog":
+        def eotf(u: float) -> float:
+            c = u * 1023.0
+            if c < 452.0:
+                return max(0.0, (c / 650.0) ** 3.0 - 0.0075)
+            return math.exp((c - 619.0) / 150.0)
+        raw = [eotf(i / 32.0) for i in range(33)]
+    elif profile_name == "log3g10":
+        def eotf(u: float) -> float:
+            return max(0.0, (10.0 ** (u / 0.224282) - 1.0) / 155.975327 - 0.01)
+        raw = [eotf(i / 32.0) for i in range(33)]
+    else:  # exp2
+        raw = [(10.0 ** (2.0 * i / 32.0) - 1.0) / 99.0 for i in range(33)]
+    peak = max(raw[-1], 1e-6)
+    out = [min(8192, max(0, int(round(8192.0 * v / peak)))) for v in raw]
+    out[0] = 0
+    out[-1] = 8192
+    return out
+
+
+def _va_eval_cra(cra_y: list[int], u: float) -> float:
+    u = clamp01(u)
+    pos = u * 32.0
+    i = min(31, int(pos))
+    f = pos - i
+    return (cra_y[i] + (cra_y[i + 1] - cra_y[i]) * f) / 8192.0
+
+
+def _va_eval_crb(crb_y: list[float], x: float) -> float:
+    if x <= 0.0:
+        return crb_y[0]
+    if x >= 1.0:
+        return crb_y[32]
+    # Binary search in _VA_CRB_KNOTS
+    lo, hi = 0, 32
+    while hi - lo > 1:
+        mid = (lo + hi) >> 1
+        if x < _VA_CRB_KNOTS[mid]:
+            hi = mid
+        else:
+            lo = mid
+    dx = _VA_CRB_KNOTS[hi] - _VA_CRB_KNOTS[lo]
+    t = (x - _VA_CRB_KNOTS[lo]) / dx if dx > 0.0 else 0.0
+    return crb_y[lo] + (crb_y[hi] - crb_y[lo]) * t
+
+
+def _va_inv_crb(crb_y: list[float], y: float) -> float:
+    if y <= crb_y[0]:
+        return _VA_CRB_KNOTS[0]
+    if y >= crb_y[32]:
+        return _VA_CRB_KNOTS[32]
+    for i in range(32):
+        y0, y1 = crb_y[i], crb_y[i + 1]
+        if y <= y1 or i == 31:
+            dy = y1 - y0
+            t = (y - y0) / dy if dy > 1e-7 else 0.0
+            return _VA_CRB_KNOTS[i] + (_VA_CRB_KNOTS[i + 1] - _VA_CRB_KNOTS[i]) * clamp01(t)
+    return 1.0
+
+
+def _srgb_to_lab(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+    def to_lin(v: float) -> float:
+        v = clamp01(v)
+        return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+    r, g, b = to_lin(rgb[0]), to_lin(rgb[1]), to_lin(rgb[2])
+    x = 0.4124564 * r + 0.3575761 * g + 0.1804375 * b
+    y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b
+    z = 0.0193339 * r + 0.1191920 * g + 0.9503041 * b
+    def f(t: float) -> float:
+        return t ** (1.0 / 3.0) if t > 0.008856 else (7.787 * t + 16.0 / 116.0)
+    fx, fy, fz = f(x / 0.95047), f(y), f(z / 1.08883)
+    return (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+
+
+def _ciede2000(lab1: tuple[float, float, float], lab2: tuple[float, float, float]) -> float:
+    L1, a1, b1 = lab1
+    L2, a2, b2 = lab2
+    C1, C2 = math.hypot(a1, b1), math.hypot(a2, b2)
+    Cbar = 0.5 * (C1 + C2)
+    G = 0.5 * (1.0 - math.sqrt((Cbar ** 7) / (Cbar ** 7 + 25.0 ** 7)))
+    a1p, a2p = (1.0 + G) * a1, (1.0 + G) * a2
+    C1p, C2p = math.hypot(a1p, b1), math.hypot(a2p, b2)
+    h1p = math.degrees(math.atan2(b1, a1p)) % 360.0 if C1p > 1e-12 else 0.0
+    h2p = math.degrees(math.atan2(b2, a2p)) % 360.0 if C2p > 1e-12 else 0.0
+    dLp, dCp = L2 - L1, C2p - C1p
+    if C1p * C2p == 0.0:
+        dhp = 0.0
+    else:
+        dh = h2p - h1p
+        if dh > 180.0:
+            dh -= 360.0
+        elif dh < -180.0:
+            dh += 360.0
+        dhp = dh
+    dHp = 2.0 * math.sqrt(C1p * C2p) * math.sin(math.radians(dhp * 0.5))
+    Lbarp, Cbarp = 0.5 * (L1 + L2), 0.5 * (C1p + C2p)
+    if C1p * C2p == 0.0:
+        hbarp = h1p + h2p
+    elif abs(h1p - h2p) <= 180.0:
+        hbarp = 0.5 * (h1p + h2p)
+    elif h1p + h2p < 360.0:
+        hbarp = 0.5 * (h1p + h2p + 360.0)
+    else:
+        hbarp = 0.5 * (h1p + h2p - 360.0)
+    T = (
+        1.0
+        - 0.17 * math.cos(math.radians(hbarp - 30.0))
+        + 0.24 * math.cos(math.radians(2.0 * hbarp))
+        + 0.32 * math.cos(math.radians(3.0 * hbarp + 6.0))
+        - 0.20 * math.cos(math.radians(4.0 * hbarp - 63.0))
+    )
+    dtheta = 30.0 * math.exp(-(((hbarp - 275.0) / 25.0) ** 2))
+    RC = 2.0 * math.sqrt((Cbarp ** 7) / (Cbarp ** 7 + 25.0 ** 7))
+    SL = 1.0 + (0.015 * ((Lbarp - 50.0) ** 2)) / math.sqrt(20.0 + (Lbarp - 50.0) ** 2)
+    SC = 1.0 + 0.045 * Cbarp
+    SH = 1.0 + 0.015 * Cbarp * T
+    RT = -math.sin(math.radians(2.0 * dtheta)) * RC
+    return math.sqrt((dLp / SL) ** 2 + (dCp / SC) ** 2 + (dHp / SH) ** 2 + RT * (dCp / SC) * (dHp / SH))
+
+
+def _solve3x3(A: list[list[float]], b: list[float]) -> list[float]:
+    M = [A[i][:] + [b[i]] for i in range(3)]
+    for i in range(3):
+        piv = max(range(i, 3), key=lambda r: abs(M[r][i]))
+        M[i], M[piv] = M[piv], M[i]
+        d = M[i][i]
+        if abs(d) < 1e-12:
+            return [1.0 if k == i else 0.0 for k in range(3)]
+        for j in range(i, 4):
+            M[i][j] /= d
+        for k in range(3):
+            if k != i:
+                f = M[k][i]
+                for j in range(i, 4):
+                    M[k][j] -= f * M[i][j]
+    return [M[i][3] for i in range(3)]
+
+
+def _pack_va_curve128(ys_33: list[int], xs_31: tuple[int, ...]) -> bytes:
+    return struct.pack("<33H31H", *ys_33, *xs_31)
+
+
+def _pack_va_mat24_and_rescale(
+    mat: list[list[float]],
+    crb_y_norm: list[float],
+    max_q10: int = 2040,
+) -> tuple[bytes, list[float]]:
+    peak = max(abs(v) for row in mat for v in row)
+    limit = max_q10 / 1024.0
+    alpha = (limit / peak) if peak > limit else 1.0
+    q10: list[int] = []
+    for row in mat:
+        for v in row:
+            q = max(-2048, min(2047, int(round(v * alpha * 1024.0))))
+            q10.append(q)
+    if alpha < 1.0:
+        crb_out = [_va_eval_crb(crb_y_norm, k / alpha) for k in _VA_CRB_KNOTS]
+    else:
+        crb_out = list(crb_y_norm)
+    mat24 = b"\x01\x01" + struct.pack("<9h", *q10) + b"\x01\x00\x00\x00"
+    return mat24, crb_out
+
+
+_VA_709_TO_SG3C = (
+    (0.645721, 0.259112, 0.095167),
+    (0.087539, 0.759656, 0.152805),
+    (0.036954, 0.129285, 0.833761),
+)
+_VA_709_TO_2020 = (
+    (0.627404, 0.329283, 0.043313),
+    (0.069097, 0.919540, 0.011362),
+    (0.016391, 0.088013, 0.895595),
+)
+_VA_709_TO_RWG = (
+    (0.544632, 0.371170, 0.084198),
+    (0.061394, 0.785051, 0.153555),
+    (0.019937, 0.149927, 0.830136),
+)
+
+# Real-world Macbeth 18 chromatic + extended skin tones (sRGB 0..1)
+_VA_REAL_COLORS_SRGB = (
+    # Skin tones (higher weight)
+    ((0.451, 0.322, 0.267), 2.5),  # Dark Skin
+    ((0.761, 0.588, 0.510), 2.5),  # Light Skin
+    ((0.839, 0.659, 0.525), 2.5),  # Warm Skin
+    ((0.910, 0.776, 0.698), 2.5),  # Fair Skin
+    # Natural & ColorChecker chromatic
+    ((0.384, 0.478, 0.616), 1.5),  # Blue Sky
+    ((0.341, 0.424, 0.263), 1.5),  # Foliage
+    ((0.522, 0.502, 0.694), 1.2),  # Blue Flower
+    ((0.404, 0.741, 0.667), 1.2),  # Bluish Green
+    ((0.839, 0.494, 0.173), 1.5),  # Orange
+    ((0.314, 0.357, 0.651), 1.2),  # Purplish Blue
+    ((0.757, 0.353, 0.388), 1.5),  # Moderate Red
+    ((0.369, 0.235, 0.424), 1.2),  # Purple
+    ((0.616, 0.737, 0.251), 1.5),  # Yellow Green
+    ((0.878, 0.639, 0.180), 1.5),  # Orange Yellow
+    # Vivid primaries (Rec.709 gamut)
+    ((0.784, 0.188, 0.204), 1.2),  # Red
+    ((0.220, 0.643, 0.298), 1.2),  # Green
+    ((0.188, 0.282, 0.698), 1.2),  # Blue
+    ((0.925, 0.808, 0.149), 1.2),  # Yellow
+    ((0.125, 0.659, 0.800), 1.2),  # Cyan
+    ((0.753, 0.267, 0.596), 1.2),  # Magenta
+)
+
+
+def _va_encode_log_val(mode: str, x: float) -> float:
+    x = max(0.0, x)
+    if mode == "slog3":
+        if x >= 0.01125:
+            c = 420.0 + math.log10((x + 0.01) / 0.19) * 261.5
+        else:
+            c = x * (171.2102946929 - 95.0) / 0.01125 + 95.0
+        return clamp01(c / 1023.0)
+    if mode == "nlog":
+        if x < 0.328:
+            c = 650.0 * ((x + 0.0075) ** (1.0 / 3.0))
+        else:
+            c = 150.0 * math.log(x) + 619.0
+        return clamp01(c / 1023.0)
+    if mode == "log3g10":
+        xp = x + 0.01
+        y = xp * 15.1927 if xp < 0.0 else 0.224282 * math.log10(xp * 155.975327 + 1.0)
+        return clamp01(y)
+    return clamp01(x)
+
+
+def _va_build_samples(
+    rgb_fn: Callable[[float, float, float], tuple[float, float, float]],
+    mode: str,
+    lo: float,
+    hi: float,
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float], float]]:
+    samples: list[tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float], float]] = []
+
+    if mode in ("slog3", "nlog", "log3g10"):
+        mat = _VA_709_TO_SG3C if mode == "slog3" else (_VA_709_TO_2020 if mode == "nlog" else _VA_709_TO_RWG)
+        # 25 neutral greyscale samples across realistic exposure range (-5 to +5.5 stops)
+        for i in range(25):
+            u = lo + (hi - lo) * i / 24.0
+            rgb_out = rgb_fn(u, u, u)
+            samples.append(((u, u, u), rgb_out, _srgb_to_lab(rgb_out), 2.5))
+        # Real-world Rec.709/skin/ColorChecker colors across 5 realistic exposure stops (-2 to +2.3 stops)
+        for srgb, w_base in _VA_REAL_COLORS_SRGB:
+            lin709 = tuple(v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in srgb)
+            g_lin = (
+                mat[0][0] * lin709[0] + mat[0][1] * lin709[1] + mat[0][2] * lin709[2],
+                mat[1][0] * lin709[0] + mat[1][1] * lin709[1] + mat[1][2] * lin709[2],
+                mat[2][0] * lin709[0] + mat[2][1] * lin709[1] + mat[2][2] * lin709[2],
+            )
+            for exp_gain, ew in ((0.22, 0.8), (0.55, 1.2), (1.0, 1.5), (2.2, 1.2), (4.8, 0.7)):
+                rgb_in = (
+                    _va_encode_log_val(mode, g_lin[0] * exp_gain),
+                    _va_encode_log_val(mode, g_lin[1] * exp_gain),
+                    _va_encode_log_val(mode, g_lin[2] * exp_gain),
+                )
+                rgb_out = rgb_fn(rgb_in[0], rgb_in[1], rgb_in[2])
+                samples.append((rgb_in, rgb_out, _srgb_to_lab(rgb_out), w_base * ew))
+        return samples
+
+    # SDR / Linear / Auto-generic: 25 neutral + 5x5x5 RGB cube inside [lo..hi]
+    for i in range(25):
+        u = lo + (hi - lo) * i / 24.0
+        rgb_out = rgb_fn(u, u, u)
+        samples.append(((u, u, u), rgb_out, _srgb_to_lab(rgb_out), 2.0))
+    pts = [lo + (hi - lo) * i / 4.0 for i in range(5)]
+    for r in pts:
+        for g in pts:
+            for b in pts:
+                if abs(r - g) < 1e-6 and abs(g - b) < 1e-6:
+                    continue
+                rgb_out = rgb_fn(r, g, b)
+                samples.append(((r, g, b), rgb_out, _srgb_to_lab(rgb_out), 1.0))
+    return samples
+
+
+def fit_rgb_fn_to_va_bundle(
+    rgb_fn: Callable[[float, float, float], tuple[float, float, float]],
+    table_crc32: int,
+    input_log: str = "auto",
+) -> tuple[bytes, str, float]:
+    """Offline high-precision EXPEED 7 DISP VA pre-fitter for any RGB->RGB transform.
+
+    Uses real-camera gamut sampling for Log curves (Rec.709/skin/ColorChecker across -2..+2.3
+    stops mapped into S-Gamut3.Cine / BT.2020 / REDWideGamutRGB) and jointly optimizes free
+    33-node Curve A + 3x3 Q10 Matrix + 33-node Curve B directly on CIEDE2000, with LCD & EVF
+    OLED panel compensation and 12-bit Q10 overflow rescaling baked in.
+
+    Returns (bundle_448_bytes, best_profile_name, mean_dE00).
+    """
+    if input_log == "auto":
+        candidates = ["slog3", "nlog", "log3g10", "sdr", "linear", "exp2"]
+        sample_mode = "auto"
+    elif input_log in _VA_LOG_PROFILES:
+        candidates = [input_log, "exp2", "sdr"] if input_log in ("slog3", "nlog", "log3g10") else [input_log, "linear"]
+        sample_mode = input_log
+    else:
+        raise ValueError(f"Unknown input_log: {input_log!r}")
+
+    best_score = 1e9
+    best_result: tuple[str, int, list[float], list[list[float]], list[float], float] | None = None
+
+    # Build shared sample set when input_log is explicit so all candidates are scored fairly
+    shared_samples = None
+    if sample_mode != "auto":
+        _, (s_lo, s_hi) = _VA_LOG_PROFILES[sample_mode]
+        shared_samples = _va_build_samples(rgb_fn, sample_mode, s_lo, s_hi)
+
+    for pname in candidates:
+        pid, (lo, hi) = _VA_LOG_PROFILES[pname]
+        cra_f = [v / 8192.0 for v in _va_cra_y_for_profile(pname)]
+        samples = shared_samples if shared_samples is not None else _va_build_samples(rgb_fn, pname, lo, hi)
+
+        def eval_cra_f(cf: list[float], u: float) -> float:
+            pos = clamp01(u) * 32.0
+            i = min(31, int(pos))
+            return cf[i] + (cf[i + 1] - cf[i]) * (pos - i)
+
+        a_list = [(eval_cra_f(cra_f, s[0][0]), eval_cra_f(cra_f, s[0][1]), eval_cra_f(cra_f, s[0][2])) for s in samples]
+
+        # Initialize Curve B from neutral samples (first 25)
+        M = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        neut_a = [a_list[i][0] for i in range(25)]
+        neut_y = [(samples[i][1][0] + samples[i][1][1] + samples[i][1][2]) / 3.0 for i in range(25)]
+        crb_y = []
+        for k in _VA_CRB_KNOTS:
+            if k <= neut_a[0]:
+                crb_y.append(neut_y[0])
+            elif k >= neut_a[-1]:
+                crb_y.append(neut_y[-1])
+            else:
+                val = neut_y[-1]
+                for j in range(24):
+                    if k <= neut_a[j + 1]:
+                        da = neut_a[j + 1] - neut_a[j]
+                        t = (k - neut_a[j]) / da if da > 1e-7 else 0.0
+                        val = neut_y[j] + (neut_y[j + 1] - neut_y[j]) * t
+                        break
+                crb_y.append(clamp01(val))
+        for i in range(1, 33):
+            if crb_y[i] < crb_y[i - 1]:
+                crb_y[i] = crb_y[i - 1]
+
+        # Stage 1: Alternating M + Curve B least-squares (6 iterations)
+        for _ in range(6):
+            AtA = [[1e-4 if i == j else 0.0 for j in range(3)] for i in range(3)]
+            Atb = [[0.0, 0.0, 0.0] for _ in range(3)]
+            for a, s in zip(a_list, samples):
+                w = s[3]
+                yt = (_va_inv_crb(crb_y, s[1][0]), _va_inv_crb(crb_y, s[1][1]), _va_inv_crb(crb_y, s[1][2]))
+                for r in range(3):
+                    for c in range(3):
+                        AtA[r][c] += w * a[r] * a[c]
+                    for ch in range(3):
+                        Atb[ch][r] += w * a[r] * yt[ch]
+            M = [_solve3x3(AtA, Atb[ch]) for ch in range(3)]
+
+            num = [0.0] * 33
+            den = [0.0] * 33
+            for a, s in zip(a_list, samples):
+                w = s[3]
+                for ch in range(3):
+                    v = clamp01(M[ch][0] * a[0] + M[ch][1] * a[1] + M[ch][2] * a[2])
+                    lo_k, hi_k = 0, 32
+                    while hi_k - lo_k > 1:
+                        mid = (lo_k + hi_k) >> 1
+                        if v < _VA_CRB_KNOTS[mid]:
+                            hi_k = mid
+                        else:
+                            lo_k = mid
+                    dx = _VA_CRB_KNOTS[hi_k] - _VA_CRB_KNOTS[lo_k]
+                    t = (v - _VA_CRB_KNOTS[lo_k]) / dx if dx > 0.0 else 0.0
+                    num[lo_k] += w * (1.0 - t) * s[1][ch]
+                    den[lo_k] += w * (1.0 - t)
+                    num[hi_k] += w * t * s[1][ch]
+                    den[hi_k] += w * t
+            for k in range(33):
+                if den[k] > 1e-6:
+                    crb_y[k] = clamp01(0.75 * (num[k] / den[k]) + 0.25 * crb_y[k])
+            for k in range(1, 33):
+                if crb_y[k] < crb_y[k - 1]:
+                    crb_y[k] = crb_y[k - 1]
+
+        # Stage 2: Joint CIEDE2000 perceptual refinement of M, free 33-node Curve B, and free 33-node Curve A
+        wtot = sum(s[3] for s in samples)
+
+        def eval_de00_full(cf: list[float], mat: list[list[float]], cb: list[float]) -> float:
+            tot = 0.0
+            for s in samples:
+                a0 = eval_cra_f(cf, s[0][0])
+                a1 = eval_cra_f(cf, s[0][1])
+                a2 = eval_cra_f(cf, s[0][2])
+                r_hat = _va_eval_crb(cb, mat[0][0] * a0 + mat[0][1] * a1 + mat[0][2] * a2)
+                g_hat = _va_eval_crb(cb, mat[1][0] * a0 + mat[1][1] * a1 + mat[1][2] * a2)
+                b_hat = _va_eval_crb(cb, mat[2][0] * a0 + mat[2][1] * a1 + mat[2][2] * a2)
+                tot += s[3] * _ciede2000(s[2], _srgb_to_lab((r_hat, g_hat, b_hat)))
+            return tot / wtot
+
+        def eval_de00_cached(al: list[tuple[float, float, float]], mat: list[list[float]], cb: list[float]) -> float:
+            tot = 0.0
+            for a, s in zip(al, samples):
+                r_hat = _va_eval_crb(cb, mat[0][0] * a[0] + mat[0][1] * a[1] + mat[0][2] * a[2])
+                g_hat = _va_eval_crb(cb, mat[1][0] * a[0] + mat[1][1] * a[1] + mat[1][2] * a[2])
+                b_hat = _va_eval_crb(cb, mat[2][0] * a[0] + mat[2][1] * a[1] + mat[2][2] * a[2])
+                tot += s[3] * _ciede2000(s[2], _srgb_to_lab((r_hat, g_hat, b_hat)))
+            return tot / wtot
+
+        cur_de = eval_de00_cached(a_list, M, crb_y)
+        # Quick M pass for candidate screening
+        for step in (0.06, 0.025):
+            for r in range(3):
+                for c in range(3):
+                    orig = M[r][c]
+                    for sgn in (-1.0, 1.0):
+                        M[r][c] = orig + sgn * step
+                        cand_de = eval_de00_cached(a_list, M, crb_y)
+                        if cand_de < cur_de - 1e-4:
+                            cur_de = cand_de
+                            orig = M[r][c]
+                    M[r][c] = orig
+
+        if cur_de < best_score:
+            best_score = cur_de
+            best_result = (pname, pid, list(cra_f), [row[:] for row in M], list(crb_y), cur_de)
+
+    assert best_result is not None
+    pname, pid, cra_f, best_M, best_crb_y, cur_de = best_result
+
+    # Deep joint CIEDE2000 polish on the winning candidate (Curve A + M + Curve B)
+    _, (w_lo, w_hi) = _VA_LOG_PROFILES[pname]
+    samples = shared_samples if shared_samples is not None else _va_build_samples(rgb_fn, pname, w_lo, w_hi)
+    wtot = sum(s[3] for s in samples)
+
+    def eval_cra_w(cf: list[float], u: float) -> float:
+        pos = clamp01(u) * 32.0
+        i = min(31, int(pos))
+        return cf[i] + (cf[i + 1] - cf[i]) * (pos - i)
+
+    def eval_de_w(al: list[tuple[float, float, float]], mat: list[list[float]], cb: list[float]) -> float:
+        tot = 0.0
+        for a, s in zip(al, samples):
+            r_hat = _va_eval_crb(cb, mat[0][0] * a[0] + mat[0][1] * a[1] + mat[0][2] * a[2])
+            g_hat = _va_eval_crb(cb, mat[1][0] * a[0] + mat[1][1] * a[1] + mat[1][2] * a[2])
+            b_hat = _va_eval_crb(cb, mat[2][0] * a[0] + mat[2][1] * a[1] + mat[2][2] * a[2])
+            tot += s[3] * _ciede2000(s[2], _srgb_to_lab((r_hat, g_hat, b_hat)))
+        return tot / wtot
+
+    a_list = [(eval_cra_w(cra_f, s[0][0]), eval_cra_w(cra_f, s[0][1]), eval_cra_w(cra_f, s[0][2])) for s in samples]
+    cur_de = eval_de_w(a_list, best_M, best_crb_y)
+
+    # 2 outer rounds of joint (M -> Curve B -> Curve A) CIEDE2000 optimization
+    for outer in range(2):
+        # 1. Refine 3x3 M
+        for step in ((0.03, 0.012, 0.005) if outer == 0 else (0.012, 0.004)):
+            for r in range(3):
+                for c in range(3):
+                    orig = best_M[r][c]
+                    for sgn in (-1.0, 1.0):
+                        best_M[r][c] = orig + sgn * step
+                        cand = eval_de_w(a_list, best_M, best_crb_y)
+                        if cand < cur_de - 1e-4:
+                            cur_de = cand
+                            orig = best_M[r][c]
+                    best_M[r][c] = orig
+
+        # 2. Refine 33-node monotone Curve B directly on CIEDE2000
+        for step in ((0.025, 0.010) if outer == 0 else (0.008,)):
+            for k in range(33):
+                lo_b = 0.0 if k == 0 else best_crb_y[k - 1]
+                hi_b = 1.0 if k == 32 else best_crb_y[k + 1]
+                orig = best_crb_y[k]
+                for sgn in (-1.0, 1.0):
+                    nv = max(lo_b, min(hi_b, orig + sgn * step))
+                    if abs(nv - orig) < 1e-6:
+                        continue
+                    best_crb_y[k] = nv
+                    cand = eval_de_w(a_list, best_M, best_crb_y)
+                    if cand < cur_de - 1e-4:
+                        cur_de = cand
+                        orig = nv
+                best_crb_y[k] = orig
+
+        # 3. Refine 31 interior monotone Curve A nodes directly on CIEDE2000
+        for step in ((0.020, 0.008) if outer == 0 else (0.006,)):
+            for k in range(1, 32):
+                lo_a = cra_f[k - 1]
+                hi_a = cra_f[k + 1]
+                orig = cra_f[k]
+                for sgn in (-1.0, 1.0):
+                    nv = max(lo_a, min(hi_a, orig + sgn * step))
+                    if abs(nv - orig) < 1e-6:
+                        continue
+                    cra_f[k] = nv
+                    cand_a = [(eval_cra_w(cra_f, s[0][0]), eval_cra_w(cra_f, s[0][1]), eval_cra_w(cra_f, s[0][2])) for s in samples]
+                    cand = eval_de_w(cand_a, best_M, best_crb_y)
+                    if cand < cur_de - 1e-4:
+                        cur_de = cand
+                        orig = nv
+                        a_list = cand_a
+                cra_f[k] = orig
+
+    cra_y = [min(8192, max(0, int(round(v * 8192.0)))) for v in cra_f]
+    cra_y[0] = 0
+    cra_y[32] = 8192
+    mean_de00 = cur_de
+
+    # Pack Curve A (128 B)
+    cra_128 = _pack_va_curve128(cra_y, _VA_CRA_X_STOCK)
+
+    # Pack LCD matrix (24 B) + LCD Curve B (128 B) with Q10 overflow rescaling
+    mat_lcd_24, crb_lcd_norm = _pack_va_mat24_and_rescale(best_M, best_crb_y)
+    crb_lcd_u13 = [min(8190, max(0, int(round(clamp01(y) * 8190.0)))) for y in crb_lcd_norm]
+    curb_lcd_128 = _pack_va_curve128(crb_lcd_u13, _VA_CRB_X_STOCK)
+
+    # Pack EVF OLED matrix = K_EVF_PANEL_MAT @ best_M (24 B) + EVF Curve B (128 B)
+    M_evf = [
+        [sum(_VA_EVF_PANEL_MAT[i][k] * best_M[k][j] for k in range(3)) for j in range(3)]
+        for i in range(3)
+    ]
+    mat_evf_24, crb_evf_base = _pack_va_mat24_and_rescale(M_evf, best_crb_y)
+    crb_evf_u13 = []
+    for yl in crb_evf_base:
+        lin = _va_eval_cra(list(_VA_CRA_SRGB_Y), clamp01(yl))
+        # Evaluate stock EVF OLED OETF table _VA_CRB_M0_EVF_Y at `lin`
+        evf_y = _va_eval_crb([v / 8190.0 for v in _VA_CRB_M0_EVF_Y], lin)
+        crb_evf_u13.append(min(8190, max(0, int(round(clamp01(evf_y) * 8190.0)))))
+    curb_evf_128 = _pack_va_curve128(crb_evf_u13, _VA_CRB_X_STOCK)
+
+    de_q8 = max(0, min(0xFFFFFFFF, int(round(mean_de00 * 256.0))))
+    bundle = (
+        struct.pack("<IIII", ZLUT_VA_BUNDLE_MAGIC, table_crc32 & 0xFFFFFFFF, 0x100 | pid, de_q8)
+        + cra_128
+        + mat_lcd_24
+        + mat_evf_24
+        + curb_lcd_128
+        + curb_evf_128
+    )
+    assert len(bundle) == ZLUT_VA_BUNDLE_SIZE
+    return bundle, pname, mean_de00
+
+
+def fit_cube_to_va_bundle(
+    cube: CubeLut,
+    table_crc32: int,
+    input_log: str = "auto",
+) -> tuple[bytes, str, float]:
+    """Offline high-precision EXPEED 7 DISP VA pre-fitter directly from a parsed 33^3/65^3 CubeLut."""
+    return fit_rgb_fn_to_va_bundle(lambda r, g, b: eval_cube_rgb(cube, r, g, b), table_crc32, input_log=input_log)
 
 
 # ---- Built-in visually distinct film emulation LUTs ----
@@ -708,9 +1337,10 @@ def generate_test_pack(out_dir: Path) -> list[dict[str, object]]:
             dst = root / rel_path
             dst.parent.mkdir(parents=True, exist_ok=True)
             table = bake_rgb_fn_to_ycbcr17(fn)
-            blob = pack_zlut_v2(table, name=title, short_name=short_name, flags=flag)
-            dst.write_bytes(blob)
             crc = zlib.crc32(table) & 0xFFFFFFFF
+            va_bundle, _, _ = fit_rgb_fn_to_va_bundle(fn, crc, input_log="sdr")
+            blob = pack_zlut_v3(table, va_bundle, name=title, short_name=short_name, flags=flag | ZLUT_FLAG_VA_PREFIT)
+            dst.write_bytes(blob)
             results.append(
                 {
                     "kind": kind,
@@ -801,9 +1431,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Output file (.zlut/.h) or SD root directory when combined with --slot",
     )
     parser.add_argument(
-        "--v1",
-        action="store_true",
-        help="Emit legacy .ZLUT v1 (16 B header, 14,755 B) instead of default v2 (64 B header, 14,803 B)",
+        "--input-log",
+        choices=("auto", "slog3", "nlog", "log3g10", "sdr", "linear"),
+        default="auto",
+        help="Input Log/SDR curve for host CIEDE2000 DISP VA pre-fitting (default: auto)",
     )
     parser.add_argument(
         "--title",
@@ -856,9 +1487,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.inspect is not None:
         zf = unpack_zlut(args.inspect.read_bytes())
+        extra = ""
+        if zf.version == ZLUT_VERSION_V3 and len(zf.va_bundle) == ZLUT_VA_BUNDLE_SIZE:
+            _, _, prof, de_q8 = struct.unpack_from("<IIII", zf.va_bundle, 0)
+            extra = f" va_prefit=prof:{prof:#x} dE00={de_q8/256.0:.2f}"
         print(
             f"{args.inspect}: v{zf.version} grid={zf.grid} cs={zf.cs} hdr={zf.hdr_size} "
-            f"crc32={zf.crc32:#010x} flags={zf.flags:#x} name={zf.name!r} short={zf.short_name!r}"
+            f"crc32={zf.crc32:#010x} flags={zf.flags:#x} name={zf.name!r} short={zf.short_name!r}{extra}"
         )
         return 0
 
@@ -910,12 +1545,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Converted {args.input} ({cube.size}^3 '{title}') -> {out_path} ({len(table)} B C header)")
     else:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        if args.v1:
-            blob = pack_zlut(table)
-            ver_tag = "v1"
-        else:
-            blob = pack_zlut_v2(table, name=title, short_name=short_name, flags=flags)
-            ver_tag = f"v2 name={_sanitize_ascii_str(title, ZLUT_NAME_MAX_CHARS)!r} short={_sanitize_ascii_str(short_name, ZLUT_SHORT_MAX_CHARS)!r}"
+        table_crc = zlib.crc32(table) & 0xFFFFFFFF
+        va_bundle, best_prof, mean_de00 = fit_cube_to_va_bundle(cube, table_crc, input_log=args.input_log)
+        blob = pack_zlut_v3(table, va_bundle, name=title, short_name=short_name, flags=flags | ZLUT_FLAG_VA_PREFIT)
+        ver_tag = (
+            f"v3 name={_sanitize_ascii_str(title, ZLUT_NAME_MAX_CHARS)!r} "
+            f"short={_sanitize_ascii_str(short_name, ZLUT_SHORT_MAX_CHARS)!r} "
+            f"prefit={best_prof} dE00={mean_de00:.2f}"
+        )
         out_path.write_bytes(blob)
         print(f"Converted {args.input} ({cube.size}^3 '{cube.title}') -> {out_path} ({len(blob)} B, {ver_tag})")
     return 0

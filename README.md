@@ -129,7 +129,7 @@ Z52/
 
 ```bash
 python3 tools/cube2zlut.py film.cube --kind photo --slot 4 --title "Portra 400" --short-name Prt400 -o build/sd_card
-python3 tools/cube2zlut.py cine.cube --kind video --slot 2 --title "Film Look" --short-name FILM -o build/sd_card
+python3 tools/cube2zlut.py cine.cube --kind video --slot 2 --input-log slog3 --title "Film Look" --short-name FILM -o build/sd_card
 python3 tools/cube2zlut.py --inspect build/sd_card/Z52/LUTS/PHOTO/LUT04.ZLUT
 python3 tools/prepare_wav.py input.wav --out-header custom_shutter.h
 ```

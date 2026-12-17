@@ -19,8 +19,8 @@
  *      Updates to baseline while custom override is active are stored without clobbering
  *      live hardware tables, and restored automatically when custom override clears.
  *   3. Arbitrated Mode-0 ownership (Video SDR / Photo LV clients) with clean stock restoration.
- *   4. Generic one-shot 17^3 YCbCr .ZLUT -> EXPEED 7 (Curve A + 3x3 Q10 Matrix + Curve B)
- *      fitter producing LCD + EVF OLED-calibrated hardware bundles.
+ *   4. Applies host pre-fitted .ZLUT v3 (Curve A + 3x3 Q10 Matrix + Curve B) LCD + EVF OLED
+ *      hardware bundles stored at slot tail +0x3C00 with zero on-camera fitting cost.
  */
 
 #define Z52_DISP_VA_MAGIC           0x5A355641u /* "Z5VA" */
@@ -140,8 +140,5 @@ void     z52_disp_va_set_m0_from_m1_baseline(uint32_t owner);
 
 /* Release Mode-0 custom override for `owner` and restore exact stock Z5 II Mode-0 tables. */
 void     z52_disp_va_clear_m0_custom(uint32_t owner);
-
-/* Fit any 17^3 BT.601 full-range YCbCr .ZLUT into an EXPEED 7 hardware View Assist bundle. */
-void     z52_disp_va_fit_zlut(const uint8_t *lut_table, uint32_t lut_crc, z52_va_bundle_t *out);
 
 #endif /* Z52_DISP_VA_H */

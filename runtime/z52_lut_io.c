@@ -147,7 +147,7 @@ int32_t z52_lut_parse_zlut(
     uint32_t        raw_len,
     const uint8_t **out_table,
     z52_lut_meta_t *out_meta) {
-    if (!raw || !out_table || raw_len < Z52_ZLUT_V1_FILE_SIZE) {
+    if (!raw || !out_table || raw_len != Z52_ZLUT_V3_FILE_SIZE) {
         return Z52_LUT_ERR_BAD_HDR;
     }
 
@@ -158,8 +158,32 @@ int32_t z52_lut_parse_zlut(
     uint16_t hdr_size = rd_le16(raw + 10u);
     uint32_t hdr_crc  = rd_le32(raw + 12u);
 
-    if (magic != Z52_ZLUT_MAGIC || grid != Z52_ZLUT_GRID_SIZE || cs != Z52_ZLUT_CS_YCBCR) {
+    if (magic != Z52_ZLUT_MAGIC || version != 3u || grid != Z52_ZLUT_GRID_SIZE ||
+        cs != Z52_ZLUT_CS_YCBCR || hdr_size != Z52_ZLUT_V3_HDR_SIZE) {
         return Z52_LUT_ERR_BAD_HDR;
+    }
+
+    const uint8_t *payload = raw + Z52_ZLUT_V3_HDR_SIZE;
+    uint32_t calc_crc = z52_lut_crc32(payload, Z52_ZLUT_TABLE_BYTES);
+    if (calc_crc != hdr_crc) {
+        return Z52_LUT_ERR_BAD_CRC;
+    }
+
+    const uint8_t *va = payload + Z52_ZLUT_TABLE_BYTES;
+    uint32_t va_magic = rd_le32(va + 0u);
+    uint32_t va_crc   = rd_le32(va + 4u);
+    if (va_magic != Z52_ZLUT_VA_BUNDLE_MAGIC || va_crc != calc_crc) {
+        return Z52_LUT_ERR_BAD_HDR;
+    }
+    /* Guard EXPEED 7 DISP 12-bit signed Q10 matrix range [-2048..+2047] for LCD & EVF */
+    for (uint32_t m = 0u; m < 2u; m++) {
+        const uint8_t *mp = va + (m == 0u ? 0x92u : 0xAAu);
+        for (uint32_t k = 0u; k < 9u; k++) {
+            int16_t q = (int16_t)rd_le16(mp + k * 2u);
+            if (q < -2048 || q > 2047) {
+                return Z52_LUT_ERR_BAD_HDR;
+            }
+        }
     }
 
     z52_lut_meta_t meta;
@@ -167,40 +191,13 @@ int32_t z52_lut_parse_zlut(
     for (uint32_t i = 0u; i < sizeof(meta); i++) {
         mraw[i] = 0u;
     }
-    meta.version = version;
-
-    const uint8_t *payload = NULL;
-    if (version == 1u) {
-        if (raw_len != Z52_ZLUT_V1_FILE_SIZE) {
-            return Z52_LUT_ERR_BAD_HDR;
-        }
-        if (hdr_size != 0u && hdr_size != Z52_ZLUT_V1_HDR_SIZE) {
-            return Z52_LUT_ERR_BAD_HDR;
-        }
-        payload = raw + Z52_ZLUT_V1_HDR_SIZE;
-        uint32_t calc_crc = z52_lut_crc32(payload, Z52_ZLUT_TABLE_BYTES);
-        if (hdr_crc != 0u && calc_crc != hdr_crc) {
-            return Z52_LUT_ERR_BAD_CRC;
-        }
-        meta.crc32 = calc_crc;
-    } else if (version == 2u) {
-        if (raw_len != Z52_ZLUT_V2_FILE_SIZE || hdr_size != Z52_ZLUT_V2_HDR_SIZE) {
-            return Z52_LUT_ERR_BAD_HDR;
-        }
-        payload = raw + Z52_ZLUT_V2_HDR_SIZE;
-        uint32_t calc_crc = z52_lut_crc32(payload, Z52_ZLUT_TABLE_BYTES);
-        if (calc_crc != hdr_crc) {
-            return Z52_LUT_ERR_BAD_CRC;
-        }
-        meta.crc32 = calc_crc;
-        meta.flags = rd_le32(raw + 0x38u);
-        if (sanitize_ascii(raw + 0x10u, Z52_ZLUT_NAME_MAX, meta.name, Z52_ZLUT_NAME_MAX - 1u) > 0u) {
-            meta.has_name = 1u;
-        }
-        (void)sanitize_ascii(raw + 0x30u, Z52_ZLUT_SHORT_MAX, meta.short_name, 6u);
-    } else {
-        return Z52_LUT_ERR_BAD_HDR;
+    meta.version = 3u;
+    meta.crc32   = calc_crc;
+    meta.flags   = rd_le32(raw + 0x38u) | Z52_ZLUT_FLAG_VA_PREFIT;
+    if (sanitize_ascii(raw + 0x10u, Z52_ZLUT_NAME_MAX, meta.name, Z52_ZLUT_NAME_MAX - 1u) > 0u) {
+        meta.has_name = 1u;
     }
+    (void)sanitize_ascii(raw + 0x30u, Z52_ZLUT_SHORT_MAX, meta.short_name, 6u);
 
     *out_table = payload;
     if (out_meta) {
@@ -350,9 +347,14 @@ int32_t z52_lut_load_slot(uint32_t kind, uint32_t slot, z52_lut_meta_t *out_meta
         return prc;
     }
 
-    /* 4. Commit verified 14,739-byte 17^3 table into fixed DRAM pool slot */
+    /* 4. Commit verified 14,739-byte 17^3 table + 448-byte host pre-fitted DISP VA bundle */
     for (uint32_t i = 0u; i < Z52_ZLUT_TABLE_BYTES; i++) {
         dst[i] = table_ptr[i];
+    }
+    uint8_t *va_dst = dst + 0x3C00u;
+    const uint8_t *va_src = table_ptr + Z52_ZLUT_TABLE_BYTES;
+    for (uint32_t i = 0u; i < Z52_ZLUT_VA_BUNDLE_SIZE; i++) {
+        va_dst[i] = va_src[i];
     }
     __asm__ volatile("dmb ishst" ::: "memory");
     __atomic_store_n(lock_word, 0u, __ATOMIC_RELEASE);

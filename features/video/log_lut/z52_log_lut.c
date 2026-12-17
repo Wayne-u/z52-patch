@@ -199,20 +199,18 @@ static void log_lut_scan_slots(volatile z52_log_lut_state_t *st) {
     __asm__ volatile("dmb ishst" ::: "memory");
 }
 
-/* Ensure custom slot 2..8 has a current fitted EXPEED 7 hardware View Assist bundle. */
+/* Return host pre-fitted EXPEED 7 hardware View Assist bundle loaded from .ZLUT v3. */
 static const z52_va_bundle_t *log_lut_ensure_fitted(volatile z52_log_lut_state_t *st, uint32_t slot) {
     if (slot < Z52_LUT_VIDEO_SLOT_MIN || slot > Z52_LUT_VIDEO_SLOT_MAX) {
         return NULL;
     }
-    const uint8_t *tbl = z52_lut_video_slot_ptr(slot);
     z52_va_bundle_t *cache = z52_disp_va_slot_cache(Z52_LUT_KIND_VIDEO, slot);
-    if (!tbl || !cache) {
+    if (!cache) {
         return NULL;
     }
     uint32_t crc = st->slot_crc[slot - 1u];
     if (cache->magic != Z52_VA_SLOT_CACHE_MAGIC || cache->crc32 != crc) {
-        z52_disp_va_fit_zlut(tbl, crc, cache);
-        st->fit_count++;
+        return NULL;
     }
     return cache;
 }

@@ -30,18 +30,18 @@ from tools.cube2zlut import (
     BUILTIN_PRESETS,
     GRID_SIZE,
     TABLE_BYTES,
-    ZLUT_FILE_SIZE_V1,
-    ZLUT_FILE_SIZE_V2,
+    ZLUT_FILE_SIZE_V3,
     ZLUT_FLAG_PHOTO,
-    ZLUT_HDR_SIZE_V2,
+    ZLUT_FLAG_VA_PREFIT,
+    ZLUT_HDR_SIZE_V3,
     ZLUT_MAGIC,
+    ZLUT_VERSION_V3,
     bake_rgb_fn_to_ycbcr17,
     cube_to_ycbcr17,
     eval_ycbcr17_fixed,
     generate_test_pack,
     main as cube2zlut_main,
-    pack_zlut,
-    pack_zlut_v2,
+    pack_zlut_v3,
     parse_cube_text,
     rgb_to_ycbcr,
     unpack_zlut,
@@ -122,53 +122,37 @@ class TestCube2Zlut(unittest.TestCase):
                     max_err = max(max_err, err)
         self.assertLessEqual(max_err, 3, f"Identity round-trip max YCbCr error too high: {max_err}")
 
-    def test_pack_zlut_v1_v2_crc_and_cli(self) -> None:
+    def test_pack_zlut_v3_crc_and_cli(self) -> None:
         cube_text = _make_identity_cube_text(17, "CLI Test")
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             cube_path = td_path / "id.cube"
-            zlut_v1_path = td_path / "id_v1.zlut"
-            zlut_v2_path = td_path / "id_v2.zlut"
+            zlut_v3_path = td_path / "id_v3.zlut"
             hdr_path = td_path / "id.h"
             cube_path.write_text(cube_text, encoding="utf-8")
 
-            # Legacy v1 (--v1)
-            rc_v1 = cube2zlut_main([str(cube_path), "--v1", "-o", str(zlut_v1_path)])
-            self.assertEqual(rc_v1, 0)
-            raw_v1 = zlut_v1_path.read_bytes()
-            self.assertEqual(len(raw_v1), ZLUT_FILE_SIZE_V1)
-            magic, ver, grid, cs, _res, crc = struct.unpack_from("<4sHHHHI", raw_v1, 0)
-            self.assertEqual(magic, ZLUT_MAGIC)
-            self.assertEqual(ver, 1)
-            self.assertEqual(grid, GRID_SIZE)
-            self.assertEqual(cs, 1)
-            self.assertEqual(crc, zlib.crc32(raw_v1[16:]) & 0xFFFFFFFF)
-            parsed_v1 = unpack_zlut(raw_v1)
-            self.assertEqual(parsed_v1.version, 1)
-            self.assertEqual(parsed_v1.crc32, crc)
-
-            # Default v2 (64 B header + embedded name/short_name + CRC32)
-            rc_v2 = cube2zlut_main([
+            # Default v3 (64 B header + 14,739 B 17^3 table + 448 B host pre-fitted DISP VA bundle)
+            rc_v3 = cube2zlut_main([
                 str(cube_path),
-                "-o", str(zlut_v2_path),
+                "-o", str(zlut_v3_path),
                 "--title", "Portra Gold",
                 "--short-name", "Portra",
                 "--kind", "photo",
             ])
-            self.assertEqual(rc_v2, 0)
-            raw_v2 = zlut_v2_path.read_bytes()
-            self.assertEqual(len(raw_v2), ZLUT_FILE_SIZE_V2)
-            parsed_v2 = unpack_zlut(raw_v2)
-            self.assertEqual(parsed_v2.version, 2)
-            self.assertEqual(parsed_v2.hdr_size, ZLUT_HDR_SIZE_V2)
-            self.assertEqual(parsed_v2.name, "Portra Gold")
-            self.assertEqual(parsed_v2.short_name, "Portra")
-            self.assertEqual(parsed_v2.flags, ZLUT_FLAG_PHOTO)
-            self.assertEqual(parsed_v2.crc32, zlib.crc32(raw_v2[64:]) & 0xFFFFFFFF)
+            self.assertEqual(rc_v3, 0)
+            raw_v3 = zlut_v3_path.read_bytes()
+            self.assertEqual(len(raw_v3), ZLUT_FILE_SIZE_V3)
+            parsed_v3 = unpack_zlut(raw_v3)
+            self.assertEqual(parsed_v3.version, ZLUT_VERSION_V3)
+            self.assertEqual(parsed_v3.hdr_size, ZLUT_HDR_SIZE_V3)
+            self.assertEqual(parsed_v3.name, "Portra Gold")
+            self.assertEqual(parsed_v3.short_name, "Portra")
+            self.assertEqual(parsed_v3.flags, ZLUT_FLAG_PHOTO | ZLUT_FLAG_VA_PREFIT)
+            self.assertEqual(parsed_v3.crc32, zlib.crc32(raw_v3[64 : 64 + TABLE_BYTES]) & 0xFFFFFFFF)
 
-            # Corrupt CRC must be rejected
-            bad = bytearray(raw_v2)
-            bad[-1] ^= 0x55
+            # Corrupt table CRC must be rejected
+            bad = bytearray(raw_v3)
+            bad[64 + 100] ^= 0x55
             with self.assertRaisesRegex(ValueError, "CRC32 mismatch"):
                 unpack_zlut(bytes(bad))
 
@@ -186,8 +170,9 @@ class TestCube2Zlut(unittest.TestCase):
             crcs = set()
             for it in photo_items:
                 zf = unpack_zlut(Path(str(it["path"])).read_bytes())
-                self.assertEqual(zf.version, 2)
+                self.assertEqual(zf.version, ZLUT_VERSION_V3)
                 self.assertTrue(bool(zf.flags & ZLUT_FLAG_PHOTO))
+                self.assertTrue(bool(zf.flags & ZLUT_FLAG_VA_PREFIT))
                 self.assertEqual(zf.name, it["name"])
                 self.assertEqual(zf.short_name, it["short_name"])
                 crcs.add(zf.crc32)

@@ -16,7 +16,7 @@
  *   - 0x0A165F0098..0x0A165F009B (4 B)    : Atomic try-lock in z52_core_ram_t (zeroed on boot/resume)
  *
  * Pure read-only code module: ZERO writable .data/.bss sections.
- * Accepts both .ZLUT v1 (14,755 B) and .ZLUT v2 (14,803 B, 64B header + IEEE CRC32 + ASCII names).
+ * Strictly requires .ZLUT v3 (15,251 B: 64B header + 14,739B 17^3 table + 448B host pre-fitted VA bundle).
  */
 
 /* ---- Fixed 256 KB DRAM LUT Pool ---- */
@@ -39,20 +39,21 @@
  * uninitialized on real LPDDR4 hardware. */
 #define Z52_LUT_SCRATCH_LOCK_VA   (Z52_STATE_RAM_VA + 0x98ULL)
 
-/* ---- .ZLUT v1 / v2 Binary Container Constants ---- */
+/* ---- .ZLUT v3 Binary Container Constants ---- */
 #define Z52_ZLUT_MAGIC            0x54554C5Au  /* "ZLUT" LE */
 #define Z52_ZLUT_GRID_SIZE        17u
 #define Z52_ZLUT_CS_YCBCR         1u
 #define Z52_ZLUT_TABLE_BYTES      14739u       /* 17 * 17 * 17 * 3 */
-#define Z52_ZLUT_V1_HDR_SIZE      16u
-#define Z52_ZLUT_V1_FILE_SIZE     14755u       /* 16 + 14739 */
-#define Z52_ZLUT_V2_HDR_SIZE      64u
-#define Z52_ZLUT_V2_FILE_SIZE     14803u       /* 64 + 14739 */
+#define Z52_ZLUT_VA_BUNDLE_SIZE   448u         /* sizeof(z52_va_bundle_t), placed at slot +0x3C00 */
+#define Z52_ZLUT_VA_BUNDLE_MAGIC  0x56414654u  /* "VAFT" */
+#define Z52_ZLUT_V3_HDR_SIZE      64u
+#define Z52_ZLUT_V3_FILE_SIZE     15251u       /* 64 + 14739 + 448 */
 #define Z52_ZLUT_NAME_MAX         32u
 #define Z52_ZLUT_SHORT_MAX        8u
 
 #define Z52_ZLUT_FLAG_PHOTO       (1u << 0)
 #define Z52_ZLUT_FLAG_VIDEO       (1u << 1)
+#define Z52_ZLUT_FLAG_VA_PREFIT   (1u << 2)    /* v3: includes 448B host pre-fitted DISP VA bundle */
 
 /* ---- LUT Kind, Source & Status Codes ---- */
 #define Z52_LUT_KIND_PHOTO        0u

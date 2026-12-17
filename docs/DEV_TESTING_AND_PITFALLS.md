@@ -163,7 +163,8 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 - **Multi-Log 实机 `M1` 校准**：以实机直出原厂 N-Log H.265（`DSC_5396.MOV`）为基准，对比同参数直出 S-Log3（`DSC_5395.MOV`）与 Log3G10（`DSC_5394.MOV`）（6250K / ISO 800 / f/4 / 1/50，40 色色卡，四角十字标亚像素对齐），直接优化 CIEDE2000 目标函数更新 `k_z52_m1_slog3` 与 `k_z52_m1_log3g10`（流程与数据表见[新增曲线实机 ΔE00 校准流程](Z52_ISP_DISP_COLOR_RE.md#新增曲线实机-δe00-校准流程可复用于后续-log-曲线)）：
   - S-Log3：40 色均值 ΔE00 `3.42 → 1.66`，4 档肤色 `1.35 → 1.03`，8 阶中性灰 `1.16 → 0.63`，最大偏差 `12.47 → 4.24`；
   - Log3G10：40 色均值 ΔE00 `3.34 → 1.53`，4 档肤色 `1.79 → 1.15`，8 阶中性灰 `0.94 → 0.61`，最大偏差 `13.44 → 4.35`。
-- **宿主与产物**：`build/log-cal-fix/sd_card/Z52/WL.PATCH` 为 `246,400 B`（代码 `246,336 B`，`data=0 B`，`bss=0 B`，CRC32 `0x9da94fa0`，`loader_id = 0x2bad793d`，无需重刷 Loader）。`python3 tools/selftest.py` 五阶段通过（74/74 宿主单测）。
+- **`.ZLUT v3` 电脑端预拟合**：`tools/cube2zlut.py` 新增 `--v3` / `--input-log auto|slog3|nlog|log3g10|sdr|linear`，直接基于原始 33³/65³ `.cube` 在目标 Log 有效工作区做 CIEDE2000 预拟合，把 448 B LCD+EVF 硬件 `z52_va_bundle_t`（含 Q10 `[-2048..2047]` 溢出重缩放与 EVF OLED OETF）打包进 `.ZLUT v3`（15,251 B <= 16,380 B 临时缓冲）；`runtime/z52_lut_io.c` 校验后直接写入槽位尾部 `+0x3C00` 零延迟加载，并 100% 向后兼容旧版 `.ZLUT v1/v2`。
+- **宿主与产物**：`build/zlut-v3/sd_card/Z52/WL.PATCH` 为 `247,056 B`（代码 `246,992 B`，`data=0 B`，`bss=0 B`，CRC32 `0x36986db3`，`loader_id = 0x2bad793d`，无需重刷 Loader）。`python3 tools/selftest.py` 五阶段通过（77/77 宿主单测，含新增 `tests/test_zlut_v3.py` 3 项）。
 - **QEMU / 实机待确认**：本轮未另跑无头 QEMU；新 `WL.PATCH` 的实机 LUT 读取及校准后 S-Log3 / Log3G10 复拍色卡 ΔE00 需上机确认。
 
 ## 架构审计、持久化修复与保存收紧回归（`architecture-cleanup`）
