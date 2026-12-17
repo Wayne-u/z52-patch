@@ -79,7 +79,7 @@ _LOADER_SLOT_NAMES: tuple[str, ...] = (
     "nraw_rate_0",
     "nraw_rate_1",
     "nraw_rate_2",
-    "nraw_rate_3",
+    "lv_window_0",
     "og_active_0",
     "og_active_1",
     "og_coded_0",
@@ -128,6 +128,15 @@ _LOADER_SLOT_NAMES: tuple[str, ...] = (
     "mipu_lv_s2_single",
     "mipu_lv_s2_dual",
     "lv_disp_task_submit",
+    "lv_compare",
+    "lv_apply",
+    "lv_window_1",
+    "lv_window_2",
+    "lv_window_3",
+    "lv_mask_0",
+    "lv_mask_1",
+    "avcc_sps",
+    "settings_save",
 )
 assert len(_LOADER_SLOT_NAMES) <= LOADER_MAX_SLOTS
 

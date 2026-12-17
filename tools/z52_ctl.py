@@ -1060,6 +1060,14 @@ def main(argv: list[str] | None = None) -> None:
         qmp = QmpClient(sock)
         try:
             words = read_words(qmp, nr_va, 20)
+            pending, persist_failures = read_words(qmp, nr_va + 0x2F0, 2)
+            checked, requests_restore, result, shadows = read_words(qmp, nr_va + 0x300, 4)
+            mark, requests, applies_lv, fallbacks = read_bytes(qmp, nr_va + 0x2FC, 4)
+            plan_fixes, foreign = read_words(qmp, nr_va + 0x168, 2)
+            window_fixes = read_u16s(qmp, nr_va + 0x14A, 1)[0]
+            window_og = read_bytes(qmp, nr_va + 0x109, 1)[0]
+            proxy_fixes = read_u16s(qmp, nr_va + 0x10A, 1)[0]
+            budget_caps, hdr_fixes = read_words(qmp, nr_va + 0x150, 2)
             tenc0_idx7 = read_words(qmp, FW_DATA.TENC_FACTOR_TBL0_VA + 7 * 4, 1)[0]
             tenc1_idx7 = read_words(qmp, FW_DATA.TENC_FACTOR_TBL1_VA + 7 * 4, 1)[0]
             fx4k_hw = read_u16s(qmp, 0x0A02996190 + 4, 2)
@@ -1093,6 +1101,21 @@ def main(argv: list[str] | None = None) -> None:
             "persist_loaded": bool(pload),
             "hook_hits": hook_hits,
             "nctg_swapped": bool(nctg_swapped),
+            "pending_format": NRAW_FMT_NAMES.get(pending - 1),
+            "persist_failures": persist_failures,
+            "replan_pending": NRAW_FMT_NAMES.get(mark - 1),
+            "replan_requests": requests,
+            "lv_applies": applies_lv,
+            "plan_fallbacks": fallbacks,
+            "plan_type_fixes": plan_fixes,
+            "foreign_table": bool(foreign),
+            "window_fixes": window_fixes,
+            "window_og": bool(window_og),
+            "proxy_fixes": proxy_fixes,
+            "restore_checked": checked, "restore_requests": requests_restore,
+            "restore_result": result, "shadow_saves": shadows,
+            "budget_caps": budget_caps,
+            "hdr_fixes": hdr_fixes,
             "live_tenc0_idx7": tenc0_idx7,
             "live_tenc1_idx7": tenc1_idx7,
             "live_fx4k_dims": fx4k_wh,

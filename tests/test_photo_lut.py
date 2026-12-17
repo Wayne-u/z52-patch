@@ -390,7 +390,7 @@ class TestPhotoLutFeature(unittest.TestCase):
         self.assertEqual(
             [c["target_va"] for c in report["hook_chains"]],
             [
-                0x402D59D4,
+                0x402BF514,
                 0x402D5C28,
                 JPEG_KICK_CALL_PRIMARY_VA,
                 JPEG_KICK_CALL_SECONDARY_VA,

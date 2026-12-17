@@ -35,10 +35,10 @@
 
 #define Z52_HOOK_JPEG_KICK_0      0u   /* 0x40C9C89C -> 0x40C0D800 [bl] */
 #define Z52_HOOK_JPEG_KICK_1      1u   /* 0x40C9C8E4 -> 0x40C0D800 [bl] */
-#define Z52_HOOK_NRAW_RATE_0      2u   /* 0x40D20224 -> 0x40D218C0 [bl] */
-#define Z52_HOOK_NRAW_RATE_1      3u   /* 0x40D215EC -> 0x40D218C0 [bl] */
-#define Z52_HOOK_NRAW_RATE_2      4u   /* 0x40D21C74 -> 0x40D218C0 [bl] */
-#define Z52_HOOK_NRAW_RATE_3      5u   /* 0x40D24468 -> 0x40D218C0 [bl] */
+#define Z52_HOOK_NRAW_RATE_0      2u   /* 0x40D20214 -> 0x40D2167C [bl] */
+#define Z52_HOOK_NRAW_RATE_1      3u   /* 0x40D215E0 -> 0x40D2167C [bl] */
+#define Z52_HOOK_NRAW_RATE_2      4u   /* 0x40D2444C -> 0x40D2167C [bl] */
+#define Z52_HOOK_LV_WINDOW_0      5u
 #define Z52_HOOK_OG_ACTIVE_0      6u   /* 0x41034D24 -> 0x4103E994 [bl] */
 #define Z52_HOOK_OG_ACTIVE_1      7u   /* 0x41034D4C -> 0x4103E994 [bl] */
 #define Z52_HOOK_OG_CODED_0       8u   /* 0x410354FC -> 0x4103E934 [bl] */
@@ -86,8 +86,17 @@
 #define Z52_HOOK_MIPU_LV_S1_DUAL   50u /* 0x40E5F724 -> 0x4102B910 [bl] */
 #define Z52_HOOK_MIPU_LV_S2_SINGLE 51u /* 0x40E5F8FC -> 0x4102BCFC [bl] */
 #define Z52_HOOK_MIPU_LV_S2_DUAL   52u /* 0x40E5F8E0 -> 0x4102BE14 [bl] */
-#define Z52_HOOK_LV_DISP_TASK_SUBMIT 53u /* 0x402D59D4 -> 0x402D5AC0 [bl] */
-#define Z52_HOOK_SLOT_COUNT       54u
+#define Z52_HOOK_LV_DISP_TASK_SUBMIT 53u /* 0x402BF514 -> 0x402D5978 [b_call] */
+#define Z52_HOOK_LV_COMPARE       54u /* second state comparison */
+#define Z52_HOOK_LV_APPLY         55u /* LiveView plan application */
+#define Z52_HOOK_LV_WINDOW_1      56u
+#define Z52_HOOK_LV_WINDOW_2      57u
+#define Z52_HOOK_LV_WINDOW_3      58u
+#define Z52_HOOK_LV_MASK_0        59u
+#define Z52_HOOK_LV_MASK_1        60u
+#define Z52_HOOK_AVCC_SPS         61u
+#define Z52_HOOK_SETTINGS_SAVE    62u
+#define Z52_HOOK_SLOT_COUNT       63u
 
 _Static_assert(Z52_HOOK_SLOT_COUNT <= Z52_LOADER_MAX_SLOTS,
                "Z52_HOOK_SLOT_COUNT exceeds Z52_LOADER_MAX_SLOTS");
@@ -140,7 +149,7 @@ typedef struct z52_loader_api {
     uint32_t abi_version;        /* Z52_LOADER_ABI_VERSION (1) */
     uint32_t struct_size;        /* sizeof(z52_loader_api_t) */
     uint32_t loader_id;          /* Resident loader ABI/trampoline ID */
-    uint32_t hook_slot_count;    /* Z52_HOOK_SLOT_COUNT (53) */
+    uint32_t hook_slot_count;    /* Z52_HOOK_SLOT_COUNT */
 
     /* Dynamic registration into resident loader */
     int      (*register_tick)(z52_tick_cb_t fn);

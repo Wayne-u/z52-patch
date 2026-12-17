@@ -1,11 +1,14 @@
 """6K/4K OpenGate & 16:9 N-RAW + Low-Bitrate V60 Quality Tiers feature.
 
-Native Nikon Menu Integration (100% self-contained inside this feature module):
-- Video file type (0x111): unhides & relabels slot 1 (0x2FE1) as "N-RAW 12-bit 3:2 (NEV)"
-  with synced SDR / N-Log tone mode support.
-- Frame size/frame rate (0x113): exposes native-icon 6K & 4K FX 30p/25p/24p rows
-  (6048x4032 / 4032x2688 for 3:2 OpenGate; 6048x3402 / 4032x2268 for 16:9 N-RAW),
-  setting stock size slot 0x05000F4E natively (6 for 6K, 4 for 4K).
+Native Nikon Menu Integration (matches RdWing/z63patch — no separate 0x111 OpenGate row):
+- Video file type (0x111): 100% stock ("N-RAW 12-bit (NEV)" only).
+- Frame size/frame rate (0x113): exposes [FX 3:2] OpenGate rows directly alongside
+  the regular 16:9 N-RAW rows using the stock hidden twin rows:
+    * rows 70..72 (0x2FEE..0x2FF0): [FX 3:2] 6048x4032; 30p/25p/24p (twin 6K icons)
+    * rows 75..77 (0x305E..0x3060): [FX]     6048x3402; 30p/25p/24p (native 6K icons)
+    * rows 82..84 (0x2FF5..0x2FF7): [FX 3:2] 4032x2688; 30p/25p/24p (twin 4K icons)
+    * rows 87..89 (0x3063..0x3065): [FX]     4032x2268; 30p/25p/24p (native stock rows)
+    * rows 95..101 (DX 4K):         native stock DX rows (selecting clears OpenGate)
 - Video Recording Menu (0x105): declares "Video quality (N-RAW)" at stock row 9 position
   with short right-column values (NORM / BASC / LOW / FINE).
 
@@ -51,7 +54,7 @@ FEAT_DIR = Path(__file__).resolve().parent
 
 # Layer-1 sourced Z5 II C1.20 hook sites (re-exported for tests & manifest)
 NRAW_RATE_ROW_CALLEE = FW_FUNCS["fw_nraw_rate_row"]
-NRAW_RATE_ROW_SITES = tuple(FW_HOOKS[f"nraw_rate_{i}"][0] for i in range(4))
+NRAW_RATE_ROW_SITES = tuple(FW_HOOKS[f"nraw_rate_{i}"][0] for i in range(3))
 
 OG_ACTIVE_GEOM_CALLEE = FW_FUNCS["fw_og_active_geom"]
 OG_ACTIVE_GEOM_SITES = tuple(FW_HOOKS[f"og_active_{i}"][0] for i in range(3))
@@ -68,9 +71,12 @@ OG_PLAN_SITES = (
     *OG_PLAN_EXTRA_SITES,
 )
 
-# Row indices in 0x113 (Frame size/frame rate, 127 rows) for FX 6K & 4K N-RAW (30p/25p/24p)
-FSFR_FX_6K_ROWS = (75, 76, 77)  # item IDs 0x305E, 0x305F, 0x3060 (native 6K 30/25/24p icons)
-FSFR_FX_4K_ROWS = (87, 88, 89)  # item IDs 0x3063, 0x3064, 0x3065 (native 4K 30/25/24p icons)
+# Row indices in 0x113 (Frame size/frame rate, 127 rows) for FX 3:2 OpenGate, 16:9, & DX N-RAW
+FSFR_FX_6K_32_ROWS = (70, 71, 72)  # hidden twin IDs 0x2FEE, 0x2FEF, 0x2FF0 (size=6, rate=6/7/8)
+FSFR_FX_6K_ROWS = (75, 76, 77)     # item IDs 0x305E, 0x305F, 0x3060 (native 6K 30/25/24p icons)
+FSFR_FX_4K_32_ROWS = (82, 83, 84)  # hidden twin IDs 0x2FF5, 0x2FF6, 0x2FF7 (size=4, rate=6/7/8)
+FSFR_FX_4K_ROWS = (87, 88, 89)     # item IDs 0x3063, 0x3064, 0x3065 (native 4K 30/25/24p icons)
+FSFR_DX_4K_ROWS = (95, 96, 97, 98, 99, 100, 101)  # native DX 4K N-RAW rows (clear OpenGate)
 
 
 def estimate_nraw_bitrate(width: int, height: int, factor_x10: int, fps: int = 24) -> tuple[int, int, bool]:
@@ -81,31 +87,14 @@ def estimate_nraw_bitrate(width: int, height: int, factor_x10: int, fps: int = 2
     return mbps, mb_s, (mb_s <= 60)
 
 
-def generate_vft_fsfr_header(img: Image, out_path: Path, vft_slot: int, fsfr_slot_base: int) -> None:
-    """Extract stock 0x111 (Video file type) & 0x113 (Frame size/frame rate) tables and emit C header."""
+def generate_vft_fsfr_header(img: Image, out_path: Path, fsfr_slot_base: int) -> None:
+    """Extract stock 0x113 (Frame size/frame rate) tables and emit unified 3:2 + 16:9 N-RAW header."""
 
     def u64(va: int) -> int:
         return struct.unpack("<Q", img.read(va, 8))[0]
 
     def u16(va: int) -> int:
         return struct.unpack("<H", img.read(va, 2))[0]
-
-    # Validate stock 0x111 (Video file type)
-    require(u64(FW_DATA.VFT_ROWS_PTR_VA) == FW_DATA.STOCK_VFT_ROWS, "Unexpected 0x111 VFT_ROWS")
-    require(u64(FW_DATA.VFT_EVENTS_PTR_VA) == FW_DATA.STOCK_VFT_EVENTS, "Unexpected 0x111 VFT_EVENTS")
-    require(u16(FW_DATA.VFT_COUNT_VA) == FW_DATA.STOCK_VFT_COUNT, "Unexpected 0x111 VFT_COUNT")
-    require(u64(FW_DATA.VFT_ENTRY_PTR_VA) == FW_FUNCS["fw_vft_entry"], "Unexpected 0x111 VFT_ENTRY")
-    require(u64(FW_DATA.VFT_REFRESH_PTR_VA) == FW_FUNCS["fw_vft_refresh"], "Unexpected 0x111 VFT_REFRESH")
-
-    vft_rows, vft_events = read_page_rows_events(
-        img, FW_DATA.STOCK_VFT_ROWS, FW_DATA.STOCK_VFT_EVENTS, FW_DATA.STOCK_VFT_COUNT
-    )
-    require(vft_rows[0][6] == 0x2FE0 and vft_rows[1][6] == 0x2FE1, "Unexpected 0x111 N-RAW item IDs")
-    vft_trans_0 = read_event_table(img, vft_events[0])
-    vft_trans_1 = read_event_table(img, vft_events[1])
-    fw_vft_ok = FW_FUNCS["fw_vft_ok"]
-    require(any(r[1] == fw_vft_ok for r in vft_trans_0), "fw_vft_ok not found in 0x111[0]")
-    require(any(r[1] == fw_vft_ok for r in vft_trans_1), "fw_vft_ok not found in 0x111[1]")
 
     # Validate stock 0x113 (Frame size/frame rate)
     require(u64(FW_DATA.FSFR_ROWS_PTR_VA) == FW_DATA.STOCK_FSFR_ROWS, "Unexpected 0x113 FSFR_ROWS")
@@ -117,8 +106,16 @@ def generate_vft_fsfr_header(img: Image, out_path: Path, vft_slot: int, fsfr_slo
         img, FW_DATA.STOCK_FSFR_ROWS, FW_DATA.STOCK_FSFR_EVENTS, FW_DATA.STOCK_FSFR_COUNT
     )
     require(
+        tuple(fsfr_rows[i][6] for i in FSFR_FX_6K_32_ROWS) == (0x2FEE, 0x2FEF, 0x2FF0),
+        "Unexpected 0x113 6K 3:2 twin N-RAW item IDs",
+    )
+    require(
         tuple(fsfr_rows[i][6] for i in FSFR_FX_6K_ROWS) == (0x305E, 0x305F, 0x3060),
         "Unexpected 0x113 6K FX N-RAW item IDs",
+    )
+    require(
+        tuple(fsfr_rows[i][6] for i in FSFR_FX_4K_32_ROWS) == (0x2FF5, 0x2FF6, 0x2FF7),
+        "Unexpected 0x113 4K 3:2 twin N-RAW item IDs",
     )
     require(
         tuple(fsfr_rows[i][6] for i in FSFR_FX_4K_ROWS) == (0x3063, 0x3064, 0x3065),
@@ -129,73 +126,53 @@ def generate_vft_fsfr_header(img: Image, out_path: Path, vft_slot: int, fsfr_slo
     require(any(r[1] == fw_fsfr_ok for r in fsfr_trans_87), "fw_fsfr_ok not found in 0x113[87]")
 
     lines: list[str] = [
-        "/* Auto-generated native 0x111 (Video file type) & 0x113 (Frame size) tables. Do not edit. */",
+        "/* Auto-generated native 0x113 (Frame size/frame rate) OpenGate + 6K N-RAW table. Do not edit. */",
         "#ifndef Z52_NRAW_VFT_FSFR_GEN_H",
         "#define Z52_NRAW_VFT_FSFR_GEN_H",
         "",
-        f"#define Z52_SLOT_VFT_NRAW_3_2  {vft_slot}u",
-        f"#define Z52_SLOT_FSFR_BASE     {fsfr_slot_base}u",
-        "",
-        *emit_c_event_table("z52_vft_trans_nraw_16_9", vft_trans_0, {fw_vft_ok: "z52_vft_pick_nraw_16_9"}),
-        "",
-        *emit_c_event_table("z52_vft_trans_nraw_3_2", vft_trans_1, {fw_vft_ok: "z52_vft_pick_nraw_3_2"}),
+        f"#define Z52_SLOT_FSFR_32_BASE  {fsfr_slot_base}u",
+        "#define Z52_SLOT_FSFR_6K_BASE  271u  /* leaf-page transient slots (repopulated on subpage entry) */",
         "",
         *emit_c_event_table("z52_fsfr_trans_nraw", fsfr_trans_87, {fw_fsfr_ok: "z52_fsfr_pick_nraw"}),
         "",
-        f"const uint32_t z52_vft_rows[{FW_DATA.STOCK_VFT_COUNT}][11] = {{",
     ]
-    for i, r in enumerate(vft_rows):
-        if i == 1:
-            patched = (
-                vft_slot,
-                vft_rows[0][1],
-                vft_rows[0][2],
-                r[3],
-                r[4] | 0x200,
-                r[5],
-                r[6],
-                r[7],
-                r[8],
-                r[9],
-                r[10],
-            )
-            lines.append(f"    {fmt_c_row(patched)}, /* row 1: N-RAW 12-bit 3:2 (NEV) */")
-        else:
-            lines.append(f"    {fmt_c_row(r)}, /* stock {i} */")
-    lines.append("};")
-    lines.append(f"const uint64_t z52_vft_events[{FW_DATA.STOCK_VFT_COUNT}] = {{")
-    for i, ev in enumerate(vft_events):
-        if i == 0:
-            lines.append("    ((uint64_t)(uintptr_t)(z52_vft_trans_nraw_16_9)), /* row 0: N-RAW 16:9 */")
-        elif i == 1:
-            lines.append("    ((uint64_t)(uintptr_t)(z52_vft_trans_nraw_3_2)), /* row 1: N-RAW 3:2 */")
-        else:
-            lines.append(f"    {ev:#x}ull, /* stock {i} */")
-    lines.append("};")
-    lines.append("")
 
+    # Dynamic text slots:
+    #   fsfr_slot_base+0..2 -> rows 70..72 ([FX 3:2] 6048x4032; 30/25/24p) with twin 6K icons from 75..77
+    #   271..273            -> rows 75..77 ([FX]     6048x3402; 30/25/24p) with native 6K icons
+    #   fsfr_slot_base+3..5 -> rows 82..84 ([FX 3:2] 4032x2688; 30/25/24p) with twin 4K icons from 87..89
+    #   rows 87..89 keep native stock strings & icons ([FX] 4032x2268; 30/25/24p)
     fsfr_slot_map = {
-        75: fsfr_slot_base + 0,
-        76: fsfr_slot_base + 1,
-        77: fsfr_slot_base + 2,
-        87: fsfr_slot_base + 3,
-        88: fsfr_slot_base + 4,
-        89: fsfr_slot_base + 5,
+        70: (fsfr_slot_base + 0, fsfr_rows[75][5]),
+        71: (fsfr_slot_base + 1, fsfr_rows[76][5]),
+        72: (fsfr_slot_base + 2, fsfr_rows[77][5]),
+        75: (271, fsfr_rows[75][5]),
+        76: (272, fsfr_rows[76][5]),
+        77: (273, fsfr_rows[77][5]),
+        82: (fsfr_slot_base + 3, fsfr_rows[87][5]),
+        83: (fsfr_slot_base + 4, fsfr_rows[88][5]),
+        84: (fsfr_slot_base + 5, fsfr_rows[89][5]),
     }
     lines.append(f"const uint32_t z52_fsfr_rows[{FW_DATA.STOCK_FSFR_COUNT}][11] = {{")
     for i, r in enumerate(fsfr_rows):
         if i in fsfr_slot_map:
-            slot = fsfr_slot_map[i]
-            patched = (slot, r[1], r[2], r[3], r[4] | 0x200, r[5], r[6], r[7], r[8], r[9], r[10])
-            lines.append(f"    {fmt_c_row(patched)}, /* row {i}: FX N-RAW dynamic slot {slot} */")
+            slot, icon = fsfr_slot_map[i]
+            patched = (slot, r[1], r[2], r[3], r[4] | 0x200, icon, r[6], r[7], r[8], r[9], r[10])
+            lines.append(f"    {fmt_c_row(patched)}, /* row {i}: FX N-RAW dynamic slot {slot} icon {icon} */")
         else:
             lines.append(f"    {fmt_c_row(r)}, /* stock {i} */")
-    fsfr_nraw_rows = set(FSFR_FX_6K_ROWS) | set(FSFR_FX_4K_ROWS)
+    fsfr_nraw_rows = (
+        set(FSFR_FX_6K_32_ROWS)
+        | set(FSFR_FX_6K_ROWS)
+        | set(FSFR_FX_4K_32_ROWS)
+        | set(FSFR_FX_4K_ROWS)
+        | set(FSFR_DX_4K_ROWS)
+    )
     lines.append("};")
     lines.append(f"const uint64_t z52_fsfr_events[{FW_DATA.STOCK_FSFR_COUNT}] = {{")
     for i, ev in enumerate(fsfr_events):
         if i in fsfr_nraw_rows:
-            lines.append(f"    ((uint64_t)(uintptr_t)(z52_fsfr_trans_nraw)), /* row {i}: FX N-RAW pick */")
+            lines.append(f"    ((uint64_t)(uintptr_t)(z52_fsfr_trans_nraw)), /* row {i}: N-RAW pick */")
         else:
             lines.append(f"    {ev:#x}ull, /* stock {i} */")
     lines.append("};")
@@ -217,7 +194,7 @@ class NrawOpengateFeature(Feature):
     c_sources = (FEAT_DIR / "nraw_opengate.c",)
     include_dirs = (FEAT_DIR,)
     tick_fn = "z52_nraw_opengate_tick"
-    ram_bytes = 768  # z52_nraw_opengate_state_t (exact 768 B, checked by _Static_assert)
+    ram_bytes = 32592  # state plus four save buffers, checked by _Static_assert
 
     def menu_items(self) -> list[MenuItemSpec]:
         return [
@@ -235,44 +212,18 @@ class NrawOpengateFeature(Feature):
         ]
 
     def generate_headers(self, ctx: BuildContext) -> None:
-        vft_slot = ctx.text_slots.reserve("nraw_vft_3_2", 1)
         fsfr_base = ctx.text_slots.reserve("nraw_fsfr_fx", 6)
         generate_vft_fsfr_header(
             ctx.builder.img,
             ctx.gen_dir / "z52_nraw_vft_fsfr_gen.h",
-            vft_slot=vft_slot,
             fsfr_slot_base=fsfr_base,
         )
 
     def apply_hooks(self, ctx: BuildContext) -> None:
         ctx.builder.put_u64(
-            FW_DATA.VFT_ROWS_PTR_VA,
-            ctx.symbols["z52_vft_rows"],
-            "0x111 Video file type rows -> z52_vft_rows (adds N-RAW 12-bit 3:2)",
-            expected=FW_DATA.STOCK_VFT_ROWS,
-        )
-        ctx.builder.put_u64(
-            FW_DATA.VFT_EVENTS_PTR_VA,
-            ctx.symbols["z52_vft_events"],
-            "0x111 Video file type events -> z52_vft_events",
-            expected=FW_DATA.STOCK_VFT_EVENTS,
-        )
-        ctx.builder.put_u64(
-            FW_DATA.VFT_ENTRY_PTR_VA,
-            ctx.symbols["z52_vft_entry"],
-            "0x111 Video file type entry -> z52_vft_entry",
-            expected=FW_FUNCS["fw_vft_entry"],
-        )
-        ctx.builder.put_u64(
-            FW_DATA.VFT_REFRESH_PTR_VA,
-            ctx.symbols["z52_vft_refresh"],
-            "0x111 Video file type refresh -> z52_vft_refresh",
-            expected=FW_FUNCS["fw_vft_refresh"],
-        )
-        ctx.builder.put_u64(
             FW_DATA.FSFR_ROWS_PTR_VA,
             ctx.symbols["z52_fsfr_rows"],
-            "0x113 Frame size/frame rate rows -> z52_fsfr_rows (FX 6K & 3:2 OpenGate)",
+            "0x113 Frame size/frame rate rows -> z52_fsfr_rows (FX 3:2 OpenGate & 6K N-RAW)",
             expected=FW_DATA.STOCK_FSFR_ROWS,
         )
         ctx.builder.put_u64(
@@ -392,4 +343,19 @@ class NrawOpengateFeature(Feature):
                 "z52_og_nraw_header_after",
                 "OpenGate NRAW box header (NRMT 0x01100101/0x0190000B/IFD 0x45)",
             )
+        add_pair(*FW_HOOKS["lv_compare"], "z52_og_compare_before", "z52_og_compare_after",
+                 "Request one replan for matching FX size/rate twins")
+        specs.append(HookSpec(*FW_HOOKS["lv_apply"], "z52_og_apply_before",
+                              purpose="Latch geometry on native LiveView plan application"))
+        for index in range(4):
+            specs.append(HookSpec(*FW_HOOKS[f"lv_window_{index}"], "z52_og_window_before",
+                                  purpose="Select full FX monitor window for OpenGate"))
+        for index in range(2):
+            site, target, kind = FW_HOOKS[f"lv_mask_{index}"]
+            specs.append(HookSpec(site, target, "z52_og_view_mask_before", kind=kind,
+                                  purpose="Refresh the monitor on aspect-only changes"))
+        specs.append(HookSpec(*FW_HOOKS["avcc_sps"], "z52_og_proxy_sps_before",
+                              purpose="Set 27:32 pixel aspect in the OpenGate AVC proxy"))
+        specs.append(HookSpec(*FW_HOOKS["settings_save"], "z52_og_settings_before",
+                              purpose="Serialize stock-compatible N-RAW settings"))
         return specs

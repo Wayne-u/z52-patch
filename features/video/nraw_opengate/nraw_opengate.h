@@ -7,7 +7,7 @@
 #include "z52_og_addrs.h"
 
 #define Z52_NRAW_OG_MAGIC          0x5A35324Eu  /* "Z52N" */
-#define Z52_NRAW_OG_VERSION        2u
+#define Z52_NRAW_OG_VERSION        3u
 
 /* Quality tiers (TENC compression factor = bpp * 10) */
 #define Z52_NRAW_QUAL_NORMAL_15    0u  /* Stock 1.5 bpp (factor 15) */
@@ -65,9 +65,15 @@ typedef struct z52_nraw_rate_row {
 
 _Static_assert(sizeof(z52_nraw_rate_row_t) == 24u, "z52_nraw_rate_row_t must be 24 bytes");
 
+typedef struct {
+    uint64_t header[4];
+    uint64_t descriptors[FW_OG_SETTINGS_COUNT][3];
+    uint32_t banks[FW_OG_BANK_COUNT][FW_OG_BANK_BYTES / 4];
+} z52_og_snapshot_t;
+
 typedef struct z52_nraw_opengate_state {
     uint32_t magic;                     /* +0x000: Z52_NRAW_OG_MAGIC (0x5A35324E) */
-    uint32_t version;                   /* +0x004: Z52_NRAW_OG_VERSION (2) */
+    uint32_t version;                   /* +0x004: Z52_NRAW_OG_VERSION (3) */
     uint32_t quality_mode;              /* +0x008: 0=Normal 1.5, 1=Basic 1.0, 2=Low 0.8, 3=Fine 2.0 */
     uint32_t format_mode;               /* +0x00C: 0=4K 16:9, 1=4K 3:2 OG, 2=6K 16:9, 3=6K 3:2 OG */
     uint32_t applied_tenc_factor;       /* +0x010: active TENC factor at idx 7 (15/10/8/20) */
@@ -98,12 +104,15 @@ typedef struct z52_nraw_opengate_state {
     uint64_t saved_active_geom_ptr[4];  /* +0x0A8..+0x0C7: per-CPU x1 (out_wh[2]) */
     uint64_t saved_coded_geom_ptr[4];   /* +0x0C8..+0x0E7: per-CPU x1 (out_wh[2]) */
     uint64_t saved_reduced_geom_ptr[4]; /* +0x0E8..+0x107: per-CPU x1 (out_wh[2]) */
-    uint32_t og_tables_swapped;         /* +0x108: 1 when 3:2 OpenGate .data tables are active */
+    uint8_t  og_tables_swapped;         /* +0x108 */
+    uint8_t  window_og;                 /* +0x109: last monitor selection */
+    uint16_t proxy_fixes;               /* +0x10A: avcC SPS replacements */
     uint32_t og_synced_kind;            /* +0x10C: 0=stock, 4=4K 3:2, 6=6K 3:2 */
     uint16_t stock_og_u16[13];          /* +0x110..+0x129: saved stock sensor/plan/size row halfwords */
     uint8_t  stock_rec6_block[16];      /* +0x12A..+0x139: saved REC6+0x202 16B frontend block */
     uint8_t  stock_rec4_block[16];      /* +0x13A..+0x149: saved REC4+0x202 16B frontend block */
-    uint8_t  _pad_align[6];             /* +0x14A..+0x14F: 8-byte alignment */
+    uint16_t window_fixes;              /* +0x14A */
+    uint8_t  rate_normal[4];            /* +0x14C: per CPU stock quality selector */
     uint32_t budget_caps;               /* +0x150: nraw_budget ring-slot cap hits */
     uint32_t hdr_fixes;                 /* +0x154: NRAW container header fix hits */
     uint32_t cls_fixes;                 /* +0x158: sensor-mode classifier (9 -> 8) fix hits */
@@ -125,10 +134,21 @@ typedef struct z52_nraw_opengate_state {
     uint64_t saved_nraw_hdr_out[4];     /* +0x2B0..+0x2CF: per-CPU x3 (out) for og_nraw_header */
     uint32_t saved_sens_len[4];         /* +0x2D0..+0x2DF: per-CPU w2 (len) for og_sens_copy */
     uint32_t saved_nraw_hdr_mode[4];    /* +0x2E0..+0x2EF: per-CPU w0 (mode) for og_nraw_header */
-    uint8_t  _reserved_tail[16];        /* +0x2F0..+0x2FF: padded to 768 bytes (64-byte aligned) */
+    uint32_t pending_format;            /* +0x2F0: format + 1 during native FSFR OK, zero otherwise */
+    uint32_t persist_failures;          /* +0x2F4: settings retained in RAM only */
+    uint8_t  compare_format[4];         /* +0x2F8: per CPU candidate + 1 */
+    uint8_t  replan_mark;               /* +0x2FC: one request per transition */
+    uint8_t  replan_requests;
+    uint8_t  lv_applies;
+    uint8_t  plan_fallbacks;
+    uint32_t restore_checked;           /* +0x300 */
+    uint32_t restore_requests;
+    uint32_t restore_result;
+    uint32_t shadow_saves;
+    z52_og_snapshot_t snapshots[4];
 } z52_nraw_opengate_state_t;
 
-_Static_assert(sizeof(z52_nraw_opengate_state_t) == 768u, "z52_nraw_opengate_state_t must be 768 bytes");
+_Static_assert(sizeof(z52_nraw_opengate_state_t) == 32592u, "update feature RAM size");
 #ifdef Z52_RAM_NRAW_OPENGATE_SIZE
 _Static_assert(sizeof(z52_nraw_opengate_state_t) <= Z52_RAM_NRAW_OPENGATE_SIZE,
                "z52_nraw_opengate_state_t exceeds allocated RAM slot");
@@ -148,11 +168,7 @@ void     z52_nraw_quality_menu_pick(uint32_t mode);
 uint32_t z52_nraw_format_menu_get(void);
 void     z52_nraw_format_menu_pick(uint32_t mode);
 
-/* Native Video file type (0x111) & Frame size/frame rate (0x113) integration */
-uint64_t z52_vft_entry(void *window);
-uint64_t z52_vft_refresh(void *window);
-void     z52_vft_pick_nraw_16_9(void *nav);
-void     z52_vft_pick_nraw_3_2(void *nav);
+/* Native Frame size/frame rate (0x113) integration (unified z63patch-style [FX 3:2] rows) */
 uint64_t z52_fsfr_entry(void *window);
 void     z52_fsfr_pick_nraw(void *nav);
 
@@ -160,6 +176,13 @@ void     z52_fsfr_pick_nraw(void *nav);
 void     z52_nraw_rate_row_before(uint64_t *regs);
 void     z52_nraw_rate_row_after(uint64_t *regs);
 void     z52_og_active_geom_before(uint64_t *regs);
+void     z52_og_settings_before(uint64_t *regs);
+void     z52_og_compare_before(uint64_t *regs);
+void     z52_og_compare_after(uint64_t *regs);
+void     z52_og_apply_before(uint64_t *regs);
+void     z52_og_window_before(uint64_t *regs);
+void     z52_og_view_mask_before(uint64_t *regs);
+void     z52_og_proxy_sps_before(uint64_t *regs);
 void     z52_og_active_geom_after(uint64_t *regs);
 void     z52_og_coded_geom_before(uint64_t *regs);
 void     z52_og_coded_geom_after(uint64_t *regs);

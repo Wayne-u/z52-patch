@@ -655,8 +655,10 @@ static void lv_pipe_grade_frame(
     __atomic_store_n(&cache->busy, 0u, __ATOMIC_RELEASE);
 }
 
-/* Normal-task pre-VSYNC hook at 0x402D59D4 -> bl 0x402D5AC0 (x0 = req, w1 = from_vsync).
- * Grades the completed LiveView buffer BEFORE VSYNC so VBLANK stays 100% undisturbed. */
+/* Unlocked normal-task hook at 0x402BF514 -> b 0x402D5978 (x0 = req, w1 = 0).
+ * Runs COMPLETELY OUTSIDE 0x402D5A14(1) (which locks the DISP mutex and writes 0 to
+ * DISP+0x1224, pausing hardware shadow-register updates). Only grades cmd_type == 0
+ * (LiveView Direct Input), leaving OSD/graphics commands 1..4 untouched. */
 void z52_lv_pipe_task_submit_before(uint64_t *regs) {
     volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
     uint64_t fc_va = lv->fc_lut_va;
@@ -668,6 +670,20 @@ void z52_lv_pipe_task_submit_before(uint64_t *regs) {
     uint64_t req = regs[0];
     if ((req & 3ULL) != 0ULL || z52_mem_to_pa(req, 0x130ULL) == 0ULL) {
         return;
+    }
+
+    /* 0x402D5978 dispatches req->cmd_type 0..4; only cmd_type == 0 is LiveView (0x402D5AC0). */
+    if (*(volatile const uint32_t *)(uintptr_t)req != 0u) {
+        return;
+    }
+
+    /* Latch task_active so the locked/VSYNC 0x402D5C28 hook never runs NEON inside 0x402D5A14. */
+    z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
+    if (cache->task_active == 0u) {
+        cache->task_active = 1u;
+#if defined(__aarch64__)
+        __asm__ volatile("dmb ishst" ::: "memory");
+#endif
     }
 
     uint32_t dim      = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
@@ -702,11 +718,14 @@ void z52_lv_pipe_task_submit_before(uint64_t *regs) {
         crop_x1, crop_y1);
 }
 
-/* VSYNC-context hook at 0x402D5C28 -> bl 0x402D9094 (x0 = desc).
- * Fast-paths in < 1 us via the 8-point fingerprint guard when already graded pre-VSYNC,
- * skips cleanly via the atomic `busy` lock if preempting an in-flight task grade, and
- * grades any frame that bypassed 0x402D59D4 so zero ungraded frames flicker through. */
+/* Locked/VSYNC-context hook at 0x402D5C28 -> bl 0x402D9094 (x0 = desc).
+ * Once the unlocked pre-DISP-lock hook (0x402BF514) is active, exits immediately in
+ * ~3 instructions so NEON never executes while DISP+0x1224 == 0 or inside VBLANK. */
 void z52_lv_pipe_submit_before(uint64_t *regs) {
+    if (z52_lv_pipe_cache()->task_active != 0u) {
+        return;
+    }
+
     uint32_t dim      = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
     uint32_t buf_w    = dim & 0xFFFFu;
     uint32_t buf_h    = (dim >> 16) & 0x3FFFu;

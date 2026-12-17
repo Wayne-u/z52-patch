@@ -338,17 +338,14 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
                 FW_DATA.SUB_SETUP_ENTRY_PTR_VA,
             ):
                 self.assertIn(va_to_offset(sub_va), edit_offsets)
-            # Native 0x111 (Video file type) & 0x113 (Frame size/frame rate) hooks must be installed
+            # Native 0x113 (Frame size/frame rate) hooks must be installed (0x111 stays stock like z63patch)
             for nat_va in (
-                FW_DATA.VFT_ROWS_PTR_VA,
-                FW_DATA.VFT_EVENTS_PTR_VA,
-                FW_DATA.VFT_ENTRY_PTR_VA,
-                FW_DATA.VFT_REFRESH_PTR_VA,
                 FW_DATA.FSFR_ROWS_PTR_VA,
                 FW_DATA.FSFR_EVENTS_PTR_VA,
                 FW_DATA.FSFR_ENTRY_PTR_VA,
             ):
                 self.assertIn(va_to_offset(nat_va), edit_offsets)
+            self.assertNotIn(va_to_offset(FW_DATA.VFT_ROWS_PTR_VA), edit_offsets)
             # Top-level Setup menu (0x297) must remain 100% stock untouched!
             self.assertNotIn(va_to_offset(FW_DATA.SETUP_COUNT_VA), edit_offsets)
 

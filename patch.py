@@ -158,7 +158,7 @@ def cmd_build_loader(args: argparse.Namespace) -> None:
         expected=struct.pack("<Q", FW_FUNCS["fw_fwver_entry"]),
     )
 
-    # Install all fixed resident trampolines (100% pass-through when WL.PATCH not loaded)
+    # All resident slots call the original function without a registered patch.
     for slot in LOADER_HOOK_SLOTS:
         builder.hook_bl(
             int(slot["call_va"]),

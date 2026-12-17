@@ -58,13 +58,29 @@ def _va_to_off(va: int) -> int:
 
 
 class TestNrawOpengateFeature(unittest.TestCase):
+    @unittest.skipUnless(STOCK_MAIN_BI.exists() and shutil.which("clang") and
+                         Path("/proc/self/maps").exists(), "Linux, stock EG and clang required")
+    def test_native_format_transitions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            generate_vft_fsfr_header(Image(STOCK_MAIN_BI.read_bytes()[:-2]),
+                                     tmp / "z52_nraw_vft_fsfr_gen.h", fsfr_slot_base=292)
+            src = (NRAW_DIR / "nraw_opengate.c").read_text()
+            (tmp / "nraw_opengate.c").write_text(re.sub(r'"dmb ish(st)?"', '""', src))
+            exe = tmp / "transition"
+            subprocess.run(["clang", "-O2", "-ffunction-sections", "-fdata-sections",
+                            "-Wl,--gc-sections", "-I", td, "-I", str(NRAW_DIR),
+                            "-I", str(ROOT / "runtime"), "-I", str(ROOT / "firmware/z52_c120"),
+                            str(ROOT / "tests/nraw_transition.c"), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True, timeout=5)
+
     def test_metadata_and_menu_specs(self) -> None:
         feat = NrawOpengateFeature()
         self.assertEqual(feat.name, "nraw_opengate")
         self.assertEqual(feat.domain, "video")
         self.assertEqual(feat.requires, ("gate",))
         self.assertEqual(feat.tick_fn, "z52_nraw_opengate_tick")
-        self.assertEqual(feat.ram_bytes, 768)
+        self.assertEqual(feat.ram_bytes, 32592)
 
         items = feat.menu_items()
         self.assertEqual(len(items), 1)
@@ -114,15 +130,17 @@ class TestNrawOpengateFeature(unittest.TestCase):
             + list(OG_CLASSIFY_SITES)
             + list(OG_NRAW_BUDGET_SITES)
             + list(OG_NRAW_HEADER_SITES)
+            + [0x40F4F034, 0x40F4F3A0, 0x40F01118, 0x40F011C8, 0x40F03854, 0x40F038CC]
+            + [0x40EFEC0C, 0x40EFEC34, 0x40CF0174, 0x40FE6AB8]
         )
-        self.assertEqual(len(unique_sites), 46)
-        self.assertEqual(len(set(unique_sites)), 46)
-        self.assertEqual(len(specs), 88)
+        self.assertEqual(len(unique_sites), 55)
+        self.assertEqual(len(set(unique_sites)), 55)
+        self.assertEqual(len(specs), 97)
 
         # Verify every OpenGate hook site is covered by a matching resident loader slot
         self.assertEqual(LOADER_MAX_SLOTS, 64)
         self.assertEqual(LOADER_MAX_SUBS, 3)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 54)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 63)
         slot_by_va = {int(s["call_va"]): s for s in LOADER_HOOK_SLOTS}
 
         by_site: dict[int, dict[str, tuple[int, str, str]]] = {}
@@ -167,6 +185,11 @@ class TestNrawOpengateFeature(unittest.TestCase):
             re.search(r"\ba0\s*\+\s*0x(?:A4|A6|102|104|336)\b", src),
             "NCTG wrapper must NEVER write to input context a0",
         )
+        # 4K 3:2 (coded 4040x2692, active 4032x2688) keeps L/R=4 and sets T/B=2, y=2
+        self.assertIn("wr8(ratio + 3ULL, 2u);", src)
+        self.assertIn("wr8(ratio + 4ULL, 2u);", src)
+        self.assertIn("wle16_u(ifd + 2ULL, 2u);", src)
+        self.assertNotIn("wr8(ratio + 1ULL, 6u);", src)
 
         # Must gate on FW_OG_SHOOT_MODE_VA (Photo mode restore) and must NOT redirect 6K rows 75..77 to 4K
         self.assertIn("FW_OG_SHOOT_MODE_VA", src)
@@ -201,10 +224,17 @@ class TestNrawOpengateFeature(unittest.TestCase):
             self.assertIn(f"void {sym}(uint64_t *regs)", src)
 
     @unittest.skipUnless(STOCK_MAIN_BI.exists(), "unpacked stock eg2270_0120i0.bi not present")
-    def test_stock_binary_all_46_branch_sites_and_data_tables(self) -> None:
+    def test_stock_binary_all_55_branch_sites_and_data_tables(self) -> None:
         fw = STOCK_MAIN_BI.read_bytes()
+        image = Image(fw[:-2])
+        for i in range(6):
+            block = image.read(0x0A02961038 + (25 + i) * 24, 24)
+            self.assertEqual(struct.unpack_from("<QI", block), (0x0A03EA2348 + i * 704, 704))
+        loader = (ROOT / "runtime/z52_loader.c").read_text()
+        self.assertNotIn("z52_resident_movie_plan", loader)
+        self.assertIn('"fw_og_plan_type_mov"', loader)
 
-        # 1. Verify all 46 BL and B hook call sites match exact AArch64 instruction encoding in stock ROM
+        # 1. Verify all BL and B hook call sites match exact AArch64 instruction encoding in stock ROM
         feat = NrawOpengateFeature()
         for spec in feat.hooks():
             actual = struct.unpack_from("<I", fw, _va_to_off(spec.target_va))[0]
@@ -266,10 +296,10 @@ class TestNrawOpengateFeature(unittest.TestCase):
         feat = NrawOpengateFeature()
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            generate_vft_fsfr_header(img, td_path / "z52_nraw_vft_fsfr_gen.h", vft_slot=292, fsfr_slot_base=293)
+            generate_vft_fsfr_header(img, td_path / "z52_nraw_vft_fsfr_gen.h", fsfr_slot_base=292)
             hooks_c = td_path / "z52_hooks.c"
             records = generate_hooks_source(feat.hooks(), hooks_c)
-            self.assertEqual(len(records), 46)
+            self.assertEqual(len(records), 55)
 
             for src_path in (NRAW_DIR / "nraw_opengate.c", ROOT / "runtime" / "z52_loader.c", hooks_c):
                 obj = td_path / f"{src_path.stem}.o"
@@ -284,7 +314,7 @@ class TestNrawOpengateFeature(unittest.TestCase):
                     "-Wall",
                     "-Wextra",
                     "-Werror",
-                    "-DZ52_RAM_NRAW_OPENGATE_SIZE=768u",
+                    "-DZ52_RAM_NRAW_OPENGATE_SIZE=32592u",
                     "-I", str(ROOT / "firmware" / "z52_c120"),
                     "-I", str(ROOT / "runtime"),
                     "-I", str(NRAW_DIR),

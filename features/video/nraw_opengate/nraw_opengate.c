@@ -1,5 +1,7 @@
 #include "nraw_opengate.h"
+#include "nraw_plan.h"
 #include "z52_menu_kit.h"
+#include "z52_mmu_addrs.h"
 #include "z52_nraw_vft_fsfr_gen.h"
 
 typedef uint64_t (*nctg_fn_t)(
@@ -9,7 +11,21 @@ typedef uint64_t (*nctg_fn_t)(
 /* ---- Low-level DRAM & atomic helpers (100% pure-RO) ---- */
 
 static inline uint32_t dram_ptr_ok(uint64_t va, uint64_t len) {
-    return (va >= FW_DRAM_BASE && va <= FW_DRAM_LIMIT - len) ? 1u : 0u;
+    if (va == 0ULL || len == 0ULL || va + len < va) {
+        return 0u;
+    }
+    uint64_t end = va + len;
+    /* System DRAM (0x0A00..0x0A40) and its WB cacheable alias (0x0E00..0x0E40) */
+    if ((va >= FW_MMU_SYS_PA_BASE && end <= FW_MMU_SYS_PA_LIMIT) ||
+        (va >= FW_MMU_SYS_CACHE_BASE && end <= FW_MMU_SYS_CACHE_LIMIT)) {
+        return 1u;
+    }
+    /* Image Bank DRAM (0x0840..0x0900) and its WB cacheable alias (0x0C40..0x0D00) */
+    if ((va >= FW_MMU_IMG_PA_BASE && end <= FW_MMU_IMG_PA_LIMIT) ||
+        (va >= FW_MMU_IMG_CACHE_BASE && end <= FW_MMU_IMG_CACHE_LIMIT)) {
+        return 1u;
+    }
+    return 0u;
 }
 
 static inline uint8_t rd8(uint64_t va) {
@@ -70,39 +86,15 @@ static inline uint32_t nraw_og_cpu_slot(void) {
 #endif
 }
 
-/* Bounded 16-bit CAS (64 attempts, matches z63patch::og_cas16): returns 1 if stored. */
-static uint32_t og_cas16(uint64_t va, uint32_t old_v, uint32_t new_v) {
-#ifdef __aarch64__
-    uint32_t v = 0u, s = 0u, t = 0u, r = 0u;
-    __asm__ volatile(
-        "mov %w[t], #64\n"
-        "1: ldaxrh %w[v], [%[a]]\n"
-        "cmp %w[v], %w[o]\n"
-        "b.ne 3f\n"
-        "stlxrh %w[s], %w[n], [%[a]]\n"
-        "cbz %w[s], 2f\n"
-        "subs %w[t], %w[t], #1\n"
-        "b.ne 1b\n"
-        "3: clrex\n"
-        "mov %w[r], #0\n"
-        "b 4f\n"
-        "2: mov %w[r], #1\n"
-        "4:\n"
-        : [v] "=&r"(v), [s] "=&r"(s), [t] "=&r"(t), [r] "=&r"(r)
-        : [a] "r"(va), [o] "r"(old_v & 0xFFFFu), [n] "r"(new_v & 0xFFFFu)
-        : "memory", "cc"
-    );
-    return r;
-#else
-    if (rd16(va) == (uint16_t)old_v) {
-        wr16(va, (uint16_t)new_v);
-        return 1u;
-    }
-    return 0u;
-#endif
-}
-
-/* Swap a u16 .data word only between its verified stock & open values (returns 1 if foreign). */
+/*
+ * Swap an aligned u16 .data word only between its verified stock & open values
+ * (returns 1 if foreign).
+ *
+ * NOTE: Do NOT use ldaxrh/stlxrh here — on real Cortex-A53 EXPEED 7 silicon,
+ * exclusive stores to Non-Cacheable DRAM fail unconditionally without an
+ * external global monitor. A 2-byte aligned strh is already single-copy atomic
+ * on ARMv8-A.
+ */
 static uint32_t og_swap16(uint64_t va, uint32_t stock_v, uint32_t open_v, uint32_t enable) {
     uint32_t want  = enable ? open_v : stock_v;
     uint32_t other = enable ? stock_v : open_v;
@@ -110,10 +102,12 @@ static uint32_t og_swap16(uint64_t va, uint32_t stock_v, uint32_t open_v, uint32
     if (cur == want) {
         return 0u;
     }
-    if (cur == other && og_cas16(va, other, want)) {
-        return 0u;
+    if (cur == other) {
+        wr16(va, (uint16_t)want);
+        __asm__ volatile("dmb ishst" ::: "memory");
+        return ((uint32_t)rd16(va) == want) ? 0u : 1u;
     }
-    return ((uint32_t)rd16(va) == want) ? 0u : 1u;
+    return 1u;
 }
 
 static uint32_t og_block_mixed(uint64_t va) {
@@ -196,30 +190,27 @@ static inline uint32_t og_in_movie_nraw(volatile const z52_nraw_opengate_state_t
     return (rd32(FW_OG_VIDEO_FILE_TYPE_VA) == Z52_VIDEO_FILE_TYPE_NRAW) ? 1u : 0u;
 }
 
-/* Effective format while in Movie + N-RAW (zero race window on Photo -> Video lever flip). */
+/* Geometry readers follow the last applied plan, never a pending menu row. */
 static uint32_t og_effective_format(volatile const z52_nraw_opengate_state_t *st) {
-    if (st->magic != Z52_NRAW_OG_MAGIC || !og_in_movie_nraw(st)) {
-        return Z52_NRAW_FMT_4K_16_9;
+    if (st->magic != Z52_NRAW_OG_MAGIC || !og_in_movie_nraw(st) ||
+        !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW)) return Z52_NRAW_FMT_4K_16_9;
+    return st->applied_format;
+}
+
+/* The input to the native applier is authoritative during a property change. */
+static uint32_t og_requested_format(volatile const z52_nraw_opengate_state_t *st, uint64_t ctx) {
+    if (!dram_ptr_ok(ctx, 0x390u) || !og_in_movie_nraw(st) ||
+        !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW) ||
+        rd32(ctx) != 1u || rd32(ctx + 4u) != 0u ||
+        rd32(ctx + 0x38Cu) != Z52_VIDEO_FILE_TYPE_NRAW) return Z52_NRAW_FMT_4K_16_9;
+    uint32_t pending = st->pending_format;
+    uint32_t fmt = pending ? pending - 1u : st->format_mode;
+    uint32_t size = rd32(ctx + 0x37Cu);
+    if (size == 6u) {
+        if (!og_6k_plan(ctx)) return Z52_NRAW_FMT_4K_16_9;
+        return fmt == Z52_NRAW_FMT_6K_3_2_OG ? fmt : Z52_NRAW_FMT_6K_16_9;
     }
-    uint32_t fmt = st->applied_format;
-    if (fmt == Z52_NRAW_FMT_4K_16_9 &&
-        z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW) &&
-        st->format_mode <= Z52_NRAW_FMT_6K_3_2_OG) {
-        fmt = st->format_mode;
-    }
-    if (st->force_apply == 0u) {
-        /* Respect stock N-RAW size slot (0x05000F4E): 5 = DX 4K (never open-gate), 4 = FX 4K, 6 = FX 6K */
-        uint32_t sz = rd32(FW_OG_NRAW_SIZE_VA);
-        if (sz == 5u) {
-            return Z52_NRAW_FMT_4K_16_9;
-        }
-        if (sz == 6u && (fmt == Z52_NRAW_FMT_4K_3_2_OG || fmt == Z52_NRAW_FMT_4K_16_9)) {
-            fmt = (fmt == Z52_NRAW_FMT_4K_3_2_OG) ? Z52_NRAW_FMT_6K_3_2_OG : Z52_NRAW_FMT_6K_16_9;
-        } else if (sz == 4u && (fmt == Z52_NRAW_FMT_6K_3_2_OG || fmt == Z52_NRAW_FMT_6K_16_9)) {
-            fmt = (fmt == Z52_NRAW_FMT_6K_3_2_OG) ? Z52_NRAW_FMT_4K_3_2_OG : Z52_NRAW_FMT_4K_16_9;
-        }
-    }
-    return fmt;
+    return size == 4u && fmt == Z52_NRAW_FMT_4K_3_2_OG ? fmt : Z52_NRAW_FMT_4K_16_9;
 }
 
 /* Active OpenGate 3:2 kind: 0 (off / 16:9 / Photo), 4 (4K 3:2), or 6 (6K 3:2). */
@@ -244,7 +235,7 @@ static void nraw_og_init_if_needed(volatile z52_nraw_opengate_state_t *st) {
         return;
     }
     volatile uint8_t *raw = (volatile uint8_t *)st;
-    for (uint32_t i = 0u; i < sizeof(z52_nraw_opengate_state_t); i++) {
+    for (uint32_t i = 0u; i < __builtin_offsetof(z52_nraw_opengate_state_t, snapshots); i++) {
         raw[i] = 0u;
     }
     st->version             = Z52_NRAW_OG_VERSION;
@@ -409,14 +400,16 @@ static void og_sync_data_tables(volatile z52_nraw_opengate_state_t *st, uint32_t
     bad |= og_swap16(FW_OG_REC4_VA + 0x1F4ULL, 2288u, 2692u, on_4k);
     bad |= og_swap16(FW_OG_SZ_4K_TOP_VA,         10u,    2u, on_4k);
 
-    /* On restore to stock (kind == 0), also sanitize REC6/REC4 live blocks & REC6 rows */
-    if (kind == 0u && st->og_tables_swapped != 0u) {
+    /* Retire the previous record even on direct 6K <-> 4K OpenGate switches. */
+    if (!on_6k && st->og_synced_kind == 6u) {
         (void)og_swap16(FW_OG_REC6_VA + 0x002ULL, 3432u, 4040u, 0u);
         (void)og_swap16(FW_OG_REC6_VA + 0x19EULL, 3432u, 4040u, 0u);
         (void)og_swap16(FW_OG_REC6_VA + 0x1F4ULL, 3432u, 4040u, 0u);
         if (og_block_mixed(FW_OG_REC6_VA + 0x202ULL)) {
             og_copy_block16(FW_OG_REC6_VA + 0x202ULL, FW_OG_BLOCK_STOCK_VA);
         }
+    }
+    if (!on_4k && st->og_synced_kind == 4u) {
         if (og_block_mixed(FW_OG_REC4_VA + 0x202ULL)) {
             og_copy_block16(FW_OG_REC4_VA + 0x202ULL, FW_OG_BLOCK_STOCK_VA);
         }
@@ -509,91 +502,253 @@ static void set_nctg_hooks(volatile z52_nraw_opengate_state_t *st, uint32_t enab
     }
 }
 
+static void og_apply_format(volatile z52_nraw_opengate_state_t *st, uint32_t fmt) {
+    uint32_t kind = fmt_to_og_kind(fmt);
+    if (fmt == st->applied_format && kind == st->og_synced_kind) return;
+    nraw_og_backup_stock(st);
+    og_sync_data_tables(st, kind);
+    if (kind && st->og_sync_foreign) {
+        og_sync_data_tables(st, 0u);
+        st->og_sync_foreign = 1u;
+        fmt = Z52_NRAW_FMT_4K_16_9;
+    }
+    if (fmt == Z52_NRAW_FMT_4K_16_9) {
+        restore_fx_mode_dims(st);
+        set_nctg_hooks(st, 0u);
+        st->restore_count++;
+    } else {
+        uint32_t w, h;
+        format_to_dims(fmt, &w, &h);
+        write_fx_mode_dims((uint16_t)w, (uint16_t)h);
+        set_nctg_hooks(st, 1u);
+        st->apply_count++;
+    }
+    __asm__ volatile("dmb ishst" ::: "memory");
+    st->applied_format = fmt;
+}
+
+/* C1.20 compares and writes individual blocks via x2. Keep x1, all dirty
+ * flags, and every live property intact. Only substitute private block data. */
+enum {
+    OG_SIZE = (FW_OG_NRAW_SIZE_VA - FW_OG_BANK_BASE) / 4,
+    OG_RATE = (FW_OG_NRAW_RATE_VA - FW_OG_BANK_BASE) / 4,
+    OG_FORMAT = (FW_PERSIST_WORD_VA - FW_OG_BANK_BASE) / 4,
+    OG_RESTORE = (FW_PERSIST_WORD2_VA - FW_OG_BANK_BASE) / 4
+};
+
+static uint32_t og_restore_tag(uint32_t fmt, uint32_t rate) {
+    return fmt && rate >= 6u && rate <= 8u ? 16u | ((rate - 6u) << 2) | fmt : 0u;
+}
+
+static int og_shadow_bank(volatile uint32_t *dst, volatile const uint32_t *src) {
+    uint16_t first = 0, second = 0;
+    z52_persist_decode_word(src[OG_FORMAT], &first);
+    z52_persist_decode_word(src[OG_RESTORE], &second);
+    uint32_t fmt = (first >> Z52_PERSIST_OPENGATE_SHIFT) & Z52_PERSIST_OPENGATE_MASK;
+    uint32_t size = src[OG_SIZE], rate = src[OG_RATE];
+    uint32_t prev = (second >> Z52_PERSIST2_NRAW_SHIFT) & Z52_PERSIST2_NRAW_MASK;
+    uint32_t tag = og_restore_tag(fmt, rate);
+    if (size != 6u) {
+        if (size != 4u) return 0;
+        /* An inactive user bank may already contain a serialized 6K choice. */
+        if (fmt >= Z52_NRAW_FMT_6K_16_9 && prev != tag) tag = 0u;
+        if (prev == tag) return 0;
+    } else if (fmt < Z52_NRAW_FMT_6K_16_9) {
+        tag = 0u;
+    }
+    for (unsigned j = 0; j < FW_OG_BANK_BYTES / 4; j++) dst[j] = src[j];
+    dst[OG_SIZE] = 4u;
+    if (size == 6u && (rate < 6u || rate > 8u)) dst[OG_RATE] = 6u;
+    if (prev != tag) {
+        second &= ~(Z52_PERSIST2_NRAW_MASK << Z52_PERSIST2_NRAW_SHIFT);
+        dst[OG_RESTORE] = z52_persist_encode_word(src[OG_RESTORE],
+            second | (tag << Z52_PERSIST2_NRAW_SHIFT));
+    }
+    return 1;
+}
+
+void z52_og_settings_before(uint64_t *regs) {
+    uint64_t image = regs[1], hdr = regs[2];
+    if ((uint32_t)regs[0] != 0x10u || ((image | hdr) & 7u) ||
+        !dram_ptr_ok(image, 16) || !dram_ptr_ok(hdr, 32) ||
+        rd64(image) != FW_OG_SETTINGS_BASE || rd32(image + 8) != FW_OG_SETTINGS_LEN ||
+        rd32(hdr) != FW_OG_SETTINGS_COUNT || rd64(hdr + 8) != FW_OG_SETTINGS_TABLE) return;
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    volatile z52_og_snapshot_t *s = &st->snapshots[nraw_og_cpu_slot()];
+    for (unsigned i = 0; i < FW_OG_SETTINGS_COUNT; i++)
+        for (unsigned j = 0; j < 3; j++)
+            s->descriptors[i][j] = rd64(FW_OG_SETTINGS_TABLE + 24u*i + 8u*j);
+    unsigned changed = 0;
+    for (unsigned i = 0; i < FW_OG_BANK_COUNT; i++) {
+        volatile uint64_t *block = s->descriptors[FW_OG_BANK_FIRST + i];
+        if (block[0] != FW_OG_BANK_BASE + i * FW_OG_BANK_BYTES ||
+            (uint32_t)block[1] != FW_OG_BANK_BYTES) return;
+        if (og_shadow_bank(s->banks[i], (volatile const uint32_t *)(uintptr_t)block[0])) {
+            block[0] = (uintptr_t)s->banks[i];
+            changed++;
+        }
+    }
+    if (!changed) return;
+    for (unsigned i = 0; i < 4; i++) s->header[i] = rd64(hdr + 8u*i);
+    s->header[1] = (uintptr_t)s->descriptors;
+    st->shadow_saves++;
+    __asm__ volatile("dmb ishst" ::: "memory");
+    regs[2] = (uintptr_t)s->header;
+}
+
+static void og_restore_once(volatile z52_nraw_opengate_state_t *st) {
+    if (st->restore_checked || st->pending_format ||
+        !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW) ||
+        rd32(FW_OG_LV_MODE_VA) == 7u || rd32(FW_OG_LV_PHASE_VA) == 3u) return;
+    uint32_t size = rd32(FW_OG_NRAW_SIZE_VA), rate = rd32(FW_OG_NRAW_RATE_VA);
+    if (!size || !rate || (size != 6u && (!st->persist_loaded ||
+        rd32(FW_OG_VIDEO_FILE_TYPE_VA) != Z52_VIDEO_FILE_TYPE_NRAW))) return;
+    st->restore_checked = 1u;
+    if (size == 6u) {
+        fw_save_settings(); /* Migrate a live legacy 6K setting once. */
+        return;
+    }
+    uint32_t tag = og_restore_tag(st->format_mode, rate);
+    if (size != 4u || st->format_mode < Z52_NRAW_FMT_6K_16_9 || !tag ||
+        z52_persist2_get_field(Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, 0) != tag) return;
+    const uint32_t keys[] = {FW_PROP_NRAW_SIZE, FW_PROP_NRAW_RATE};
+    const uint32_t values[] = {6u, rate};
+    st->restore_requests++;
+    st->restore_result = fw_prop_set_batch(keys, values, 2u);
+}
+
 void z52_nraw_opengate_tick(void) {
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
     nraw_og_init_if_needed(st);
     nraw_og_sync_from_persist(st);
-
-    uint32_t want_qual = Z52_NRAW_QUAL_NORMAL_15;
-    uint32_t want_fmt  = Z52_NRAW_FMT_4K_16_9;
-
-    if (z52_feature_enabled(Z52_FEAT_NRAW_TIERS)) {
-        uint32_t q = st->quality_mode;
-        if (q <= Z52_NRAW_QUAL_FINE_20) {
-            want_qual = q;
-        }
-    }
-    if (z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW)) {
-        uint32_t f = st->format_mode;
-        if (f <= Z52_NRAW_FMT_6K_3_2_OG) {
-            want_fmt = f;
-        }
-    }
-
-    /* Strict gating: ONLY active in Video mode (FW_OG_SHOOT_MODE_VA == 1) AND N-RAW (6) */
-    uint32_t movie_nraw = og_in_movie_nraw(st);
-
-    uint32_t target_factor = 15u;
-    uint32_t target_fmt    = Z52_NRAW_FMT_4K_16_9;
-    if (movie_nraw) {
-        if (want_qual != Z52_NRAW_QUAL_NORMAL_15) {
-            target_factor = quality_to_tenc_factor(want_qual);
-        }
-        target_fmt = want_fmt;
-        /* Keep target_fmt consistent with stock N-RAW size slot (0x05000F4E) */
-        if (st->force_apply == 0u) {
-            uint32_t sz = rd32(FW_OG_NRAW_SIZE_VA);
-            if (sz == 5u) {
-                target_fmt = Z52_NRAW_FMT_4K_16_9; /* DX 4K: never apply FX OpenGate */
-            } else if (sz == 6u && (target_fmt == Z52_NRAW_FMT_4K_16_9 || target_fmt == Z52_NRAW_FMT_4K_3_2_OG)) {
-                target_fmt = (target_fmt == Z52_NRAW_FMT_4K_3_2_OG) ? Z52_NRAW_FMT_6K_3_2_OG : Z52_NRAW_FMT_6K_16_9;
-            } else if (sz == 4u && (target_fmt == Z52_NRAW_FMT_6K_16_9 || target_fmt == Z52_NRAW_FMT_6K_3_2_OG)) {
-                target_fmt = (target_fmt == Z52_NRAW_FMT_6K_3_2_OG) ? Z52_NRAW_FMT_4K_3_2_OG : Z52_NRAW_FMT_4K_16_9;
-            }
-        }
-    }
-
-    uint32_t target_kind = fmt_to_og_kind(target_fmt);
-
-    uint32_t est_w = 4032u, est_h = 2268u;
-    format_to_dims(want_fmt, &est_w, &est_h);
-    update_bitrate_estimate(st, est_w, est_h, quality_to_tenc_factor(want_qual));
-
-    if (target_factor != st->applied_tenc_factor ||
-        target_fmt != st->applied_format ||
-        target_kind != st->og_synced_kind) {
+    og_restore_once(st);
+    uint32_t q = z52_feature_enabled(Z52_FEAT_NRAW_TIERS) ? st->quality_mode : 0u;
+    uint32_t factor = og_in_movie_nraw(st) ? quality_to_tenc_factor(q) : 15u;
+    if (factor != st->applied_tenc_factor) {
         nraw_og_backup_stock(st);
-
-        if (target_factor == 15u && target_fmt == Z52_NRAW_FMT_4K_16_9) {
-            write_tenc_factor(st->stock_tenc0_idx7, st->stock_tenc1_idx7);
-            restore_fx_mode_dims(st);
-            og_sync_data_tables(st, 0u);
-            set_nctg_hooks(st, 0u);
-            st->restore_count++;
-        } else {
-            if (target_factor == 15u) {
-                write_tenc_factor(st->stock_tenc0_idx7, st->stock_tenc1_idx7);
-            } else {
-                write_tenc_factor(target_factor, target_factor);
-            }
-            if (target_fmt == Z52_NRAW_FMT_4K_16_9) {
-                restore_fx_mode_dims(st);
-                og_sync_data_tables(st, 0u);
-                set_nctg_hooks(st, 0u);
-            } else {
-                uint32_t apply_w = 4032u, apply_h = 2268u;
-                format_to_dims(target_fmt, &apply_w, &apply_h);
-                write_fx_mode_dims((uint16_t)apply_w, (uint16_t)apply_h);
-                og_sync_data_tables(st, target_kind);
-                set_nctg_hooks(st, 1u);
-            }
-            st->apply_count++;
-        }
-
-        __asm__ volatile("dmb ishst" ::: "memory");
-        st->applied_tenc_factor = target_factor;
-        st->applied_format      = target_fmt;
+        write_tenc_factor(factor == 15u ? st->stock_tenc0_idx7 : factor,
+                          factor == 15u ? st->stock_tenc1_idx7 : factor);
+        st->applied_tenc_factor = factor;
     }
+    if (!og_in_movie_nraw(st) || !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW)) {
+        og_apply_format(st, Z52_NRAW_FMT_4K_16_9);
+        st->replan_mark = 0u;
+    } else if (st->force_apply && st->format_mode <= Z52_NRAW_FMT_6K_3_2_OG) {
+        og_apply_format(st, st->format_mode); /* QEMU only */
+    }
+    uint32_t w, h;
+    format_to_dims(st->applied_format, &w, &h);
+    update_bitrate_estimate(st, w, h, factor);
+}
+
+/* Only the second comparison decides the rebuild. Capture the decision
+ * before stock clobbers x1. Leave native differences and overrides intact. */
+void z52_og_compare_before(uint64_t *regs) {
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    if (st->magic != Z52_NRAW_OG_MAGIC) return;
+    uint32_t cpu = nraw_og_cpu_slot();
+    st->compare_format[cpu] = 0u;
+    uint64_t old = regs[0], next = regs[1];
+    if (!og_in_movie_nraw(st) || st->force_apply ||
+        !dram_ptr_ok(old, 0x390u) || !dram_ptr_ok(next, 0x390u) ||
+        rd32(old) != 1u || rd32(next) != 1u || rd32(old + 4u) || rd32(next + 4u) ||
+        rd32(old + 0x38Cu) != Z52_VIDEO_FILE_TYPE_NRAW ||
+        rd32(next + 0x38Cu) != Z52_VIDEO_FILE_TYPE_NRAW ||
+        rd32(old + 0x37Cu) != rd32(next + 0x37Cu) ||
+        rd32(old + 0x380u) != rd32(next + 0x380u)) return;
+    uint32_t size = rd32(next + 0x37Cu);
+    if (size != 4u && size != 6u) return;
+    uint32_t want = og_requested_format(st, next);
+    if (want == st->applied_format) {
+        st->replan_mark = 0u;
+        return;
+    }
+    /* The first native plan can precede patch activation. */
+    if ((want >= Z52_NRAW_FMT_6K_16_9) != (size == 6u) ||
+        (st->lv_applies && (st->applied_format >= Z52_NRAW_FMT_6K_16_9) != (size == 6u))) return;
+    st->compare_format[cpu] = (uint8_t)(want + 1u);
+}
+
+void z52_og_compare_after(uint64_t *regs) {
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    if (st->magic != Z52_NRAW_OG_MAGIC) return;
+    uint32_t cpu = nraw_og_cpu_slot();
+    uint8_t mark = st->compare_format[cpu];
+    st->compare_format[cpu] = 0u;
+    if (!mark || (regs[0] & 1u) || mark == st->replan_mark ||
+        !og_in_movie_nraw(st) || rd32(FW_OG_LV_MODE_VA) == 7u ||
+        rd32(FW_OG_LV_PHASE_VA) == 3u) return;
+    st->replan_mark = mark;
+    st->replan_requests++;
+    regs[0] = 1u;
+}
+
+/* The view pass precedes the sensor-plan latch. Both the change mask
+ * and the rectangle lookup must see the same requested aspect. */
+static uint32_t og_monitor_open(volatile const z52_nraw_opengate_state_t *st) {
+    uint32_t pending = st->pending_format;
+    uint32_t kind = fmt_to_og_kind(pending ? pending - 1u : st->format_mode);
+    return !st->og_sync_foreign && kind && kind == rd32(FW_OG_NRAW_SIZE_VA);
+}
+
+void z52_og_view_mask_before(uint64_t *regs) {
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    if (st->magic != Z52_NRAW_OG_MAGIC || !og_in_movie_nraw(st) ||
+        !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW)) return;
+    /* Native area override sets bit 3, shared by both window masks
+     * (0x5d and 0x6e). Keep it pending until output 0 actually refreshes. */
+    if (og_monitor_open(st) != st->window_og) regs[24] |= 8u;
+}
+
+void z52_og_window_before(uint64_t *regs) {
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    if (st->magic != Z52_NRAW_OG_MAGIC || (uint32_t)regs[0] != 0u ||
+        (uint32_t)regs[1] != 1u) return;
+    uint32_t open = og_in_movie_nraw(st) && z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW) &&
+                    og_monitor_open(st);
+    if (open) {
+        regs[1] = 0u;
+        st->window_fixes++;
+    }
+    st->window_og = open;
+}
+
+/* AVC sample entry only. Match all 24 bytes of C1.20's three FX proxy
+ * SPS variants, including copies in RAM. The MP4 stts supplies timing.
+ * Replace only the source of the avcC copy, never the encoder buffer. */
+void z52_og_proxy_sps_before(uint64_t *regs) {
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    uint64_t src = regs[1];
+    if ((uint32_t)regs[2] != 24u || !og_active_32_kind(st)) return;
+    if (src != FW_OG_SPS_30_VA && src != FW_OG_SPS_25_VA &&
+        src != FW_OG_SPS_24_VA && !dram_ptr_ok(src, 24u)) return;
+    static const uint8_t sar_27_32[24] = {
+        0x67,0x64,0x00,0x2a,0xac,0xd3,0x01,0xe0,0x08,0x9f,0x97,0xff,
+        0x00,0x1b,0x00,0x20,0x6e,0x02,0x02,0x02,0x0f,0x1c,0x31,0x96
+    };
+    if (rbe32(src) != 0x6764002au || rbe32(src+4) != 0xacd301e0u ||
+        rbe32(src+8) != 0x089f966eu || rbe32(src+12) != 0x02020280u) return;
+    uint32_t a = rbe32(src+16), b = rbe32(src+20);
+    if ((a == 0x0001f480u && (b == 0x00753042u || b == 0x005dc042u)) ||
+        (a == 0x0001f400u && b == 0x0061a842u)) {
+        regs[1] = (uint64_t)(uintptr_t)sar_27_32;
+        st->proxy_fixes++;
+    }
+}
+
+void z52_og_apply_before(uint64_t *regs) {
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    uint64_t ctx = regs[0];
+    if (!dram_ptr_ok(ctx, 0x390u)) return;
+    nraw_og_init_if_needed(st);
+    nraw_og_sync_from_persist(st);
+    if (st->force_apply) return;
+    uint32_t fmt = og_requested_format(st, ctx);
+    if (rd32(ctx) == 1u && rd32(ctx + 0x38Cu) == Z52_VIDEO_FILE_TYPE_NRAW &&
+        rd32(ctx + 0x37Cu) == 6u && fmt == Z52_NRAW_FMT_4K_16_9) st->plan_fallbacks++;
+    og_apply_format(st, fmt);
+    st->replan_mark = 0u;
+    st->lv_applies++;
 }
 
 /* ---- Native Video Menu callbacks ---- */
@@ -611,11 +766,15 @@ void z52_nraw_quality_menu_pick(uint32_t mode) {
     }
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
     nraw_og_init_if_needed(st);
+    nraw_og_sync_from_persist(st);
     st->quality_mode = mode;
     if (mode != Z52_NRAW_QUAL_NORMAL_15) {
         z52_gate_arm_from_menu();
     }
-    z52_persist_set_field(Z52_PERSIST_NRAW_TIER_SHIFT, Z52_PERSIST_NRAW_TIER_MASK, mode);
+    st->persist_loaded = 1u;
+    if (!z52_persist_try_set_field(Z52_PERSIST_NRAW_TIER_SHIFT, Z52_PERSIST_NRAW_TIER_MASK, mode)) {
+        st->persist_failures++;
+    }
     z52_nraw_opengate_tick();
 }
 
@@ -632,40 +791,23 @@ void z52_nraw_format_menu_pick(uint32_t mode) {
     }
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
     nraw_og_init_if_needed(st);
+    nraw_og_sync_from_persist(st);
+    st->restore_checked = 1u; /* Manual selection wins over deferred restore. */
     st->format_mode = mode;
     if (mode != Z52_NRAW_FMT_4K_16_9) {
         z52_gate_arm_from_menu();
     }
-    z52_persist_set_field(Z52_PERSIST_OPENGATE_SHIFT, Z52_PERSIST_OPENGATE_MASK, mode);
+    st->persist_loaded = 1u;
+    if (!z52_persist_try_set_field(Z52_PERSIST_OPENGATE_SHIFT, Z52_PERSIST_OPENGATE_MASK, mode)) {
+        st->persist_failures++;
+    }
     z52_nraw_opengate_tick();
 }
 
-/* ---- Native Video file type (0x111) & Frame size/frame rate (0x113) integration ---- */
-
-static uint32_t nraw_is_3_2(void) {
-    uint32_t f = z52_nraw_format_menu_get();
-    return (f == Z52_NRAW_FMT_4K_3_2_OG || f == Z52_NRAW_FMT_6K_3_2_OG) ? 1u : 0u;
-}
-
-static uint32_t nraw_is_6k(void) {
-    if (fw_prop_get(FW_PROP_NRAW_SIZE) == 6u) {
-        return 1u;
-    }
-    uint32_t f = z52_nraw_format_menu_get();
-    return (f == Z52_NRAW_FMT_6K_16_9 || f == Z52_NRAW_FMT_6K_3_2_OG) ? 1u : 0u;
-}
+/* ---- Native Frame size/frame rate (0x113) integration (z63patch-style unified list) ---- */
 
 static void store_nraw_label(const char *txt, uint32_t slot) {
     z52_menu_set_label(txt, slot);
-}
-
-static void bind_dyn_text_widget(void *w, uint32_t slot) {
-    if (!w) {
-        return;
-    }
-    fw_widget_clear_text(w);
-    fw_widget_init_dyn_text(w);
-    fw_widget_set_text_mode(w, 3u, slot);
 }
 
 static void show_and_enable_item(void *window, uint32_t item_id, uint32_t hide) {
@@ -681,111 +823,23 @@ static void show_and_enable_item(void *window, uint32_t item_id, uint32_t hide) 
     }
 }
 
-uint64_t z52_vft_entry(void *window) {
-    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
-    nraw_og_init_if_needed(st);
-    nraw_og_sync_from_persist(st);
-    st->vft_entry_cnt++;
-
-    /* Keep 0x2FE1 tone mode prop (0x04000F4D) synced with N-RAW tone mode (0x04000F4C) */
-    uint32_t tone = fw_prop_get(FW_PROP_NRAW_TONE_MODE);
-    st->cached_nraw_tone = tone;
-    fw_prop_set(FW_PROP_NRAW_TONE_MODE + 1u, tone);
-
-    store_nraw_label("N-RAW 12-bit 3:2 (NEV)", Z52_SLOT_VFT_NRAW_3_2);
-
-    uint64_t ret = fw_vft_entry(window);
-
-    /* Unhide & enable row 1 (0x2FE1 -> "N-RAW 12-bit 3:2 (NEV)") and invalidate row_w text cache */
-    show_and_enable_item(window, 0x2FE1u, 0u);
-    void *rw_32 = fw_widget_find(0x2FE1u, (uint8_t *)window + 0x18);
-    if (rw_32) {
-        fw_text_bind(rw_32, Z52_SLOT_VFT_NRAW_3_2);
-    }
-
-    if (fw_prop_get(FW_PROP_VIDEO_FILE_TYPE) == Z52_VIDEO_FILE_TYPE_NRAW && nraw_is_3_2()) {
-        fw_set_mark(window, 0x2FE0u, 0u);
-        if (fw_entry_guard() != 1u) {
-            fw_set_cursor(window, 0x2FE1u);
-        }
-        fw_set_mark(window, 0x2FE1u, 1u);
-    }
-    return ret;
-}
-
-uint64_t z52_vft_refresh(void *window) {
-    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
-    nraw_og_init_if_needed(st);
-
-    uint32_t t0 = fw_prop_get(FW_PROP_NRAW_TONE_MODE);
-    uint32_t t1 = fw_prop_get(FW_PROP_NRAW_TONE_MODE + 1u);
-    if (t1 != st->cached_nraw_tone) {
-        fw_prop_set(FW_PROP_NRAW_TONE_MODE, t1);
-        st->cached_nraw_tone = t1;
-    } else if (t0 != st->cached_nraw_tone) {
-        fw_prop_set(FW_PROP_NRAW_TONE_MODE + 1u, t0);
-        st->cached_nraw_tone = t0;
-    }
-    store_nraw_label("N-RAW 12-bit 3:2 (NEV)", Z52_SLOT_VFT_NRAW_3_2);
-    return fw_vft_refresh(window);
-}
-
-void z52_vft_pick_nraw_16_9(void *nav) {
-    uint32_t is_6k = (fw_prop_get(FW_PROP_NRAW_SIZE) == 6u) ? 1u : 0u;
-    uint32_t next_fmt = is_6k ? Z52_NRAW_FMT_6K_16_9 : Z52_NRAW_FMT_4K_16_9;
-    fw_vft_ok(nav);
-    z52_nraw_format_menu_pick(next_fmt);
-}
-
-void z52_vft_pick_nraw_3_2(void *nav) {
-    /* If currently on DX 4K (size == 5), move stock N-RAW size to FX 4K (size == 4) */
-    uint32_t sz = fw_prop_get(FW_PROP_NRAW_SIZE);
-    if (sz != 6u && sz != 4u) {
-        fw_prop_set(FW_PROP_NRAW_SIZE, 4u);
-        sz = 4u;
-    }
-    uint32_t next_fmt = (sz == 6u) ? Z52_NRAW_FMT_6K_3_2_OG : Z52_NRAW_FMT_4K_3_2_OG;
-
-    /* Pre-set format_mode & arm BEFORE fw_vft_ok so any immediate re-plan during OK sees 3:2 */
-    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
-    nraw_og_init_if_needed(st);
-    st->format_mode = next_fmt;
-    z52_gate_arm_from_menu();
-    __asm__ volatile("dmb ishst" ::: "memory");
-
-    if (nav) {
-        struct z52_nav *n = (struct z52_nav *)nav;
-        if (n->window) {
-            uint64_t w = (uint64_t)(uintptr_t)n->window;
-            uint16_t saved_cur = rd16(w + 0x32ULL);
-            uint16_t saved_top = rd16(w + 0x58ULL);
-            wr16(w + 0x32ULL, 0u);
-            wr16(w + 0x58ULL, 0u);
-            fw_vft_ok(nav);
-            wr16(w + 0x32ULL, saved_cur);
-            wr16(w + 0x58ULL, saved_top);
-        }
-    }
-    z52_nraw_format_menu_pick(next_fmt);
-}
-
-static const char *const k_fsfr_labels_16_9[6] = {
+static const char *const k_fsfr_labels[9] = {
+    "[FX 3:2] 6048x4032;  30p",
+    "[FX 3:2] 6048x4032;  25p",
+    "[FX 3:2] 6048x4032;  24p",
     "[FX] 6048x3402;  30p",
     "[FX] 6048x3402;  25p",
     "[FX] 6048x3402;  24p",
-    "[FX] 4032x2268;  30p",
-    "[FX] 4032x2268;  25p",
-    "[FX] 4032x2268;  24p",
+    "[FX 3:2] 4032x2688;  30p",
+    "[FX 3:2] 4032x2688;  25p",
+    "[FX 3:2] 4032x2688;  24p",
 };
 
-static const char *const k_fsfr_labels_3_2[6] = {
-    "[FX] 6048x4032;  30p",
-    "[FX] 6048x4032;  25p",
-    "[FX] 6048x4032;  24p",
-    "[FX] 4032x2688;  30p",
-    "[FX] 4032x2688;  25p",
-    "[FX] 4032x2688;  24p",
-};
+static uint32_t fsfr_slot_for_idx(uint32_t i) {
+    if (i < 3u) return Z52_SLOT_FSFR_32_BASE + i;
+    if (i < 6u) return Z52_SLOT_FSFR_6K_BASE + (i - 3u);
+    return Z52_SLOT_FSFR_32_BASE + (i - 3u);
+}
 
 uint64_t z52_fsfr_entry(void *window) {
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
@@ -793,17 +847,10 @@ uint64_t z52_fsfr_entry(void *window) {
     nraw_og_sync_from_persist(st);
     st->fsfr_entry_cnt++;
 
-    uint32_t vft   = fw_prop_get(FW_PROP_VIDEO_FILE_TYPE);
-    uint32_t is_32 = nraw_is_3_2();
-    uint32_t is_6k = nraw_is_6k();
-
+    uint32_t vft = fw_prop_get(FW_PROP_VIDEO_FILE_TYPE);
     if (vft == Z52_VIDEO_FILE_TYPE_NRAW) {
-        const char *const *lbls = is_32 ? k_fsfr_labels_3_2 : k_fsfr_labels_16_9;
-        for (uint32_t i = 0u; i < 6u; i++) {
-            store_nraw_label(lbls[i], Z52_SLOT_FSFR_BASE + i);
-        }
-        if (is_32) {
-            store_nraw_label("N-RAW 12-bit 3:2 (NEV)", Z52_SLOT_VFT_NRAW_3_2);
+        for (uint32_t i = 0u; i < 9u; i++) {
+            store_nraw_label(k_fsfr_labels[i], fsfr_slot_for_idx(i));
         }
     }
 
@@ -812,38 +859,42 @@ uint64_t z52_fsfr_entry(void *window) {
         return ret;
     }
 
-    static const uint32_t k_fsfr_items[6] = {
-        0x305Eu, 0x305Fu, 0x3060u, 0x3063u, 0x3064u, 0x3065u,
+    /* Unhide & bind the 9 custom-labeled FX rows:
+     *   0x2FEE..0x2FF0 (6K 3:2 OpenGate), 0x305E..0x3060 (6K 16:9), 0x2FF5..0x2FF7 (4K 3:2 OpenGate).
+     *   Stock 4K 16:9 (0x3063..0x3065) and DX 4K (0x3066..0x306C) remain natively visible. */
+    static const uint32_t k_fsfr_items[9] = {
+        0x2FEEu, 0x2FEFu, 0x2FF0u,
+        0x305Eu, 0x305Fu, 0x3060u,
+        0x2FF5u, 0x2FF6u, 0x2FF7u,
     };
-    for (uint32_t i = 0u; i < 6u; i++) {
+    for (uint32_t i = 0u; i < 9u; i++) {
         show_and_enable_item(window, k_fsfr_items[i], 0u);
         void *rw = fw_widget_find(k_fsfr_items[i], (uint8_t *)window + 0x18);
         if (rw) {
-            fw_text_bind(rw, Z52_SLOT_FSFR_BASE + i);
+            fw_text_bind(rw, fsfr_slot_for_idx(i));
         }
     }
 
-    if (is_32) {
-        bind_dyn_text_widget(
-            fw_widget_find(FW_MENU_SUBTITLE_WIDGET, (uint8_t *)window + 0x18),
-            Z52_SLOT_VFT_NRAW_3_2
-        );
-        show_and_enable_item(window, 0x306Au, 1u);
-        show_and_enable_item(window, 0x306Bu, 1u);
-        show_and_enable_item(window, 0x306Cu, 1u);
-    }
-
-    /* Stock fw_fsfr_entry now places cursor/mark on 6K (0x305E..0x3060) natively when 0x05000F4E==6;
-     * still handle DX fallback cleanly when in 3:2 mode. */
-    uint64_t w = (uint64_t)(uintptr_t)window;
-    uint32_t cur_row = (uint32_t)rd16(w + 0x32ULL) + (uint32_t)rd16(w + 0x58ULL);
-    if (is_32 && cur_row >= 99u && cur_row <= 101u) {
-        uint32_t fps_idx = cur_row - 99u;
-        uint32_t tgt = is_6k ? (0x305Eu + fps_idx) : (0x3063u + fps_idx);
-        if (fw_entry_guard() != 1u) {
-            fw_set_cursor(window, tgt);
+    /* When an [FX 3:2] OpenGate format is active, move the stock checkmark & cursor
+     * from the 16:9 twin row onto the matching [FX 3:2] twin row (matches z63patch ENT). */
+    uint32_t fmt  = z52_nraw_format_menu_get();
+    uint32_t sz   = fw_prop_get(FW_PROP_NRAW_SIZE);
+    uint32_t rate = fw_prop_get(FW_PROP_NRAW_RATE);
+    if (rate >= 6u && rate <= 8u) {
+        uint32_t ridx = rate - 6u; /* 0=30p, 1=25p, 2=24p */
+        if (sz == 6u && fmt == Z52_NRAW_FMT_6K_3_2_OG) {
+            fw_set_mark(window, 0x305Eu + ridx, 0u);
+            if (fw_entry_guard() != 1u) {
+                fw_set_cursor(window, 0x2FEEu + ridx);
+            }
+            fw_set_mark(window, 0x2FEEu + ridx, 1u);
+        } else if (sz == 4u && fmt == Z52_NRAW_FMT_4K_3_2_OG) {
+            fw_set_mark(window, 0x3063u + ridx, 0u);
+            if (fw_entry_guard() != 1u) {
+                fw_set_cursor(window, 0x2FF5u + ridx);
+            }
+            fw_set_mark(window, 0x2FF5u + ridx, 1u);
         }
-        fw_set_mark(window, tgt, 1u);
     }
     return ret;
 }
@@ -858,22 +909,28 @@ void z52_fsfr_pick_nraw(void *nav) {
     }
     uint64_t w = (uint64_t)(uintptr_t)n->window;
     uint32_t row = (uint32_t)rd16(w + 0x32ULL) + (uint32_t)rd16(w + 0x58ULL);
-    uint32_t is_32 = nraw_is_3_2();
 
-    if (row >= 75u && row <= 77u) {
-        /* Native 6K FX 30p/25p/24p: stock fw_fsfr_ok table 0x429F6750 natively sets
-         * 0x05000F4E = 6 (6K) & 0x05000F50 = 6/7/8 (30p/25p/24p)! Do NOT redirect to 4K! */
-        z52_nraw_format_menu_pick(is_32 ? Z52_NRAW_FMT_6K_3_2_OG : Z52_NRAW_FMT_6K_16_9);
-        fw_fsfr_ok(nav);
-        z52_nraw_opengate_tick();
-    } else if (row >= 87u && row <= 89u) {
-        /* Native 4K FX 30p/25p/24p: stock fw_fsfr_ok sets 0x05000F4E = 4 */
-        z52_nraw_format_menu_pick(is_32 ? Z52_NRAW_FMT_4K_3_2_OG : Z52_NRAW_FMT_4K_16_9);
-        fw_fsfr_ok(nav);
-        z52_nraw_opengate_tick();
+    uint32_t next_fmt = Z52_NRAW_FMT_4K_16_9;
+    if (row >= 70u && row <= 72u) {
+        next_fmt = Z52_NRAW_FMT_6K_3_2_OG;  /* [FX 3:2] 6048x4032; 30/25/24p (size=6) */
+    } else if (row >= 75u && row <= 77u) {
+        next_fmt = Z52_NRAW_FMT_6K_16_9;    /* [FX]     6048x3402; 30/25/24p (size=6) */
+    } else if (row >= 82u && row <= 84u) {
+        next_fmt = Z52_NRAW_FMT_4K_3_2_OG;  /* [FX 3:2] 4032x2688; 30/25/24p (size=4) */
     } else {
-        fw_fsfr_ok(nav);
+        next_fmt = Z52_NRAW_FMT_4K_16_9;    /* [FX] 4K 16:9 (87..89) or [DX] 4K (95..101) */
     }
+
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    nraw_og_init_if_needed(st);
+    nraw_og_sync_from_persist(st);
+    if (next_fmt != Z52_NRAW_FMT_4K_16_9) z52_gate_arm_from_menu();
+    st->pending_format = next_fmt + 1u;
+    __asm__ volatile("dmb ish" ::: "memory");
+    fw_fsfr_ok(nav);
+    st->format_mode = next_fmt;
+    st->pending_format = 0u;
+    z52_nraw_format_menu_pick(next_fmt);
 }
 
 /* ---- Hook 1: Movie plan-type chooser (0x4103BB48: b 0x4103E540) ---- */
@@ -913,10 +970,9 @@ void z52_og_plan_type_mov_after(uint64_t *regs) {
     if (fmt != Z52_NRAW_FMT_6K_16_9 && fmt != Z52_NRAW_FMT_6K_3_2_OG) {
         return;
     }
-    if ((uint32_t)regs[0] == 3u &&
-        rd32(ctx + 0x38CULL) == Z52_VIDEO_FILE_TYPE_NRAW &&
-        rd32(ctx + 0x37CULL) == 6u) {
-        regs[0] = (rd8(ctx + 0x0CULL) == 0u) ? 6ULL : 9ULL;
+    uint32_t plan = og_6k_plan(ctx);
+    if ((uint32_t)regs[0] == 3u && plan) {
+        regs[0] = plan;
         st->plan_type_fixes++;
         st->hook_hits++;
     }
@@ -951,8 +1007,7 @@ void z52_og_plan_before(uint64_t *regs) {
     if (st->magic != Z52_NRAW_OG_MAGIC) {
         return;
     }
-    /* Capture x2 (spec) whenever OpenGate is active OR tables are currently swapped (so Photo plan restores) */
-    if (st->og_tables_swapped != 0u || og_active_32_kind(st) != 0u) {
+    if (og_active_32_kind(st) != 0u) {
         st->saved_plan_spec[nraw_og_cpu_slot()] = regs[2];
         __asm__ volatile("dmb ishst" ::: "memory");
     }
@@ -970,22 +1025,10 @@ void z52_og_plan_after(uint64_t *regs) {
     uint32_t kind = og_active_32_kind(st);
     uint32_t path = og_plan_path(spec);
 
-    if (kind == 0u) {
-        /* Photo plan or non-3:2 mode: restore tables immediately if still swapped */
-        if (path == 0u && st->og_tables_swapped != 0u) {
-            og_sync_data_tables(st, 0u);
-        }
+    /* Only the applier owns shared geometry. A late query must not swap it back. */
+    if (!kind || st->og_synced_kind != kind || st->og_sync_foreign ||
+        (path != kind && !st->force_apply)) {
         return;
-    }
-
-    /* If spec was captured and does not match the latched 6K/4K path, leave stock alone */
-    if (spec != 0ULL && path != kind && st->force_apply == 0u) {
-        return;
-    }
-
-    /* Keep static .data tables synchronized with active 3:2 kind before patching record */
-    if (st->og_synced_kind != kind) {
-        og_sync_data_tables(st, kind);
     }
 
     uint64_t rec = regs[0];
@@ -1230,8 +1273,8 @@ void z52_og_budget_before(uint64_t *regs) {
  *   When w0 == 4, 0x4107C468 fills a 0x400-byte NRAW box at [x3+0x18] (size [x3+0x20]).
  *   Walks NRAW -> NRFM(12) -> NRFH -> NRMT tags:
  *     0x01100101 (coded rows: 3410 -> 4040 / 2276 -> 2692)
- *     0x0190000B (ratio: 4K 4 -> 6; 6K already 6)
- *     0x02000001 (IFD tag 0x45: active rows 3402 -> 4032 / 2268 -> 2688, 4K ratio 4 -> 6)
+ *     0x0190000B (margins [L,R,T,B]: 4K [4,4,4,4] -> [4,4,2,2]; 6K already [6,6,4,4])
+ *     0x02000001 (IFD tag 0x45 (x,y,w,h): 6K active rows 3402 -> 4032; 4K y 4 -> 2, active rows 2268 -> 2688)
  */
 #define OG_FOURCC(a, b, c, d) \
     (((uint32_t)(a) << 24) | ((uint32_t)(b) << 16) | ((uint32_t)(c) << 8) | (uint32_t)(d))
@@ -1277,7 +1320,11 @@ static uint32_t og_nraw_header_fix(uint64_t buf, uint32_t kind) {
     if (!dram_ptr_ok(buf, 0x400ULL)) {
         return 0u;
     }
-    if (rbe32(buf) != 0x400u || rbe32(buf + 4ULL) != OG_FOURCC('N', 'R', 'A', 'W')) {
+    /* The box spans the header plus the JPEG XS payload. Only the first
+     * 1024 bytes are in this buffer, irrespective of the declared size. */
+    uint32_t total = rbe32(buf);
+    if (total < 0x400u || total > FW_OG_RING_SLOT_BYTES ||
+        rbe32(buf + 4ULL) != OG_FOURCC('N', 'R', 'A', 'W')) {
         return 0u;
     }
     if (rbe32(buf + 8ULL) != 12u || rbe32(buf + 12ULL) != OG_FOURCC('N', 'R', 'F', 'M')) {
@@ -1355,9 +1402,9 @@ static uint32_t og_nraw_header_fix(uint64_t buf, uint32_t kind) {
     wr8(rows + 3ULL, (uint8_t)(open_coded >> 8));
     wr8(rows + 4ULL, (uint8_t)(open_coded & 0xFFu));
     if (kind == 4u) {
-        wr8(ratio + 1ULL, 6u);
-        wr8(ratio + 2ULL, 6u);
-        wle16_u(ifd, 6u);
+        wr8(ratio + 3ULL, 2u);
+        wr8(ratio + 4ULL, 2u);
+        wle16_u(ifd + 2ULL, 2u);
     }
     wle16_u(ifd + 6ULL, open_active);
     return kind;
@@ -1398,12 +1445,12 @@ void z52_og_nraw_header_after(uint64_t *regs) {
     }
 }
 
-/* ---- Hook 9: N-RAW rate-row lookup/copy (4 BL callers -> 0x40D218C0) ---- */
+/* ---- Hook 9: N-RAW high/normal rate-row copies ---- */
 static uint64_t scale_rate_bps(
     uint64_t stock_bps,
     uint32_t stock_w, uint32_t stock_h,
     uint32_t new_w, uint32_t new_h,
-    uint32_t tenc_factor) {
+    uint32_t stock_factor, uint32_t tenc_factor) {
     if (stock_bps == 0ULL) {
         return 0ULL;
     }
@@ -1413,63 +1460,52 @@ static uint64_t scale_rate_bps(
         return stock_bps;
     }
     uint64_t kbps = stock_bps / 1000ULL;
-    uint64_t denom = stock_px * 15ULL;
+    uint64_t denom = stock_px * stock_factor;
     uint64_t scaled_kbps = (kbps * new_px * (uint64_t)tenc_factor + (denom >> 1u)) / denom;
     return scaled_kbps * 1000ULL;
 }
 
 void z52_nraw_rate_row_before(uint64_t *regs) {
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
-    if (st->magic != Z52_NRAW_OG_MAGIC) {
-        return;
-    }
-    uint32_t fmt = og_effective_format(st);
-    if (fmt == Z52_NRAW_FMT_4K_16_9 && st->applied_tenc_factor == 15u) {
-        return;
-    }
-    st->saved_rate_row_ptr[nraw_og_cpu_slot()] = regs[1];
+    if (st->magic != Z52_NRAW_OG_MAGIC) return;
+    uint32_t cpu = nraw_og_cpu_slot();
+    st->saved_rate_row_ptr[cpu] = 0ULL;
+    if (!og_in_movie_nraw(st) || !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW) ||
+        !dram_ptr_ok(regs[0], 16u)) return;
+    /* The native indexer selects High (0) or Normal (1) at request +12. */
+    uint32_t normal = rd32(regs[0] + 12u);
+    if (normal > 1u) return;
+    st->rate_normal[cpu] = (uint8_t)normal;
+    st->saved_rate_row_ptr[cpu] = regs[1];
     __asm__ volatile("dmb ishst" ::: "memory");
 }
 
 void z52_nraw_rate_row_after(uint64_t *regs) {
     (void)regs;
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
-    if (st->magic != Z52_NRAW_OG_MAGIC) {
-        return;
-    }
-    uint32_t fmt = og_effective_format(st);
-    uint32_t fac = st->applied_tenc_factor;
-    if (fmt == Z52_NRAW_FMT_4K_16_9 && fac == 15u) {
-        return;
-    }
-    uint32_t cpu    = nraw_og_cpu_slot();
+    if (st->magic != Z52_NRAW_OG_MAGIC) return;
+    uint32_t cpu = nraw_og_cpu_slot();
     uint64_t row_va = st->saved_rate_row_ptr[cpu];
     st->saved_rate_row_ptr[cpu] = 0ULL;
-    if (!dram_ptr_ok(row_va, sizeof(z52_nraw_rate_row_t)) || (row_va & 3ULL) != 0ULL) {
-        return;
-    }
+    if (!dram_ptr_ok(row_va, sizeof(z52_nraw_rate_row_t)) || (row_va & 7u) ||
+        !og_in_movie_nraw(st) || !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW)) return;
 
     volatile z52_nraw_rate_row_t *row = (volatile z52_nraw_rate_row_t *)(uintptr_t)row_va;
-    if (row->flags != 1u) {
-        return;
-    }
-    uint16_t stock_w = row->width;
-    uint16_t stock_h = row->height;
-    if (stock_w == 4040u && stock_h == 2276u) {
-        uint16_t new_w = 4040u, new_h = 2276u;
-        format_to_coded_dims(fmt, &new_w, &new_h);
-        row->width           = new_w;
-        row->height          = new_h;
-        row->bits_per_second = scale_rate_bps(row->bits_per_second, 4040u, 2276u, new_w, new_h, fac);
-        st->hook_hits++;
-    } else if (stock_w == 6060u && stock_h == 3410u) {
-        uint16_t new_w = 6060u;
-        uint16_t new_h = (fmt == Z52_NRAW_FMT_6K_3_2_OG) ? 4040u : 3410u;
-        row->width           = new_w;
-        row->height          = new_h;
-        row->bits_per_second = scale_rate_bps(row->bits_per_second, 6060u, 3410u, new_w, new_h, fac);
-        st->hook_hits++;
-    }
+    uint32_t fmt = og_effective_format(st);
+    uint16_t w, h;
+    format_to_coded_dims(fmt, &w, &h);
+    uint16_t stock_h = w == 6060u ? 3410u : 2276u;
+    if (row->flags != 1u || row->width != w || row->height != stock_h ||
+        !row->bits_per_second) return;
+    /* Only Normal uses the adjustable factor. High is capped for 6K OG. */
+    uint32_t normal = st->rate_normal[cpu];
+    uint32_t stock = normal ? 15u : 30u;
+    uint32_t fac = normal ? st->applied_tenc_factor :
+                   (fmt == Z52_NRAW_FMT_6K_3_2_OG ? 25u : 30u);
+    if (h == stock_h && fac == stock) return;
+    row->height = h;
+    row->bits_per_second = scale_rate_bps(row->bits_per_second, w, stock_h, w, h, stock, fac);
+    st->hook_hits++;
 }
 
 /* ---- Hook 10-12: Geometry leaves (0x4103E994, 0x4103E934, 0x4103E8C0) ---- */
@@ -1477,11 +1513,12 @@ void z52_nraw_rate_row_after(uint64_t *regs) {
  * Disassembly-verified Z5 II C1.20 FX N-RAW leaf predicate:
  *   [in + 0x00] == 0, [in + 0x14] == 1, [in + 0x24] in 3..4, [in + 0x04] == 2 (FX movie area!)
  */
-static inline uint32_t og_z52_leaf_nraw_fx(uint64_t in_va) {
+static inline uint32_t og_z52_leaf_nraw_fx(uint64_t in_va, uint32_t fmt) {
     if (!dram_ptr_ok(in_va, 0x28ULL)) {
         return 0u;
     }
-    return (rd8(in_va) == 0u &&
+    uint32_t size = fmt == Z52_NRAW_FMT_4K_3_2_OG ? 4u : 6u;
+    return (rd8(in_va) == 0u && rd32(in_va + 0x20u) == size &&
             rd32(in_va + 0x14ULL) == 1u &&
             (rd32(in_va + 0x24ULL) - 3u) <= 1u &&
             rd32(in_va + 0x04ULL) == 2u) ? 1u : 0u;
@@ -1514,11 +1551,8 @@ void z52_og_active_geom_after(uint64_t *regs) {
     if (fmt == Z52_NRAW_FMT_4K_16_9 || !dram_ptr_ok(out_va, 4ULL) || (out_va & 1ULL) != 0ULL) {
         return;
     }
-    if (st->force_apply == 0u && in_va != 0ULL && (!og_apart(in_va, out_va) || !og_z52_leaf_nraw_fx(in_va))) {
-        /* Still allow 6048x3402 -> 6048x4032 fallback when area==2 in 6K 3:2 */
-        if (!(fmt == Z52_NRAW_FMT_6K_3_2_OG && rd16(out_va) == 6048u && rd16(out_va + 2ULL) == 3402u)) {
-            return;
-        }
+    if (!st->force_apply && (!og_apart(in_va, out_va) || !og_z52_leaf_nraw_fx(in_va, fmt))) {
+        return;
     }
 
     uint16_t cur_w = rd16(out_va);
@@ -1575,7 +1609,7 @@ void z52_og_coded_geom_after(uint64_t *regs) {
     if (fmt == Z52_NRAW_FMT_4K_16_9 || !dram_ptr_ok(out_va, 4ULL) || (out_va & 1ULL) != 0ULL) {
         return;
     }
-    if (st->force_apply == 0u && in_va != 0ULL && (!og_apart(in_va, out_va) || !og_z52_leaf_nraw_fx(in_va))) {
+    if (!st->force_apply && (!og_apart(in_va, out_va) || !og_z52_leaf_nraw_fx(in_va, fmt))) {
         return;
     }
 
@@ -1620,11 +1654,8 @@ void z52_og_reduced_geom_after(uint64_t *regs) {
     if (fmt == Z52_NRAW_FMT_4K_16_9 || !dram_ptr_ok(out_va, 4ULL) || (out_va & 1ULL) != 0ULL) {
         return;
     }
-    if (st->force_apply == 0u && in_va != 0ULL && (!og_apart(in_va, out_va) || !og_z52_leaf_nraw_fx(in_va))) {
-        /* Fallback table 0x0A02BB28F8 area 2 (6064x3432 -> 6064x4040) when 3:2 active */
-        if (!(fmt_to_og_kind(fmt) != 0u && rd16(out_va) == 6064u && rd16(out_va + 2ULL) == 3432u)) {
-            return;
-        }
+    if (!st->force_apply && (!og_apart(in_va, out_va) || !og_z52_leaf_nraw_fx(in_va, fmt))) {
+        return;
     }
 
     /* Guarantee sensor readout >= active geometry so (sensor - active) >> 1 never underflows */

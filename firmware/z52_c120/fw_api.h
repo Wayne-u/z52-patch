@@ -93,8 +93,8 @@
 #define FW_DISP_VA_HDR_VA         0x0A02F8E15CULL
 #define FW_DISP_LV_SUBMIT_SITE       0x402D5C28ULL   /* bl 0x402D9094 (VSYNC ISR display submit) */
 #define FW_DISP_LV_SUBMIT_FN         0x402D9094ULL
-#define FW_DISP_LV_TASK_SUBMIT_SITE  0x402D59D4ULL   /* bl 0x402D5AC0 (normal task display submit) */
-#define FW_DISP_LV_TASK_SUBMIT_FN    0x402D5AC0ULL
+#define FW_DISP_LV_TASK_SUBMIT_SITE  0x402BF514ULL   /* b 0x402D5978 (unlocked display submit BEFORE 0x402D5A14) */
+#define FW_DISP_LV_TASK_SUBMIT_FN    0x402D5978ULL
 #define FW_SHOOT_MODE_VA          0x0A03EB4A24ULL /* item 0x0003 (u32): 0=Photo, 1=Video */
 #define FW_PROP_VIEW_ASSIST_G14   0x040018C6u     /* Custom Setting g14 View Assist */
 
@@ -249,7 +249,14 @@ extern void     fw_og_active_geom(void);
 extern void     fw_og_coded_geom(void);
 extern void     fw_og_reduced_geom(void);
 extern void     fw_og_plan(void);
-extern void     fw_og_plan_type_mov(void);
+extern void     fw_lv_compare(void);
+extern void     fw_lv_apply(void);
+extern void     fw_lv_window(void);
+extern uint32_t fw_og_plan_type_mov(uint64_t ctx);
+extern void     fw_lv_mask_join(void);
+extern void     fw_avcc_copy(void);
+extern void     fw_settings_save(void);
+extern uint32_t fw_prop_set_batch(const uint32_t *keys, const uint32_t *values, uint32_t count);
 extern void     fw_og_dims(void);
 extern void     fw_memcpy(void);
 extern void     fw_og_size_6k_target(void);

@@ -3,6 +3,11 @@
 
 #include <stdint.h>
 
+/* Stock AVC proxy SPS, 24 bytes each, ordered by rate code 6/7/8. */
+#define FW_OG_SPS_30_VA 0x428D11F8ULL
+#define FW_OG_SPS_25_VA 0x428D1214ULL
+#define FW_OG_SPS_24_VA 0x428D122CULL
+
 /*
  * Layer 1: Disassembly-verified Nikon Z5 II (C1.20) OpenGate 6K/4K 3:2
  * firmware target addresses, table VAs, and hardware constants.
@@ -16,9 +21,22 @@
 
 /* ---- Settings & N-RAW state words (.data / RAM, resolved via 0x40FE9B64) ---- */
 #define FW_OG_SHOOT_MODE_VA         0x0A03EB4A24ULL  /* key 0x00000003: 0=Photo, 1=Video */
+/* LiveView comparison early exits at 0x40F55CF8..0x40F55D00. */
+#define FW_OG_LV_MODE_VA            0x0A03D1B184ULL
+#define FW_OG_LV_PHASE_VA           0x0A03D1B198ULL
 #define FW_OG_VIDEO_FILE_TYPE_VA    0x0A03EA2360ULL  /* key 0x06000F06: 6=N-RAW */
 #define FW_OG_NRAW_SIZE_VA          0x0A03EA2590ULL  /* key 0x05000F4E: 4=4K FX, 5=4K DX, 6=6K FX */
 #define FW_OG_NRAW_RATE_VA          0x0A03EA2598ULL  /* key 0x05000F50: 4=60p,5=50p,6=30p,7=25p,8=24p */
+
+/* Settings group 0x10, constructed by 0x40FEB1BC and 0x40FEB2B0. */
+#define FW_OG_SETTINGS_BASE       0x0A03E9C3E0ULL
+#define FW_OG_SETTINGS_LEN        0x18638u
+#define FW_OG_SETTINGS_TABLE      0x0A02961038ULL
+#define FW_OG_SETTINGS_COUNT      154u
+#define FW_OG_BANK_FIRST          25u
+#define FW_OG_BANK_BASE           0x0A03EA2348ULL
+#define FW_OG_BANK_COUNT          6u
+#define FW_OG_BANK_BYTES          0x2C0u
 #define FW_OG_GLOBAL_RATE_ROW_VA    0x0A0331F188ULL  /* 24B global N-RAW rate row (caller 0x40D24468) */
 
 #define FW_PROP_NRAW_SIZE           0x05000F4Eu

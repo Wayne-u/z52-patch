@@ -29,7 +29,7 @@
  * Word 2 (0x0F20) 13-bit payload allocation:
  *   bits  0.. 3 : Photo 3D LUT slot    (0=OFF, 1..8=Slot 1..8)
  *   bits  4.. 7 : Video Log LUT slot   (0=OFF, 1=Rec.709, 2..8=Slot 2..8)
- *   bits  8..12 : Reserved (5 bits)
+ *   bits  8..12 : N-RAW restore (format, rate index, valid)
  */
 
 #define Z52_PERSIST_MAGIC_MASK  0xE000u
@@ -54,6 +54,8 @@
 #define Z52_PERSIST2_PHOTO_LUT_MASK  0xFu
 #define Z52_PERSIST2_LOG_LUT_SHIFT   4u
 #define Z52_PERSIST2_LOG_LUT_MASK    0xFu
+#define Z52_PERSIST2_NRAW_SHIFT      8u
+#define Z52_PERSIST2_NRAW_MASK       0x1Fu
 
 /* Shared CRC-8 and word encode/decode helpers (inline so Word 2 needs no loader reflash) */
 static inline uint32_t z52_persist_crc8_16(uint32_t payload) {
@@ -101,6 +103,29 @@ uint32_t z52_persist_get_field(uint32_t shift, uint32_t mask, uint32_t default_v
 
 /* Atomically update a bit-field (preserving stock bits 0..7 and all other fields) and flush to SNOR. */
 void     z52_persist_set_field(uint32_t shift, uint32_t mask, uint32_t val);
+
+/* Patch-side bounded update for menu callbacks. A strong CAS may retry
+ * STXR indefinitely inside one attempt. Weak CAS lets the caller fall
+ * back to RAM-only settings when the exclusive store cannot complete. */
+static inline int z52_persist_try_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
+    uint32_t *slot = (uint32_t *)(uintptr_t)FW_PERSIST_WORD_VA;
+    uint32_t old = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    for (unsigned tries = 0; tries < 8; ++tries) {
+        uint16_t payload = Z52_PERSIST_MAGIC_VAL;
+        z52_persist_decode_word(old, &payload);
+        payload = (uint16_t)((payload & ~(mask << shift)) | ((val & mask) << shift));
+        payload = (uint16_t)((payload & ~Z52_PERSIST_MAGIC_MASK) | Z52_PERSIST_MAGIC_VAL);
+        uint32_t next = z52_persist_encode_word(old, payload);
+        if (next == old) return 1;
+        if (__atomic_compare_exchange_n(slot, &old, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            (void)z52_persist_read_raw((uint16_t *)0);
+            z52_core_ram()->persist.save_count++;
+            fw_save_settings();
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /* ---- Word 2 (0x0F20) API (static inline: works in both static builds and WL.PATCH without reflash) ---- */
 

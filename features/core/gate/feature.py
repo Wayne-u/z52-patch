@@ -19,7 +19,7 @@ class GateFeature(Feature):
         ROOT / "runtime" / "z52_lv_pipe.c",
         ROOT / "runtime" / "z52_fwver.c",
     )
-    ram_bytes = 33024  # z52_lv_pipe_cache_t (256 B guard + 32 KB L1D fast LUT cache)
+    ram_bytes = 1280  # z52_lv_pipe_cache_t (64 B hdr + 384 B guard[8] + 768 B NEON FC LUT + 64 B pad)
 
     def generate_headers(self, ctx: BuildContext) -> None:
         n_feats = len(ctx.enabled_features)
@@ -40,7 +40,7 @@ class GateFeature(Feature):
 
     def hooks(self) -> list[HookSpec]:
         call_lv, orig_lv = FW_HOOKS["lv_disp_submit"]
-        call_task, orig_task = FW_HOOKS["lv_disp_task_submit"]
+        call_task, orig_task, kind_task = FW_HOOKS["lv_disp_task_submit"]
         return [
             HookSpec(
                 target_va=call_task,
@@ -48,7 +48,8 @@ class GateFeature(Feature):
                 fn="z52_lv_pipe_task_submit_before",
                 stage="before",
                 priority=50,
-                purpose="Pre-VSYNC task-context NV12/NV16 LiveView display pipeline (False Color)",
+                kind=kind_task,
+                purpose="Unlocked pre-DISP-lock NV12/NV16 LiveView display pipeline (False Color)",
             ),
             HookSpec(
                 target_va=call_lv,
@@ -56,7 +57,7 @@ class GateFeature(Feature):
                 fn="z52_lv_pipe_submit_before",
                 stage="before",
                 priority=50,
-                purpose="VSYNC-context NV12/NV16 LiveView display pipeline fast-guard / fallback",
+                purpose="Fallback NV12/NV16 LiveView display pipeline (skipped once unlocked hook active)",
             ),
         ]
 

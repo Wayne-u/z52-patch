@@ -123,12 +123,19 @@ FW_FUNCS: dict[str, int] = {
     # Hardware JPEG encoder kick, LiveView display submit & N-RAW OpenGate geometry/bitrate hooks
     "fw_jpeg_kick":       0x40C0D800,  # EXPEED 7 HW JPEG encode kick
     "fw_disp_lv_submit":       0x402D9094,  # LiveView Display Driver NV12/NV16 plane submit
-    "fw_disp_lv_task_submit":  0x402D5AC0,  # LiveView Display Driver task-context submit (pre-VSYNC)
-    "fw_nraw_rate_row":   0x40D218C0,  # N-RAW bitrate/geometry table lookup
+    "fw_disp_lv_task_submit":  0x402D5978,  # LiveView Display Driver unlocked entry (BEFORE 0x402D5A14 DISP lock)
+    "fw_nraw_rate_row":   0x40D2167C,  # N-RAW bitrate/geometry table lookup
     "fw_og_active_geom":  0x4103E994,  # Sensor active geometry lookup
     "fw_og_coded_geom":   0x4103E934,  # Coded stream geometry lookup
     "fw_og_reduced_geom": 0x4103E8C0,  # 4K reduced / sensor readout geometry lookup
     "fw_og_plan":         0x4103D000,  # Sensor plan record selector (OG_REC6 / OG_REC4)
+    "fw_lv_compare":      0x40F55CB0,
+    "fw_lv_apply":        0x40F5631C,
+    "fw_lv_window":       0x41157E9C,
+    "fw_lv_mask_join":    0x40EFEC40,
+    "fw_avcc_copy":       0x40CE6680,
+    "fw_settings_save":   0x40D6F958,
+    "fw_prop_set_batch":  0x403F8D74,  # FSFR OK @ 0x4057B5B0
     # EXPEED 7 ISP MIPU_LV LiveView-only color parameter builders (zero Still Capture overlap)
     "fw_mipu_lv_s1_single": 0x4102B80C,  # MIPU_LV Stage-1 single-pipe M1 CMAT builder
     "fw_mipu_lv_s1_dual":   0x4102B910,  # MIPU_LV Stage-1 dual-pipe M1 CMAT builder
@@ -169,10 +176,9 @@ FW_HOOKS: dict[str, tuple[int, int] | tuple[int, int, str]] = {
     "boot_batt_temp": (0x40E86A04, FW_FUNCS["fw_set_batt_temp"]),
     "jpeg_kick_0":    (0x40C9C89C, FW_FUNCS["fw_jpeg_kick"]),
     "jpeg_kick_1":    (0x40C9C8E4, FW_FUNCS["fw_jpeg_kick"]),
-    "nraw_rate_0":    (0x40D20224, FW_FUNCS["fw_nraw_rate_row"]),
-    "nraw_rate_1":    (0x40D215EC, FW_FUNCS["fw_nraw_rate_row"]),
-    "nraw_rate_2":    (0x40D21C74, FW_FUNCS["fw_nraw_rate_row"]),
-    "nraw_rate_3":    (0x40D24468, FW_FUNCS["fw_nraw_rate_row"]),
+    "nraw_rate_0":    (0x40D20214, FW_FUNCS["fw_nraw_rate_row"]),
+    "nraw_rate_1":    (0x40D215E0, FW_FUNCS["fw_nraw_rate_row"]),
+    "nraw_rate_2":    (0x40D2444C, FW_FUNCS["fw_nraw_rate_row"]),
     "og_active_0":    (0x41034D24, FW_FUNCS["fw_og_active_geom"]),
     "og_active_1":    (0x41034D4C, FW_FUNCS["fw_og_active_geom"]),
     "og_active_2":    (0x4103ECDC, FW_FUNCS["fw_og_active_geom"]),
@@ -184,8 +190,18 @@ FW_HOOKS: dict[str, tuple[int, int] | tuple[int, int, str]] = {
     "og_reduced_3":   (0x410356F0, FW_FUNCS["fw_og_reduced_geom"]),
     "og_reduced_4":   (0x410368B4, FW_FUNCS["fw_og_reduced_geom"]),
     "og_plan_0":      (0x4103B3BC, FW_FUNCS["fw_og_plan"]),
+    "lv_compare":     (0x40F4F034, FW_FUNCS["fw_lv_compare"]),
+    "lv_apply":       (0x40F4F3A0, FW_FUNCS["fw_lv_apply"]),
+    "lv_window_0":    (0x40F01118, FW_FUNCS["fw_lv_window"]),
+    "lv_window_1":    (0x40F011C8, FW_FUNCS["fw_lv_window"]),
+    "lv_window_2":    (0x40F03854, FW_FUNCS["fw_lv_window"]),
+    "lv_window_3":    (0x40F038CC, FW_FUNCS["fw_lv_window"]),
+    "lv_mask_0":      (0x40EFEC0C, FW_FUNCS["fw_lv_mask_join"], "b_tail_regs"),
+    "lv_mask_1":      (0x40EFEC34, FW_FUNCS["fw_lv_mask_join"], "b_tail_regs"),
+    "avcc_sps":       (0x40CF0174, FW_FUNCS["fw_avcc_copy"]),
+    "settings_save":  (0x40FE6AB8, FW_FUNCS["fw_settings_save"]),
     "lv_disp_submit": (0x402D5C28, FW_FUNCS["fw_disp_lv_submit"]),
-    "lv_disp_task_submit": (0x402D59D4, FW_FUNCS["fw_disp_lv_task_submit"]),
+    "lv_disp_task_submit": (0x402BF514, FW_FUNCS["fw_disp_lv_task_submit"], "b_call"),
     "mipu_lv_s1_single": (0x40E5F74C, FW_FUNCS["fw_mipu_lv_s1_single"]),
     "mipu_lv_s1_dual":   (0x40E5F724, FW_FUNCS["fw_mipu_lv_s1_dual"]),
     "mipu_lv_s2_single": (0x40E5F8FC, FW_FUNCS["fw_mipu_lv_s2_single"]),
