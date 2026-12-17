@@ -1,0 +1,802 @@
+"""Host C fault-injection, pure-RO ELF, ROM audit, and static/dynamic build tests for raw_precapture."""
+from __future__ import annotations
+
+import json
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from features import ALL_FEATURES, PRESETS, REGISTRY, resolve_features
+from firmware.z52_c120.symbols import FW_FUNCS, STATE_RAM_VA
+from z52patch.builder import PatchBuilder, RamAllocator
+from z52patch.image import Image, branch
+from z52patch.wl_patch import LOADER_HOOK_SLOTS, resolve_dynamic_hook_registrations
+
+ROOT = Path(__file__).resolve().parents[1]
+FW_DIR = ROOT / "firmware" / "z52_c120"
+RUNTIME_DIR = ROOT / "runtime"
+FEAT_DIR = ROOT / "features" / "photo" / "raw_precapture"
+STOCK_MAIN_BI = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
+
+HOST_C_HARNESS = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "raw_precapture.h"
+#include "z52_loader_api.h"
+
+/* ---- Mock firmware / runtime state ---- */
+static z52_raw_precap_state_t g_state;
+static int      g_gate_enabled = 1;
+static uint32_t g_user_qual    = FW_STILL_MODE_RAW_JPG;
+static uint32_t g_movie_rec    = 0u;
+static uint32_t g_precap_depth = 15u;
+static uint32_t g_pool_free_3f = 100u;
+static uint32_t g_pool_free_3e = 30u;
+static uint32_t g_pool_free_29 = 4u;
+static uint32_t g_pool_free_35 = 6u;
+
+static uint32_t g_crop_calls   = 0u;
+static uint32_t g_last_crop_q_mode = 99u;
+static uint32_t g_free_calls   = 0u;
+static void    *g_last_freed_e = NULL;
+
+z52_raw_precap_state_t *z52_raw_precap_host_state(void) { return &g_state; }
+int z52_feature_enabled(uint32_t bit) { return (bit == Z52_FEAT_RAW_PRECAP) ? g_gate_enabled : 1; }
+uint32_t z52_still_host_movie_rec_state(void) { return g_movie_rec; }
+uint32_t z52_still_host_precap_depth(void) { return g_precap_depth; }
+
+uint32_t fw_prop_get_u32(uint32_t prop_id) {
+    assert(prop_id == FW_PROP_ID_USER_QUAL);
+    return g_user_qual;
+}
+
+uint32_t fw_he_strip_free(void *e_obj) {
+    assert(e_obj != NULL); /* Stock 0x4101F670 crashes on NULL */
+    g_free_calls++;
+    g_last_freed_e = e_obj;
+    return 1u;
+}
+
+uint32_t fw_imb_pool_free_query(uint32_t pid, uint32_t req_sz) {
+    (void)req_sz;
+    if (pid == FW_IMB_PID_HE_STRIP) return g_pool_free_3f;
+    if (pid == FW_IMB_PID_Y_STREAM) return g_pool_free_3e;
+    if (pid == FW_IMB_PID_RAW_WORK) return g_pool_free_29;
+    if (pid == FW_IMB_PID_FILE_G1)  return g_pool_free_35;
+    return 0u;
+}
+
+void fw_calc_crop_area(const void *q_ptr, void *out_28b) {
+    g_crop_calls++;
+    uint32_t mode = *(const uint32_t *)((const uint8_t *)q_ptr + FW_Q_OFF_FILE_MODE);
+    uint32_t area = *(const uint32_t *)((const uint8_t *)q_ptr + FW_Q_OFF_IMG_AREA);
+    g_last_crop_q_mode = mode;
+    uint16_t *o = (uint16_t *)out_28b;
+    memset(o, 0, 28u);
+    if (mode <= 1u) {
+        o[8]  = 8u;
+        o[9]  = (area == FW_IMG_AREA_DX) ? 8u : 4u;
+        o[10] = (area == FW_IMG_AREA_DX) ? 3992u : 6056u;
+        o[11] = (area == FW_IMG_AREA_DX) ? 2664u : 4036u;
+    }
+}
+
+/* ---- Synthetic frame fixtures ---- */
+typedef struct sim_alloc {
+    uint64_t raw_base;
+    uint32_t raw_cap;
+    uint32_t pad;
+} sim_alloc_t;
+
+typedef struct sim_frame {
+    uint8_t     A[0x400];
+    uint8_t     M[0x2600];
+    uint8_t     R[0x800];
+    uint8_t     E[0x80];
+    sim_alloc_t E_alloc;
+    uint8_t     Y[0x200];
+    uint8_t     entry_raw[0x2D8];
+    uint8_t     entry_jpg[0x2D8];
+    uint8_t     param[0x40];
+} sim_frame_t;
+
+static void wr32(void *p, uint32_t off, uint32_t v) { *(uint32_t *)((uint8_t *)p + off) = v; }
+static void wr16(void *p, uint32_t off, uint16_t v) { *(uint16_t *)((uint8_t *)p + off) = v; }
+static void wr64(void *p, uint32_t off, uint64_t v) { *(uint64_t *)((uint8_t *)p + off) = v; }
+static uint32_t rd32(const void *p, uint32_t off) { return *(const uint32_t *)((const uint8_t *)p + off); }
+static uint64_t rd64(const void *p, uint32_t off) { return *(const uint64_t *)((const uint8_t *)p + off); }
+
+static void reset_env(void) {
+    memset(&g_state, 0, sizeof(g_state));
+    g_gate_enabled = 1;
+    g_user_qual    = FW_STILL_MODE_RAW_JPG;
+    g_movie_rec    = 0u;
+    g_precap_depth = 15u;
+    g_pool_free_3f = 100u;
+    g_pool_free_3e = 30u;
+    g_pool_free_29 = 4u;
+    g_pool_free_35 = 6u;
+    g_crop_calls   = 0u;
+    g_last_crop_q_mode = 99u;
+    g_free_calls   = 0u;
+    g_last_freed_e = NULL;
+}
+
+static void init_frame(sim_frame_t *f, uint32_t speed, uint32_t seq, uint8_t is_old) {
+    memset(f, 0, sizeof(*f));
+    /* M: valid FX 3:2 HSFC+ C15/C30 SDR SD-only cat=3 mode=3 */
+    wr32(f->M, FW_M_OFF_CAT,         FW_STILL_CAT_HSFC);
+    wr32(f->M, FW_M_OFF_FRAME_SEQ,   seq);
+    f->M[Z52_M_OFF_OLD_PRECAP] = is_old;
+    wr32(f->M, FW_M_OFF_Q_BASE + FW_Q_OFF_IMG_AREA, FW_IMG_AREA_FX);
+    wr32(f->M, FW_M_OFF_ASPECT,      0u);
+    wr32(f->M, FW_M_OFF_JPG_QUAL,    FW_JPG_QUAL_NORMAL);
+    wr32(f->M, FW_M_OFF_FILE_MODE,   FW_STILL_MODE_JPG); /* Backend stays mode=3! */
+    wr32(f->M, FW_M_OFF_HEIF_FLAG,   0u);
+    wr32(f->M, FW_M_OFF_GROUP_ROUTE, 0u);
+    wr32(f->M, FW_M_OFF_HSFC_ACTIVE, 1u);
+    wr32(f->M, FW_M_OFF_HSFC_SPEED,  speed);
+
+    /* E: valid FX 6064x4040 HE strip in Image Bank PA 0x0840000000 */
+    f->E_alloc.raw_base = FW_MMU_IMG_PA_BASE + 0x00100000ULL;
+    f->E_alloc.raw_cap  = FW_IMB_HE_STRIP_CAP_FX;
+    wr64(f->E, Z52_E_OFF_ALLOC_INFO, (uint64_t)(uintptr_t)&f->E_alloc);
+    wr32(f->E, Z52_E_OFF_COMP,       Z52_STILL_RAW_COMP_HE);
+    wr32(f->E, Z52_E_OFF_BIT_CODE,   Z52_STILL_BIT_CODE_14);
+    wr16(f->E, FW_E_OFF_WIDTH,       6064u);
+    wr16(f->E, FW_E_OFF_HEIGHT,      4040u);
+    wr64(f->E, FW_E_OFF_DATA_PTR,    f->E_alloc.raw_base);
+
+    /* R: links M & E */
+    wr64(f->R, FW_R_OFF_META_M,      (uint64_t)(uintptr_t)f->M);
+    wr64(f->R, FW_R_OFF_HE_STRIP_E,  (uint64_t)(uintptr_t)f->E);
+    wr64(f->R, FW_R_OFF_FILE_Y,      (uint64_t)(uintptr_t)f->Y);
+
+    /* Y: all 4 previews populated & done */
+    f->Y[Z52_Y_OFF_DONE_FULL] = 1u;
+    f->Y[Z52_Y_OFF_DONE_640]  = 1u;
+    f->Y[Z52_Y_OFF_DONE_1620] = 1u;
+    f->Y[Z52_Y_OFF_DONE_160]  = 1u;
+    wr64(f->Y, FW_Y_OFF_DESC_FULL_JPG  + Z52_Y_JPG_DESC_OFF_PTR, FW_MMU_IMG_PA_BASE + 0x02000000ULL);
+    wr32(f->Y, FW_Y_OFF_DESC_FULL_JPG  + Z52_Y_JPG_DESC_OFF_LEN, 0x54321u);
+    wr64(f->Y, FW_Y_OFF_DESC_PREV_640  + Z52_Y_JPG_DESC_OFF_PTR, FW_MMU_IMG_PA_BASE + 0x02100000ULL);
+    wr32(f->Y, FW_Y_OFF_DESC_PREV_640  + Z52_Y_JPG_DESC_OFF_LEN, 0x3000u);
+    wr64(f->Y, FW_Y_OFF_DESC_PREV_1620 + Z52_Y_JPG_DESC_OFF_PTR, FW_MMU_IMG_PA_BASE + 0x02200000ULL);
+    wr32(f->Y, FW_Y_OFF_DESC_PREV_1620 + Z52_Y_JPG_DESC_OFF_LEN, 0x12345u);
+    wr64(f->Y, FW_Y_OFF_DESC_THUMB_160 + Z52_Y_JPG_DESC_OFF_PTR, FW_MMU_IMG_PA_BASE + 0x02300000ULL);
+    wr32(f->Y, FW_Y_OFF_DESC_THUMB_160 + Z52_Y_JPG_DESC_OFF_LEN, 0x100u);
+
+    /* Reserve param block */
+    wr64(f->param, FW_RESERVE_PARAM_OFF_M, (uint64_t)(uintptr_t)f->M);
+    wr64(f->param, FW_RESERVE_PARAM_OFF_Q, (uint64_t)(uintptr_t)(f->M + FW_M_OFF_Q_BASE));
+}
+
+static void call_handoff(sim_frame_t *f) {
+    uint64_t regs[8] = { (uint64_t)(uintptr_t)f->A, (uint64_t)(uintptr_t)f->M };
+    z52_raw_precap_handoff_before(regs);
+    z52_raw_precap_handoff_after(regs);
+}
+
+static void call_submit(sim_frame_t *f) {
+    uint64_t regs[8] = { (uint64_t)(uintptr_t)f->R, 1u };
+    z52_raw_precap_submit_before(regs);
+}
+
+/* Simulates stock 0x40F57710 honoring param->Q+0x28 (or atomic rollback if fail_reserve!=0). */
+static uint32_t call_reserve(sim_frame_t *f, uint32_t base_fid, int fail_reserve) {
+    uint64_t regs[8] = {
+        (uint64_t)(uintptr_t)f->param,
+        (uint64_t)(uintptr_t)(f->R + FW_R_OFF_G1_IDS),
+        (uint64_t)(uintptr_t)(f->R + FW_R_OFF_G2_IDS),
+    };
+    z52_raw_precap_reserve_before(regs);
+
+    /* Inspect Q passed to stock 0x40F57710 */
+    uint64_t q_used_va = rd64(f->param, FW_RESERVE_PARAM_OFF_Q);
+    uint32_t seen_mode = rd32((const void *)(uintptr_t)q_used_va, FW_Q_OFF_FILE_MODE);
+
+    uint8_t *g1 = f->R + FW_R_OFF_G1_IDS;
+    memset(g1, 0, 36u);
+    if (!fail_reserve) {
+        wr32(g1, 0x00u, 1u);
+        if (seen_mode == FW_STILL_MODE_RAW_JPG) {
+            wr32(g1, 0x04u, 2u);
+            wr32(g1, 0x08u, (base_fid << 5) | Z52_STILL_FILE_KIND_JPEG);
+            wr32(g1, 0x0Cu, (base_fid << 5) | Z52_STILL_FILE_KIND_RAW);
+        } else if (seen_mode == FW_STILL_MODE_RAW) {
+            wr32(g1, 0x04u, 1u);
+            wr32(g1, 0x08u, (base_fid << 5) | Z52_STILL_FILE_KIND_RAW);
+        } else {
+            wr32(g1, 0x04u, 1u);
+            wr32(g1, 0x08u, (base_fid << 5) | Z52_STILL_FILE_KIND_JPEG);
+        }
+    }
+    z52_raw_precap_reserve_after(regs);
+    /* Verify Q pointer restored to original M+0x26C and M+0x294 stayed 3 */
+    assert(rd64(f->param, FW_RESERVE_PARAM_OFF_Q) == (uint64_t)(uintptr_t)(f->M + FW_M_OFF_Q_BASE));
+    assert(rd32(f->M, FW_M_OFF_FILE_MODE) == FW_STILL_MODE_JPG);
+    return seen_mode;
+}
+
+static uint64_t call_tdec_e_rel(sim_frame_t *f) {
+    uint64_t regs[Z52_COND_SKIP_REGS_COUNT];
+    memset(regs, 0, sizeof(regs));
+    regs[23] = (uint64_t)(uintptr_t)f->R;
+    z52_raw_precap_tdec_e_rel_before(regs);
+    if (regs[Z52_COND_SKIP_REG_IDX] == 0ULL) {
+        uint64_t e = rd64(f->R, FW_R_OFF_HE_STRIP_E);
+        if (e != 0ULL) {
+            fw_he_strip_free((void *)(uintptr_t)e);
+            wr64(f->R, FW_R_OFF_HE_STRIP_E, 0ULL);
+        }
+    }
+    return regs[Z52_COND_SKIP_REG_IDX];
+}
+
+static void setup_nef_entry(sim_frame_t *f, uint32_t file_id) {
+    memset(f->entry_raw, 0, sizeof(f->entry_raw));
+    wr64(f->entry_raw, 0x00u, (uint64_t)(uintptr_t)(f->Y + FW_Y_OFF_DESC_RAW));
+    wr64(f->entry_raw, 0x18u, (uint64_t)(uintptr_t)(f->Y + FW_Y_OFF_DESC_THUMB_160));
+    wr32(f->entry_raw, Z52_ENTRY_OFF_FILE_ID, file_id);
+    wr64(f->entry_raw, Z52_ENTRY_OFF_META_M,  (uint64_t)(uintptr_t)f->M);
+}
+
+static void call_file_prep(sim_frame_t *f, uint32_t grp, uint32_t mode, uint32_t rc) {
+    uint8_t *ent = (mode == FW_STILL_FILE_WRITE_MODE_NEF) ? f->entry_raw : f->entry_jpg;
+    uint64_t regs[8] = { grp, mode, (uint64_t)(uintptr_t)(ent + FW_FILE_ENTRY_PAYLOAD_OFF) };
+    z52_raw_precap_file_prep_before(regs);
+    regs[0] = rc; /* Trampoline overwrites regs[0..1], preserves regs[2..7] */
+    regs[1] = 0ULL;
+    z52_raw_precap_file_prep_after(regs);
+}
+
+static void call_file_write(sim_frame_t *f, uint32_t grp, uint32_t mode, uint32_t rc) {
+    uint8_t *ent = (mode == FW_STILL_FILE_WRITE_MODE_NEF) ? f->entry_raw : f->entry_jpg;
+    uint64_t regs[8] = { grp, mode, (uint64_t)(uintptr_t)(ent + FW_FILE_ENTRY_PAYLOAD_OFF) };
+    z52_raw_precap_file_write_before(regs);
+    regs[0] = rc;
+    regs[1] = 0ULL;
+    z52_raw_precap_file_write_after(regs);
+}
+
+static uint64_t call_frame_dtor(sim_frame_t *f) {
+    uint64_t regs[Z52_COND_SKIP_REGS_COUNT];
+    memset(regs, 0, sizeof(regs));
+    regs[19] = (uint64_t)(uintptr_t)f->R;
+    z52_raw_precap_frame_dtor_e_before(regs);
+    if (regs[Z52_COND_SKIP_REG_IDX] == 0ULL) {
+        uint64_t e = rd64(f->R, FW_R_OFF_HE_STRIP_E);
+        if (e != 0ULL) {
+            fw_he_strip_free((void *)(uintptr_t)e);
+            wr64(f->R, FW_R_OFF_HE_STRIP_E, 0ULL);
+        }
+    }
+    return regs[Z52_COND_SKIP_REG_IDX];
+}
+
+/* ---- Layer 2 unit checks ---- */
+static void test_layer2_helpers(void) {
+    /* Exact CBR lengths & overflow rejection */
+    assert(z52_still_compute_tenc_len(6064u, 4040u, 30u, 0x0Cu) == 0x008C2E00u);
+    assert(z52_still_compute_tenc_len(4000u, 2256u, 30u, 0x0Cu) == 0x0033A200u);
+    assert(z52_still_compute_tenc_len(6064u, 4040u, 40u, 0x0Au) == 0x00BAEA00u);
+    assert(z52_still_compute_tenc_len(0u, 4040u, 30u, 0x0Cu) == 0u);
+    assert(z52_still_compute_tenc_len(65535u, 65535u, 30u, 0x0Cu) == 0u); /* 32-bit overflow */
+    assert(z52_still_compute_tenc_len(6064u, 4040u, 30u, 0x99u) == 0u);   /* unknown req */
+
+    /* HE strip validation positive & negative cases */
+    sim_frame_t f;
+    init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
+    z52_he_strip_view_t v;
+    assert(z52_still_validate_he_strip(f.E, 0x0Cu, &v) == 1);
+    assert(v.tenc_len == 0x008C2E00u && v.usable_cap == FW_IMB_HE_STRIP_CAP_FX);
+
+    /* Unaligned raw_base (+0x40 -> aligned +0x200) within slack: PASS */
+    f.E_alloc.raw_base = FW_MMU_IMG_PA_BASE + 0x40ULL;
+    wr64(f.E, FW_E_OFF_DATA_PTR, FW_MMU_IMG_PA_BASE + 0x200ULL);
+    assert(z52_still_validate_he_strip(f.E, 0x0Cu, &v) == 1);
+    assert(v.usable_cap == FW_IMB_HE_STRIP_CAP_FX - 0x1C0u);
+
+    /* Post-align insufficient space: FAIL */
+    f.E_alloc.raw_cap = 0x008C2E00u;
+    assert(z52_still_validate_he_strip(f.E, 0x0Cu, &v) == 0);
+
+    /* Req 0x0A, NULL, OOB addr, u64 wrap, unaligned E+0x40: all FAIL */
+    init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
+    assert(z52_still_validate_he_strip(NULL, 0x0Cu, &v) == 0);
+    assert(z52_still_validate_he_strip(f.E, 0x0Au, &v) == 0);
+    f.E_alloc.raw_base = 0x0800000000ULL; /* unmapped gap < 0x0840000000 */
+    wr64(f.E, FW_E_OFF_DATA_PTR, 0x0800000000ULL);
+    assert(z52_still_validate_he_strip(f.E, 0x0Cu, &v) == 0);
+    f.E_alloc.raw_base = 0xFFFFFFFFFFFFFE80ULL;
+    wr64(f.E, FW_E_OFF_DATA_PTR, 0ULL);
+    assert(z52_still_validate_he_strip(f.E, 0x0Cu, &v) == 0);
+    init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
+    wr64(f.E, FW_E_OFF_DATA_PTR, f.E_alloc.raw_base + 4ULL); /* unaligned E+0x40 */
+    assert(z52_still_validate_he_strip(f.E, 0x0Cu, &v) == 0);
+    assert(z52_still_free_he_strip(NULL) == 0u && g_free_calls == 0u);
+}
+
+/* ---- Scenarios 1 & 2: Normal C15/C30 RAW+JPEG Normal & RAW-only ---- */
+static void test_normal_c15_c30_raw_jpg_and_raw_only(void) {
+    static const struct { uint32_t speed; uint32_t pref; uint32_t exp_mode; } cases[] = {
+        { FW_HSFC_SPEED_C15, FW_STILL_MODE_RAW_JPG, FW_STILL_MODE_RAW_JPG },
+        { FW_HSFC_SPEED_C30, FW_STILL_MODE_RAW_JPG, FW_STILL_MODE_RAW_JPG },
+        { FW_HSFC_SPEED_C15, FW_STILL_MODE_RAW,     FW_STILL_MODE_RAW     },
+        { FW_HSFC_SPEED_C30, FW_STILL_MODE_RAW,     FW_STILL_MODE_RAW     },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        reset_env();
+        g_user_qual = cases[i].pref;
+        sim_frame_t f;
+        init_frame(&f, cases[i].speed, 1u, 1u);
+        uint8_t y_snap[sizeof(f.Y)];
+        memcpy(y_snap, f.Y, sizeof(y_snap));
+
+        call_handoff(&f);
+        assert(rd32(f.M, FW_M_OFF_NEF_COMP_TAG) == FW_STILL_META_RAW_COMP_HE);
+        assert(g_crop_calls == 1u && g_last_crop_q_mode == FW_STILL_MODE_RAW_JPG);
+        assert(rd32(f.M, FW_M_OFF_FILE_MODE) == FW_STILL_MODE_JPG);
+
+        call_submit(&f);
+        uint32_t seen_mode = call_reserve(&f, 100u + (uint32_t)i, 0);
+        assert(seen_mode == cases[i].exp_mode);
+        assert(g_state.diag.reserved_ok == 1u);
+
+        uint32_t raw_id = ((100u + (uint32_t)i) << 5) | Z52_STILL_FILE_KIND_RAW;
+        if (cases[i].exp_mode == FW_STILL_MODE_RAW) {
+            assert(g_state.frames[0].g1_jpg_id == Z52_STILL_FILE_ID_INVALID);
+        } else {
+            assert(g_state.frames[0].g1_jpg_id == (((100u + (uint32_t)i) << 5) | Z52_STILL_FILE_KIND_JPEG));
+        }
+
+        /* TDEC skips early free and transfers E to PATCH_OWNED */
+        assert(call_tdec_e_rel(&f) == 1ULL);
+        assert(g_free_calls == 0u && rd64(f.R, FW_R_OFF_HE_STRIP_E) == (uint64_t)(uintptr_t)f.E);
+
+        /* File prep redirects entry[0..6] with zero mutation of shared Y */
+        setup_nef_entry(&f, raw_id);
+        call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+        assert(memcmp(f.Y, y_snap, sizeof(y_snap)) == 0);
+        assert(rd64(f.entry_raw, 0x00u) == (uint64_t)(uintptr_t)g_state.frames[0].raw_desc);
+        assert(rd64(f.entry_raw, 0x08u) == (uint64_t)(uintptr_t)(f.Y + FW_Y_OFF_DESC_PREV_640));
+        assert(rd64(f.entry_raw, 0x10u) == (uint64_t)(uintptr_t)(f.Y + FW_Y_OFF_DESC_PREV_1620));
+        assert(rd64(f.entry_raw, 0x18u) == (uint64_t)(uintptr_t)(f.Y + FW_Y_OFF_DESC_THUMB_160));
+        assert(rd64(f.entry_raw, 0x20u) == (uint64_t)(uintptr_t)(f.Y + FW_Y_OFF_DESC_FULL_JPG));
+        assert(rd64(f.entry_raw, 0x28u) == 0ULL && rd64(f.entry_raw, 0x30u) == 0ULL);
+        assert(g_state.frames[0].raw_desc[0] == 3u && g_state.frames[0].raw_desc[6] == 0x008C2E00u);
+
+        /* File write finishes -> frees E exactly ONCE, clears [R+0x6C0], reclaims slot */
+        call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+        assert(g_free_calls == 1u && g_last_freed_e == f.E);
+        assert(rd64(f.R, FW_R_OFF_HE_STRIP_E) == 0ULL);
+        assert(g_state.diag.active_count == 0u && g_state.diag.writes_ok == 1u);
+
+        /* Subsequent destructor is a clean no-op (still 1 free total) */
+        assert(call_frame_dtor(&f) == 0ULL);
+        assert(g_free_calls == 1u);
+    }
+}
+
+/* ---- Scenarios 3 & 4: JPEG passthrough & full rejection matrix ---- */
+static void test_jpeg_passthrough_and_rejection_matrix(void) {
+    /* Scenario 3: JPEG preference passthrough */
+    reset_env();
+    g_user_qual = FW_STILL_MODE_JPG;
+    sim_frame_t f;
+    init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
+    call_handoff(&f);
+    assert(g_state.diag.rej_pref_jpg == 1u && g_state.diag.admitted == 0u && g_crop_calls == 0u);
+    call_submit(&f);
+    assert(call_reserve(&f, 200u, 0) == FW_STILL_MODE_JPG);
+    assert(call_tdec_e_rel(&f) == 0ULL && g_free_calls == 1u);
+
+    /* Scenario 4: Table-driven rejection matrix */
+    enum { R_DX, R_ASPECT, R_HEIF, R_TETHER, R_MOVREC, R_C120, R_C60, R_CHP, R_D3OFF, R_DEMO, R_BADSTRIP };
+    for (int kind = R_DX; kind <= R_BADSTRIP; kind++) {
+        reset_env();
+        init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
+        switch (kind) {
+            case R_DX:       wr32(f.M, FW_M_OFF_Q_BASE + FW_Q_OFF_IMG_AREA, FW_IMG_AREA_DX); break;
+            case R_ASPECT:   wr32(f.M, FW_M_OFF_ASPECT, 1u); break;
+            case R_HEIF:     wr32(f.M, FW_M_OFF_HEIF_FLAG, 1u); break;
+            case R_TETHER:   wr32(f.M, FW_M_OFF_GROUP_ROUTE, 2u); break;
+            case R_MOVREC:   g_movie_rec = 2u; break;
+            case R_C120:     wr32(f.M, FW_M_OFF_HSFC_SPEED, FW_HSFC_SPEED_C120); break;
+            case R_C60:      wr32(f.M, FW_M_OFF_HSFC_SPEED, FW_HSFC_SPEED_C60); break;
+            case R_CHP:      wr32(f.M, FW_M_OFF_HSFC_SPEED, 2u); break;
+            case R_D3OFF:    g_precap_depth = 0u; break;
+            case R_DEMO:     f.M[FW_M_OFF_SKIP_FILE] = 1u; break;
+            case R_BADSTRIP: f.E_alloc.raw_cap = 0x1000u; break; /* smaller than L_tenc */
+        }
+        call_handoff(&f);
+        call_submit(&f);
+        assert(call_reserve(&f, 300u + (uint32_t)kind, 0) == FW_STILL_MODE_JPG);
+        assert(g_state.diag.reserved_ok == 0u && g_state.diag.active_count == 0u);
+        assert(g_state.diag.rejected_total >= 1u);
+        if (kind == R_DX || kind == R_ASPECT) assert(g_state.diag.rej_area == 1u);
+        if (kind == R_HEIF)     assert(g_state.diag.rej_sdr == 1u);
+        if (kind == R_TETHER)   assert(g_state.diag.rej_route == 1u);
+        if (kind == R_BADSTRIP) assert(g_state.diag.rej_invalid_strip == 1u);
+        if (kind >= R_MOVREC && kind <= R_DEMO) assert(g_state.diag.rej_mode == 1u);
+        assert(call_tdec_e_rel(&f) == 0ULL && g_free_calls == 1u);
+    }
+}
+
+/* ---- Scenario 5: Gate revocation mid-flight ---- */
+static void test_gate_revocation_mid_flight(void) {
+    reset_env();
+    sim_frame_t f1, f2;
+    init_frame(&f1, FW_HSFC_SPEED_C30, 1u, 1u);
+    init_frame(&f2, FW_HSFC_SPEED_C30, 2u, 0u);
+
+    /* Frame 1 admitted & committed while gate=1 */
+    call_handoff(&f1);
+    call_submit(&f1);
+    assert(call_reserve(&f1, 401u, 0) == FW_STILL_MODE_RAW_JPG);
+
+    /* Revoke gate mid-burst! */
+    g_gate_enabled = 0;
+
+    /* Frame 2 MUST be rejected */
+    call_handoff(&f2);
+    assert(g_state.diag.rej_gate == 1u);
+    call_submit(&f2);
+    assert(call_reserve(&f2, 402u, 0) == FW_STILL_MODE_JPG);
+
+    /* Already-committed Frame 1 MUST still drain cleanly through TDEC/prep/write/free! */
+    assert(call_tdec_e_rel(&f1) == 1ULL);
+    setup_nef_entry(&f1, (401u << 5) | Z52_STILL_FILE_KIND_RAW);
+    call_file_prep(&f1, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+    call_file_write(&f1, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+    assert(g_free_calls == 1u && g_last_freed_e == f1.E && g_state.diag.active_count == 0u);
+}
+
+/* ---- Scenarios 6 & 7: Reservation failure & file_prep failure ---- */
+static void test_reserve_and_prep_failures(void) {
+    /* Scenario 6: Atomic G1 rollback zeroes [R+0x14] -> does NOT hold E */
+    reset_env();
+    sim_frame_t f;
+    init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
+    call_handoff(&f);
+    call_submit(&f);
+    assert(call_reserve(&f, 501u, 1 /* fail */) == FW_STILL_MODE_RAW_JPG);
+    assert(g_state.diag.partial_fail == 1u && g_state.diag.reserved_ok == 0u && g_state.diag.active_count == 0u);
+    assert(call_tdec_e_rel(&f) == 0ULL && g_free_calls == 1u);
+
+    /* Scenario 7: file_prep 0x406D49C4 returns non-zero error -> captured in after, E released once */
+    reset_env();
+    init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
+    call_handoff(&f);
+    call_submit(&f);
+    assert(call_reserve(&f, 502u, 0) == FW_STILL_MODE_RAW_JPG);
+    assert(call_tdec_e_rel(&f) == 1ULL);
+    setup_nef_entry(&f, (502u << 5) | Z52_STILL_FILE_KIND_RAW);
+    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0x80000001u);
+    assert(g_state.diag.prep_fail == 1u && g_state.diag.first_error == Z52_RP_ERR_PREP_FAIL);
+    assert(g_free_calls == 1u && g_last_freed_e == f.E && g_state.diag.active_count == 0u);
+    assert(call_frame_dtor(&f) == 0ULL && g_free_calls == 1u);
+}
+
+/* ---- Scenarios 8 & 9: Early dtor while IO in-flight & G2 rc=2 retry ---- */
+static void test_early_dtor_uaf_guard_and_retry(void) {
+    /* Scenario 8: Early destructor during active IO -> skip=1, deferred free in file_write after */
+    reset_env();
+    sim_frame_t f;
+    init_frame(&f, FW_HSFC_SPEED_C30, 1u, 1u);
+    call_handoff(&f);
+    call_submit(&f);
+    assert(call_reserve(&f, 601u, 0) == FW_STILL_MODE_RAW_JPG);
+    assert(call_tdec_e_rel(&f) == 1ULL);
+    setup_nef_entry(&f, (601u << 5) | Z52_STILL_FILE_KIND_RAW);
+    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+
+    /* Wipe Y pointer in R to prove destructor NEVER reads Y (Stage 10 already freed Y) */
+    wr64(f.R, FW_R_OFF_FILE_Y, 0ULL);
+    assert(call_frame_dtor(&f) == 1ULL); /* UAF prevented! */
+    assert(g_free_calls == 0u && g_state.diag.dtor_uaf_prevented == 1u && g_state.diag.active_count == 1u);
+
+    /* Now file_write completes -> performs deferred single free */
+    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+    assert(g_free_calls == 1u && g_last_freed_e == f.E);
+    assert(g_state.diag.deferred_frees == 1u && g_state.diag.active_count == 0u);
+
+    /* Scenario 9: Write rc=2 retry keeps E alive until terminal completion */
+    reset_env();
+    init_frame(&f, FW_HSFC_SPEED_C30, 1u, 0u);
+    call_handoff(&f);
+    call_submit(&f);
+    assert(call_reserve(&f, 602u, 0) == FW_STILL_MODE_RAW_JPG);
+    assert(call_tdec_e_rel(&f) == 1ULL);
+    setup_nef_entry(&f, (602u << 5) | Z52_STILL_FILE_KIND_RAW);
+    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 2u /* retry #1 */);
+    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 2u /* retry #2 */);
+    assert(g_free_calls == 0u && g_state.diag.retries == 2u && g_state.diag.active_count == 1u);
+    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u /* terminal OK */);
+    assert(g_free_calls == 1u && g_state.diag.writes_ok == 1u && g_state.diag.active_count == 0u);
+}
+
+/* ---- Scenario 10: Same-address R/E reuse across batches + double-free guard ---- */
+static void test_same_addr_reuse_and_double_free_guard(void) {
+    reset_env();
+    sim_frame_t f;
+    for (uint32_t batch = 1u; batch <= 3u; batch++) {
+        init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u); /* Reuses exact same &f.R, &f.M, &f.E! */
+        call_handoff(&f);
+        call_submit(&f);
+        assert(g_state.batch_gen == batch);
+        assert(call_reserve(&f, 700u + batch, 0) == FW_STILL_MODE_RAW_JPG);
+        assert(call_tdec_e_rel(&f) == 1ULL);
+        setup_nef_entry(&f, ((700u + batch) << 5) | Z52_STILL_FILE_KIND_RAW);
+        call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+        call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+        assert(g_free_calls == batch && g_state.diag.active_count == 0u);
+    }
+
+    /* Fault-inject a record left in FREED state with stale [R+0x6C0] -> double-free guard skips */
+    init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
+    g_state.frames[0].in_use = 1u;
+    g_state.frames[0].r_ptr  = (uint64_t)(uintptr_t)f.R;
+    g_state.frames[0].e_ptr  = (uint64_t)(uintptr_t)f.E;
+    g_state.frames[0].e_owner = Z52_RP_OWNER_FREED;
+    g_state.diag.active_count = 1u;
+    assert(call_frame_dtor(&f) == 1ULL);
+    assert(g_state.diag.double_free_prevented == 1u && g_free_calls == 3u);
+    assert(rd64(f.R, FW_R_OFF_HE_STRIP_E) == 0ULL && g_state.diag.active_count == 0u);
+}
+
+/* ---- Scenario 11: Backpressure & 48-slot table exhaustion ---- */
+static void test_backpressure_and_table_exhaustion(void) {
+    /* Low PID 0x35 headroom blocks reservation without mutating Q */
+    reset_env();
+    g_pool_free_35 = 1u; /* < default min_free_35 (2) */
+    sim_frame_t f;
+    init_frame(&f, FW_HSFC_SPEED_C30, 1u, 1u);
+    call_handoff(&f);
+    call_submit(&f);
+    assert(call_reserve(&f, 801u, 0) == FW_STILL_MODE_JPG);
+    assert(g_state.diag.rej_pool == 1u && g_state.diag.reserved_ok == 0u && g_state.diag.active_count == 0u);
+
+    /* 48-slot table exhaustion: 49th frame rejected cleanly without overwriting slots 0..47 */
+    reset_env();
+    static sim_frame_t pool[Z52_RAW_PRECAP_MAX_SLOTS + 1u];
+    for (uint32_t i = 0u; i < Z52_RAW_PRECAP_MAX_SLOTS; i++) {
+        init_frame(&pool[i], FW_HSFC_SPEED_C30, i + 1u, 0u);
+        call_handoff(&pool[i]);
+        call_submit(&pool[i]);
+        assert(call_reserve(&pool[i], 900u + i, 0) == FW_STILL_MODE_RAW_JPG);
+    }
+    assert(g_state.diag.active_count == Z52_RAW_PRECAP_MAX_SLOTS);
+    assert(g_state.diag.peak_active == Z52_RAW_PRECAP_MAX_SLOTS);
+    uint64_t slot0_m = g_state.frames[0].m_ptr;
+
+    init_frame(&pool[Z52_RAW_PRECAP_MAX_SLOTS], FW_HSFC_SPEED_C30, 49u, 0u);
+    call_handoff(&pool[Z52_RAW_PRECAP_MAX_SLOTS]);
+    assert(g_state.diag.rej_table_full == 1u);
+    assert(g_state.diag.active_count == Z52_RAW_PRECAP_MAX_SLOTS);
+    assert(g_state.frames[0].m_ptr == slot0_m); /* Active record untouched! */
+}
+
+/* ---- Scenarios 12 & 13: Observe-only telemetry & warm-wake RAM zeroing ---- */
+static void test_observe_only_and_warm_wake(void) {
+    /* Scenario 12: observe_only=1 logs telemetry with ZERO mutations/skips */
+    reset_env();
+    z52_raw_precap_tick();
+    g_state.observe_only = 1u;
+
+    sim_frame_t f;
+    init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
+    call_handoff(&f);
+    assert(rd32(f.M, FW_M_OFF_NEF_COMP_TAG) == 0u && g_crop_calls == 0u);
+    assert(g_state.diag.admitted == 1u);
+
+    call_submit(&f);
+    assert(call_reserve(&f, 1001u, 0) == FW_STILL_MODE_JPG); /* Q untouched! */
+    assert(g_state.diag.active_count == 0u && g_state.log_seq >= 3u);
+    assert(call_tdec_e_rel(&f) == 0ULL && g_free_calls == 1u);
+
+    /* Scenario 13: Warm-wake zeroes State RAM -> clean re-init with zero dangling pointers */
+    memset(&g_state, 0, sizeof(g_state));
+    assert(g_state.magic == 0u);
+    z52_raw_precap_tick();
+    assert(g_state.magic == Z52_RAW_PRECAP_MAGIC);
+    assert(g_state.diag.warm_init_count == 1u);
+    assert(g_state.diag.active_count == 0u);
+    assert(g_state.min_free_35 == Z52_RP_DEFAULT_MIN_FREE_35);
+    assert(g_state.observe_only == 0u);
+}
+
+int main(void) {
+    test_layer2_helpers();
+    test_normal_c15_c30_raw_jpg_and_raw_only();
+    test_jpeg_passthrough_and_rejection_matrix();
+    test_gate_revocation_mid_flight();
+    test_reserve_and_prep_failures();
+    test_early_dtor_uaf_guard_and_retry();
+    test_same_addr_reuse_and_double_free_guard();
+    test_backpressure_and_table_exhaustion();
+    test_observe_only_and_warm_wake();
+    puts("ALL_13_RAW_PRECAP_HOST_TESTS_PASS");
+    return 0;
+}
+"""
+
+
+class TestRawPrecaptureHostAndBuild(unittest.TestCase):
+    def test_feature_registration_ram_budget_and_slot_resolution(self) -> None:
+        self.assertIn("raw_precapture", REGISTRY)
+        self.assertIn(REGISTRY["raw_precapture"], ALL_FEATURES)
+        self.assertNotIn("raw_precapture", PRESETS["full"])
+
+        feat = REGISTRY["raw_precapture"]()
+        self.assertEqual(feat.domain, "photo")
+        self.assertEqual(feat.requires, ("gate",))
+        self.assertEqual(feat.menu_items(), [])
+        self.assertEqual(feat.ram_bytes, 5888)
+        self.assertEqual(feat.ram_align, 64)
+        self.assertEqual(len(feat.hooks()), 16)
+
+        # Verify RamAllocator total for full + raw_precapture stays strictly <= +0xD000
+        combo = resolve_features([*PRESETS["full"], "raw_precapture"])
+        ram = RamAllocator()
+        for f in combo:
+            if f.ram_bytes > 0:
+                ram.reserve(f.name, f.ram_bytes, align=f.ram_align)
+        self.assertLessEqual(ram.cursor - STATE_RAM_VA, 0xD000)
+
+        # Verify dynamic logical slot resolution: 7 still slots (11 regs) + 46 full = 57 regs
+        used_only, regs_only = resolve_dynamic_hook_registrations([feat], slots=LOADER_HOOK_SLOTS)
+        self.assertEqual(
+            used_only,
+            ["tdec_e_rel", "frame_dtor_e", "still_reserve", "file_prep", "file_write", "fe_be_handoff", "precap_submit"],
+        )
+        self.assertEqual(len(regs_only), 11)
+
+        used_combo, regs_combo = resolve_dynamic_hook_registrations(combo, slots=LOADER_HOOK_SLOTS)
+        self.assertEqual(len(regs_combo), 46 + 11)
+        for sname in used_only:
+            self.assertIn(sname, used_combo)
+
+    @unittest.skipUnless(STOCK_MAIN_BI.exists(), "stock MAIN required")
+    def test_all_10_still_hook_sites_match_stock_rom(self) -> None:
+        img = Image(STOCK_MAIN_BI.read_bytes()[:-2])
+        feat = REGISTRY["raw_precapture"]()
+        checked_vas: set[int] = set()
+        for hs in feat.hooks():
+            if hs.target_va in checked_vas:
+                continue
+            checked_vas.add(hs.target_va)
+            if hs.kind == "b_cond_skip":
+                assert hs.orig_insn is not None
+                self.assertEqual(img.read(hs.target_va, 4), struct.pack("<I", hs.orig_insn))
+            else:
+                self.assertEqual(img.read(hs.target_va, 4), branch(hs.target_va, hs.orig_callee, link=hs.link))
+        self.assertEqual(len(checked_vas), 10)
+
+    @unittest.skipUnless(shutil.which("clang") or shutil.which("cc"), "host C compiler required")
+    def test_host_c_fault_injection_all_13_scenarios(self) -> None:
+        cc = shutil.which("clang") or shutil.which("cc")
+        assert cc is not None
+        with tempfile.TemporaryDirectory() as td:
+            harness_c = Path(td) / "harness.c"
+            exe = Path(td) / "harness"
+            harness_c.write_text(HOST_C_HARNESS, encoding="utf-8")
+            subprocess.run(
+                [
+                    cc, "-O2", "-Wall", "-Wextra", "-Werror", "-DZ52_STILL_HOST_TEST",
+                    f"-I{FW_DIR}", f"-I{RUNTIME_DIR}", f"-I{FEAT_DIR}",
+                    str(RUNTIME_DIR / "z52_still.c"),
+                    str(FEAT_DIR / "raw_precapture.c"),
+                    str(harness_c),
+                    "-o", str(exe),
+                ],
+                check=True,
+            )
+            out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+            self.assertIn("ALL_13_RAW_PRECAP_HOST_TESTS_PASS", out.stdout)
+
+    @unittest.skipUnless(
+        shutil.which("clang") and shutil.which("llvm-readelf-21") and shutil.which("llvm-objdump-21"),
+        "clang + llvm-readelf-21 + llvm-objdump-21 required",
+    )
+    def test_aarch64_pure_ro_elf_for_z52_still_and_raw_precapture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            for src, allowed_prefixes in (
+                (RUNTIME_DIR / "z52_still.c", ("fw_",)),
+                (FEAT_DIR / "raw_precapture.c", ("z52_still_", "z52_feature_enabled")),
+            ):
+                with self.subTest(src=src.name):
+                    obj = Path(td) / f"{src.stem}.o"
+                    subprocess.run(
+                        [
+                            "clang", "--target=aarch64-none-elf", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-ffreestanding", "-fno-pic", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+                            f"-I{FW_DIR}", f"-I{RUNTIME_DIR}", f"-I{FEAT_DIR}",
+                            "-c", str(src), "-o", str(obj),
+                        ],
+                        check=True,
+                    )
+                    sec_out = subprocess.run(["llvm-readelf-21", "-S", str(obj)], check=True, capture_output=True, text=True).stdout
+                    for forbidden_sec in (".data", ".bss", ".data.rel.ro"):
+                        for line in sec_out.splitlines():
+                            cols = line.split()
+                            if len(cols) >= 7 and cols[1] == forbidden_sec:
+                                self.assertEqual(int(cols[5], 16), 0, f"Non-empty {forbidden_sec} in {src.name}")
+
+                    sym_out = subprocess.run(["llvm-objdump-21", "-t", str(obj)], check=True, capture_output=True, text=True).stdout
+                    for line in sym_out.splitlines():
+                        if "*UND*" in line:
+                            sym = line.split()[-1]
+                            self.assertTrue(
+                                any(sym.startswith(p) for p in allowed_prefixes),
+                                f"Disallowed undefined symbol '{sym}' in {src.name}",
+                            )
+                            if sym.startswith("fw_"):
+                                self.assertIn(sym, FW_FUNCS)
+
+    @unittest.skipUnless(STOCK_MAIN_BI.exists() and shutil.which("clang"), "stock MAIN and clang required")
+    def test_end_to_end_static_loader_and_dynamic_wl_patch_builds(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="z52_rp_e2e_") as td:
+            td_p = Path(td)
+            # 1. Static full + raw_precapture build
+            static_dir = td_p / "static"
+            combo = resolve_features([*PRESETS["full"], "raw_precapture"])
+            res = PatchBuilder().build_features(combo, out_dir=static_dir, name="full_rp")
+            self.assertLessEqual(res["ram_used_bytes"], 0xD000)
+            self.assertTrue(Path(res["package_output"]).name.endswith(".DO_NOT_FLASH"))
+            self.assertEqual(res["verification"]["status"], "VERIFIED")
+            hooks_c = (static_dir / "gen" / "z52_hooks.c").read_text(encoding="utf-8")
+            self.assertIn("z52_raw_precap_tdec_e_rel_before", hooks_c)
+            self.assertIn("z52_raw_precap_frame_dtor_e_before", hooks_c)
+
+            # 2. Resident Loader v2 build (loader_id=0x325d8374 unchanged; zero z52_still symbols)
+            loader_dir = td_p / "loader"
+            subprocess.run(
+                [sys.executable, "-B", str(ROOT / "patch.py"), "--build-loader", "--out-dir", str(loader_dir)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            l_manifest = json.loads((loader_dir / "loader_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(l_manifest["loader_id"], "0x325d8374")
+            self.assertEqual(l_manifest["abi_version"], 2)
+            for sym in l_manifest["symbols"]:
+                self.assertFalse(sym.startswith("z52_still_"), f"Unexpected z52_still symbol in loader: {sym}")
+                self.assertFalse(sym.startswith("z52_raw_precap_"), f"Unexpected raw_precapture symbol in loader: {sym}")
+
+            # 3. Dynamic WL.PATCH for full + raw_precapture verified against Loader v2 manifest
+            sd_dir = td_p / "sd"
+            subprocess.run(
+                [
+                    sys.executable, "-B", str(ROOT / "patch.py"),
+                    "--build-patch",
+                    "--preset", "full",
+                    "--features", "raw_precapture",
+                    "--name", "full-rp",
+                    "--loader-manifest", str(loader_dir / "loader_manifest.json"),
+                    "--out-dir", str(sd_dir),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            p_manifest = json.loads((sd_dir / "patch_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(p_manifest["header"]["data_size"], 0)
+            self.assertEqual(p_manifest["header"]["bss_size"], 0)
+            self.assertEqual(p_manifest["header"]["loader_id"], "0x325d8374")
+            self.assertEqual(len(p_manifest["hooks"]), 57)
+            self.assertIn("raw_precapture", p_manifest["features"])
+            rp_ram = p_manifest["ram_slots"]["raw_precapture"]
+            self.assertLessEqual(rp_ram["offset"] + rp_ram["size"], 0xD000)
+
+
+if __name__ == "__main__":
+    unittest.main()

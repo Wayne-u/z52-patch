@@ -8,6 +8,7 @@ from .core.gate.feature import GateFeature
 from .core.ui_zh.feature import UiZhFeature
 from .display.false_color.feature import FalseColorFeature
 from .photo.photo_lut.feature import PhotoLutFeature
+from .photo.raw_precapture.feature import RawPrecaptureFeature
 from .video.log.feature import LogFeature
 from .video.log_lut.feature import VideoLogLutFeature
 from .video.nraw_opengate.feature import NrawOpengateFeature
@@ -24,6 +25,7 @@ ALL_FEATURES: tuple[type[Feature], ...] = (
     ShutterSoundFeature,
     PhotoLutFeature,
     NrawOpengateFeature,
+    RawPrecaptureFeature,
 )
 
 FEATURE_ORDER: tuple[str, ...] = tuple(cls.name for cls in ALL_FEATURES)
