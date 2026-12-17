@@ -470,21 +470,6 @@ void z52_disp_va_clear_m0_custom(uint32_t owner) {
     z52_disp_va_invalidate_cb();
 }
 
-uint32_t z52_disp_va_is_video_nlog_tone(void) {
-    uint32_t vft = *(volatile const uint32_t *)(uintptr_t)FW_VIDEO_FILE_TYPE_VA;
-    uint64_t tone_va = 0ULL;
-    switch (vft) {
-    case 3u: tone_va = FW_TONE_H265_MOV_VA; break;
-    case 4u: tone_va = FW_TONE_H265_MP4_VA; break;
-    case 5u: tone_va = FW_TONE_RAW2_VA;     break;
-    case 6u: tone_va = FW_TONE_NRAW_VA;     break;
-    default:
-        return 0u;
-    }
-    uint32_t tone_mode = *(volatile const uint32_t *)(uintptr_t)tone_va;
-    return (tone_mode == FW_TONE_MODE_NLOG) ? 1u : 0u;
-}
-
 /* ---- BT.601 Full-Range RGB <-> YCbCr & PWL Evaluators for Fitter ---- */
 
 static void eval_zlut_rgb_u8(

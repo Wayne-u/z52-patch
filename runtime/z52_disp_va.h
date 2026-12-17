@@ -141,9 +141,6 @@ void     z52_disp_va_set_m0_from_m1_baseline(uint32_t owner);
 /* Release Mode-0 custom override for `owner` and restore exact stock Z5 II Mode-0 tables. */
 void     z52_disp_va_clear_m0_custom(uint32_t owner);
 
-/* Query whether the active video file type is currently configured for N-Log tone mode. */
-uint32_t z52_disp_va_is_video_nlog_tone(void);
-
 /* Fit any 17^3 BT.601 full-range YCbCr .ZLUT into an EXPEED 7 hardware View Assist bundle. */
 void     z52_disp_va_fit_zlut(const uint8_t *lut_table, uint32_t lut_crc, z52_va_bundle_t *out);
 

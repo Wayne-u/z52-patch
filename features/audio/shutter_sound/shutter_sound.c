@@ -1,23 +1,10 @@
 #include "shutter_sound.h"
+#include "z52_mem.h"
 #include "z52_persist.h"
 #include "shutter_pcm.h"
 
 _Static_assert(Z52_SHUTTER_PCM_BYTES <= FW_SHUTTER1_BYTES, "Preset PCM exceeds Slot 8 buffer");
 _Static_assert(Z52_SHUTTER_PCM_BYTES <= FW_SHUTTER2_BYTES, "Preset PCM exceeds Slot 9 buffer");
-
-/*
- * Mandatory AArch64 D-cache clean for AUDIO_IF HDMAC DMA coherency.
- * Cleans every 64-byte cache line covering [addr, addr + len) to Point of Coherency
- * and completes with a full-system data synchronization barrier.
- */
-static void z52_dcache_clean(const void *addr, uint32_t len) {
-    uintptr_t p   = (uintptr_t)addr & ~63ULL;
-    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
-    for (; p < end; p += 64u) {
-        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
-    }
-    __asm__ volatile("dsb sy" ::: "memory");
-}
 
 /* Volatile byte copy/zero helpers (prevents compiler emitting external memcpy/memset calls) */
 static void copy_u8_to_vol(volatile uint8_t *dst, const uint8_t *src, uint32_t len) {
@@ -130,8 +117,8 @@ static void z52_shutter_redirect_dynamic_slots(volatile z52_shutter_sound_ram_t 
     }
     ram->state.slots_redirected = redir_mask;
     __asm__ volatile("dmb ishst" ::: "memory");
-    z52_dcache_clean((const void *)(uintptr_t)FW_AUDIO_SLOTS_VA,
-                     FW_AUDIO_SLOT_COUNT * (uint32_t)sizeof(z52_shutter_slot_desc_t));
+    z52_mem_dcache_clean((const void *)(uintptr_t)FW_AUDIO_SLOTS_VA,
+                         FW_AUDIO_SLOT_COUNT * (uint32_t)sizeof(z52_shutter_slot_desc_t));
 }
 
 static void z52_shutter_restore_dynamic_slots(volatile z52_shutter_sound_ram_t *ram) {
@@ -155,8 +142,8 @@ static void z52_shutter_restore_dynamic_slots(volatile z52_shutter_sound_ram_t *
     }
     ram->state.slots_redirected = 0u;
     __asm__ volatile("dmb ishst" ::: "memory");
-    z52_dcache_clean((const void *)(uintptr_t)FW_AUDIO_SLOTS_VA,
-                     FW_AUDIO_SLOT_COUNT * (uint32_t)sizeof(z52_shutter_slot_desc_t));
+    z52_mem_dcache_clean((const void *)(uintptr_t)FW_AUDIO_SLOTS_VA,
+                         FW_AUDIO_SLOT_COUNT * (uint32_t)sizeof(z52_shutter_slot_desc_t));
 }
 
 /*
@@ -211,14 +198,14 @@ static void z52_shutter_apply_preset(volatile z52_shutter_sound_ram_t *ram, uint
     if (FW_SHUTTER1_BYTES > Z52_SHUTTER_PCM_BYTES) {
         zero_u8_vol(slot8 + Z52_SHUTTER_PCM_BYTES, FW_SHUTTER1_BYTES - Z52_SHUTTER_PCM_BYTES);
     }
-    z52_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER1_VA, FW_SHUTTER1_BYTES);
+    z52_mem_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER1_VA, FW_SHUTTER1_BYTES);
 
     /* 2. Overwrite DRAM Slot 9 (7,744 B, trailing 32 B zero-filled) + mandatory D-cache clean */
     copy_u8_to_vol(slot9, pcm, Z52_SHUTTER_PCM_BYTES);
     if (FW_SHUTTER2_BYTES > Z52_SHUTTER_PCM_BYTES) {
         zero_u8_vol(slot9 + Z52_SHUTTER_PCM_BYTES, FW_SHUTTER2_BYTES - Z52_SHUTTER_PCM_BYTES);
     }
-    z52_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER2_VA, FW_SHUTTER2_BYTES);
+    z52_mem_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER2_VA, FW_SHUTTER2_BYTES);
 
     /* 3. Lazily back up & redirect populated shutter slots 0..7 (real HW SNOR_USER 0x54).
      *    Note: sound_id 26 (0x0A1C31B680, 17,024 B) is a warning/test tone, never touched. */
@@ -236,10 +223,10 @@ static void z52_shutter_restore_stock(volatile z52_shutter_sound_ram_t *ram) {
 
     /* 1. Restore stock .rodata -> DRAM Slot 8 & Slot 9 + mandatory D-cache clean */
     copy_u8_to_vol(slot8, ro1, FW_SHUTTER1_BYTES);
-    z52_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER1_VA, FW_SHUTTER1_BYTES);
+    z52_mem_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER1_VA, FW_SHUTTER1_BYTES);
 
     copy_u8_to_vol(slot9, ro2, FW_SHUTTER2_BYTES);
-    z52_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER2_VA, FW_SHUTTER2_BYTES);
+    z52_mem_dcache_clean((const void *)(uintptr_t)FW_DRAM_SHUTTER2_VA, FW_SHUTTER2_BYTES);
 
     /* 2. Restore original dynamic slots 0..7 pointers & lengths */
     z52_shutter_restore_dynamic_slots(ram);

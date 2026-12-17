@@ -154,6 +154,19 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 | 伪色闪烁、实机掉帧、JPEG 重复套色 | 查[格式、裁剪、防重复处理与缓存维护](Z52_ISP_DISP_COLOR_RE.md)。QEMU 无法复现实机 NC 访存代价，JPEG 寄存器桩无法验证成片。 |
 | 返回取景卡死 | 以 4K 16:9 为对照，记录画幅、帧率、切换顺序及停机阶段。查下方回归记录。 |
 
+## 架构审计、持久化修复与保存收紧回归（`architecture-cleanup`）
+
+在保持 `build/nraw-safe/` 常驻 Loader 完全冻结的前提下，完成全模块隔离审计、Word 2 首次初始化旧版照片 LUT 迁移保护、N-RAW 兼容保存零拷贝快路径与 DISARM 范围收紧，以及经证实的冗余代码清理。产物位于 `build/architecture-cleanup/`，不覆盖基线目录。
+
+- **Loader 一致性**：对照重建的 `build/architecture-cleanup/loader/eg2270_loader.bi` 与 `build/nraw-safe/loader/eg2270_loader.bi` 逐字节一致（SHA-256 均为 `cfdb40c3ec234c05d063afb4e7d690a13edf7daeea14664616ebfb8332dcfcc6`，`loader_id = 0x2bad793d`，ABI v1，63/64 槽）。**已刷入 `0x2bad793d` Loader 的机身无需重刷，直接替换 `Z52/WL.PATCH` 即可。**
+- **宿主测试**：`python3 tools/selftest.py` 五阶段通过，含 **73 项宿主单测**（新增 `tests/test_architecture_audit.py` 8 项回归：Loader 边界与逐字节一致性、Word 2 首次初始化迁移与跨模块隔离、N-RAW 零拷贝快路径/DISARM 安全保存/多配置组独立性/手动选择覆盖自动恢复、全预设 Pure-RO 与 RAM `< +0xD000` 边界）。`WL.PATCH` 为 `246,896 B`（代码 `246,832 B`，`data=0 B`，`bss=0 B`，CRC32 `0xd5568e34`，6 ticks，109 hooks，6 menus，28 runtime `.data` patches）；静态 `full` 代码洞 `258,306 B`（RAM `39,056 B`）。全部固件包保留 `.DO_NOT_FLASH`。
+- **无头 QEMU**（SD 桩 + TCG 计时）：
+  - Loader 状态机依次验证 `NO_FILE`、`SKIPPED`（`WL.SKIP`）、`BAD_ID`、`BAD_CRC` 均 `loaded=false`、`tick_cnt=0`、`hook_cnt=0`，加载新 `WL.PATCH` 返回 `OK`（`loaded=true`、`crc32=0xd5568e34`、`tick_cnt=6`、`hook_cnt=109`）；
+  - 稳态默认 4K 16:9 下 `nraw_shadow_saves=0`；`force_apply=1` 切换 `4K 3:2 (4032×2688)` → `6K 16:9 (6048×3402)` → `6K 3:2 (6048×4032)` → `4K 16:9 (4032×2268)` 全部正确应用；
+  - 视频菜单进入与退出恢复取景（`video_entry_cnt=2`，`1024×682`）；
+  - 写入含旧版照片 LUT 与双字设置的 SNOR 后正常关机（`power=off`）并冷启动静态 `full`，`w1_after_reboot=0xc0a12001`、`w2_after_reboot=0x14a01201`，`photo_lut.mode=2`、`log_lut.mode=1` 完整恢复且取景正常。
+- **实机待确认**：物理 SD 卡（FAT32/exFAT）加载与短名回退、旧版照片 LUT 实机跨版本升级迁移、视频拨杆下无卡/带卡冷启动、N-RAW 实际录制文件尺寸与带宽散热，以及 MP4 代理（仅改 SPS SAR 27:32，编码仍为 1920×1080）完整上下视野仍需实机验证。
+
 ## N-RAW 视频冷启动与原厂兼容保存
 
 **交接基线**为 `nraw-safe`。保留现有常驻 Loader 的功能边界，禁止恢复下节旧版的常驻 6K 特判。无补丁时由原厂解释已保存的设置，兼容保存和恢复由已加载的补丁负责。代理目前只修改 H.264 SPS 的 SAR，原生 3:2 编码和 H.265 OpenGate 均未实现。详见[代理限制与验证方法](Z52_IMX410_SENSOR_MODES.md#mp4-代理的限制与验证方法)。

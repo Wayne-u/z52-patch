@@ -453,7 +453,7 @@ static void lv_apply_false_color(
 
 #endif
 
-/* Check 4-slot ring guard: returns 1 if this exact buffer was already graded. */
+/* Check 8-slot ring guard: returns 1 if this exact buffer was already graded. */
 static int lv_guard_check(
     const z52_lv_pipe_cache_t *c,
     uint64_t y_pa, uint64_t uv_pa,
@@ -480,7 +480,7 @@ static int lv_guard_check(
     return 0;
 }
 
-/* Record graded buffer into 4-slot ring (updating matching PA slot in-place). */
+/* Record graded buffer into 8-slot ring (updating matching PA slot in-place). */
 static void lv_guard_record(
     z52_lv_pipe_cache_t *c,
     uint64_t y_pa, uint64_t uv_pa,
@@ -616,7 +616,7 @@ static void lv_pipe_grade_frame(
         return;
     }
 
-    /* 4-slot double-grade ring guard: invalidate ONLY the 8 sample cache lines (~1 us). */
+    /* 8-slot double-grade ring guard: invalidate ONLY the 8 sample cache lines (~1 us). */
     uint32_t cur_gen = lv->lut_gen;
     uint32_t crop_xy = crop_x0 | (crop_w << 16);
     uint32_t crop_wh = crop_h | ((uint32_t)is_nv12 << 16);
@@ -642,7 +642,7 @@ static void lv_pipe_grade_frame(
         is_nv12,
         cache->fc_y, cache->fc_cb, cache->fc_cr);
 
-    /* Record 4-slot ring guard fingerprint & diagnostics */
+    /* Record 8-slot ring guard fingerprint & diagnostics */
     uint32_t post_fp = lv_sample_fp(y_crop, uv_crop, crop_w, crop_h, ystride, uvstride, is_nv12, 0);
     lv_guard_record(cache, y_pa, uv_pa, fc_va, Z52_LV_OWNER_FC, cur_gen,
                     crop_xy, crop_wh, pre_fp, post_fp);

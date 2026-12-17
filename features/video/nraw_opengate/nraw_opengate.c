@@ -1,7 +1,7 @@
 #include "nraw_opengate.h"
 #include "nraw_plan.h"
+#include "z52_mem.h"
 #include "z52_menu_kit.h"
-#include "z52_mmu_addrs.h"
 #include "z52_nraw_vft_fsfr_gen.h"
 
 typedef uint64_t (*nctg_fn_t)(
@@ -11,21 +11,7 @@ typedef uint64_t (*nctg_fn_t)(
 /* ---- Low-level DRAM & atomic helpers (100% pure-RO) ---- */
 
 static inline uint32_t dram_ptr_ok(uint64_t va, uint64_t len) {
-    if (va == 0ULL || len == 0ULL || va + len < va) {
-        return 0u;
-    }
-    uint64_t end = va + len;
-    /* System DRAM (0x0A00..0x0A40) and its WB cacheable alias (0x0E00..0x0E40) */
-    if ((va >= FW_MMU_SYS_PA_BASE && end <= FW_MMU_SYS_PA_LIMIT) ||
-        (va >= FW_MMU_SYS_CACHE_BASE && end <= FW_MMU_SYS_CACHE_LIMIT)) {
-        return 1u;
-    }
-    /* Image Bank DRAM (0x0840..0x0900) and its WB cacheable alias (0x0C40..0x0D00) */
-    if ((va >= FW_MMU_IMG_PA_BASE && end <= FW_MMU_IMG_PA_LIMIT) ||
-        (va >= FW_MMU_IMG_CACHE_BASE && end <= FW_MMU_IMG_CACHE_LIMIT)) {
-        return 1u;
-    }
-    return 0u;
+    return (z52_mem_to_pa(va, len) != 0ULL) ? 1u : 0u;
 }
 
 static inline uint8_t rd8(uint64_t va) {
@@ -540,31 +526,47 @@ static uint32_t og_restore_tag(uint32_t fmt, uint32_t rate) {
     return fmt && rate >= 6u && rate <= 8u ? 16u | ((rate - 6u) << 2) | fmt : 0u;
 }
 
-static int og_shadow_bank(volatile uint32_t *dst, volatile const uint32_t *src) {
-    uint16_t first = 0, second = 0;
-    z52_persist_decode_word(src[OG_FORMAT], &first);
-    z52_persist_decode_word(src[OG_RESTORE], &second);
-    uint32_t fmt = (first >> Z52_PERSIST_OPENGATE_SHIFT) & Z52_PERSIST_OPENGATE_MASK;
+static int og_bank_needs_shadow(
+    volatile const uint32_t *src, int og_enabled,
+    uint32_t *out_size, uint32_t *out_rate, uint32_t *out_prev, uint32_t *out_tag) {
+    uint16_t first = 0u, second = 0u;
+    int w1_ok = (z52_persist_classify_word(src[OG_FORMAT], &first) == Z52_PERSIST_WORD_VALID);
+    int w2_ok = (z52_persist_classify_word(src[OG_RESTORE], &second) == Z52_PERSIST_WORD_VALID);
+    uint32_t fmt  = w1_ok ? (((uint32_t)first >> Z52_PERSIST_OPENGATE_SHIFT) & Z52_PERSIST_OPENGATE_MASK) : 0u;
     uint32_t size = src[OG_SIZE], rate = src[OG_RATE];
-    uint32_t prev = (second >> Z52_PERSIST2_NRAW_SHIFT) & Z52_PERSIST2_NRAW_MASK;
-    uint32_t tag = og_restore_tag(fmt, rate);
+    uint32_t prev = w2_ok ? (((uint32_t)second >> Z52_PERSIST2_NRAW_SHIFT) & Z52_PERSIST2_NRAW_MASK) : 0u;
+    uint32_t tag  = og_restore_tag(fmt, rate);
+
     if (size != 6u) {
         if (size != 4u) return 0;
         /* An inactive user bank may already contain a serialized 6K choice. */
         if (fmt >= Z52_NRAW_FMT_6K_16_9 && prev != tag) tag = 0u;
+        /* When OpenGate is disabled/DISARMED, avoid creating a new tag on an
+         * already-safe size=4 bank; still clear stale tags. */
+        if (!og_enabled && fmt == Z52_NRAW_FMT_4K_3_2_OG && prev == 0u) return 0;
         if (prev == tag) return 0;
     } else if (fmt < Z52_NRAW_FMT_6K_16_9) {
         tag = 0u;
     }
+
+    *out_size = size;
+    *out_rate = rate;
+    *out_prev = prev;
+    *out_tag  = tag;
+    return 1;
+}
+
+static void og_shadow_bank_apply(
+    volatile uint32_t *dst, volatile const uint32_t *src,
+    uint32_t size, uint32_t rate, uint32_t prev, uint32_t tag) {
     for (unsigned j = 0; j < FW_OG_BANK_BYTES / 4; j++) dst[j] = src[j];
     dst[OG_SIZE] = 4u;
     if (size == 6u && (rate < 6u || rate > 8u)) dst[OG_RATE] = 6u;
     if (prev != tag) {
-        second &= ~(Z52_PERSIST2_NRAW_MASK << Z52_PERSIST2_NRAW_SHIFT);
-        dst[OG_RESTORE] = z52_persist_encode_word(src[OG_RESTORE],
-            second | (tag << Z52_PERSIST2_NRAW_SHIFT));
+        dst[OG_RESTORE] = z52_persist2_update_word(
+            src[OG_RESTORE], src[OG_FORMAT],
+            Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, tag);
     }
-    return 1;
 }
 
 void z52_og_settings_before(uint64_t *regs) {
@@ -573,23 +575,42 @@ void z52_og_settings_before(uint64_t *regs) {
         !dram_ptr_ok(image, 16) || !dram_ptr_ok(hdr, 32) ||
         rd64(image) != FW_OG_SETTINGS_BASE || rd32(image + 8) != FW_OG_SETTINGS_LEN ||
         rd32(hdr) != FW_OG_SETTINGS_COUNT || rd64(hdr + 8) != FW_OG_SETTINGS_TABLE) return;
+
+    int og_enabled = z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW);
+    uint32_t b_size[FW_OG_BANK_COUNT], b_rate[FW_OG_BANK_COUNT];
+    uint32_t b_prev[FW_OG_BANK_COUNT], b_tag[FW_OG_BANK_COUNT];
+    unsigned need_mask = 0u;
+
+    /* Pass 1: zero-copy validation & read-only scan of all 6 settings banks. */
+    for (unsigned i = 0; i < FW_OG_BANK_COUNT; i++) {
+        uint64_t desc_va = FW_OG_SETTINGS_TABLE + 24u * (FW_OG_BANK_FIRST + i);
+        uint64_t bank_va = rd64(desc_va);
+        uint32_t bank_sz = (uint32_t)rd64(desc_va + 8u);
+        if (bank_va != FW_OG_BANK_BASE + i * FW_OG_BANK_BYTES ||
+            bank_sz != FW_OG_BANK_BYTES) return;
+        if (og_bank_needs_shadow((volatile const uint32_t *)(uintptr_t)bank_va, og_enabled,
+                                 &b_size[i], &b_rate[i], &b_prev[i], &b_tag[i])) {
+            need_mask |= (1u << i);
+        }
+    }
+    if (!need_mask) return; /* Fast path: 0 bytes copied, 100% stock save */
+
+    /* Pass 2: copy descriptors and only the bank(s) needing compatibility conversion. */
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    nraw_og_init_if_needed(st);
     volatile z52_og_snapshot_t *s = &st->snapshots[nraw_og_cpu_slot()];
     for (unsigned i = 0; i < FW_OG_SETTINGS_COUNT; i++)
         for (unsigned j = 0; j < 3; j++)
-            s->descriptors[i][j] = rd64(FW_OG_SETTINGS_TABLE + 24u*i + 8u*j);
-    unsigned changed = 0;
+            s->descriptors[i][j] = rd64(FW_OG_SETTINGS_TABLE + 24u * i + 8u * j);
     for (unsigned i = 0; i < FW_OG_BANK_COUNT; i++) {
-        volatile uint64_t *block = s->descriptors[FW_OG_BANK_FIRST + i];
-        if (block[0] != FW_OG_BANK_BASE + i * FW_OG_BANK_BYTES ||
-            (uint32_t)block[1] != FW_OG_BANK_BYTES) return;
-        if (og_shadow_bank(s->banks[i], (volatile const uint32_t *)(uintptr_t)block[0])) {
+        if ((need_mask & (1u << i)) != 0u) {
+            volatile uint64_t *block = s->descriptors[FW_OG_BANK_FIRST + i];
+            og_shadow_bank_apply(s->banks[i], (volatile const uint32_t *)(uintptr_t)block[0],
+                                 b_size[i], b_rate[i], b_prev[i], b_tag[i]);
             block[0] = (uintptr_t)s->banks[i];
-            changed++;
         }
     }
-    if (!changed) return;
-    for (unsigned i = 0; i < 4; i++) s->header[i] = rd64(hdr + 8u*i);
+    for (unsigned i = 0; i < 4; i++) s->header[i] = rd64(hdr + 8u * i);
     s->header[1] = (uintptr_t)s->descriptors;
     st->shadow_saves++;
     __asm__ volatile("dmb ishst" ::: "memory");
@@ -624,7 +645,8 @@ void z52_nraw_opengate_tick(void) {
     og_restore_once(st);
     uint32_t q = z52_feature_enabled(Z52_FEAT_NRAW_TIERS) ? st->quality_mode : 0u;
     uint32_t factor = og_in_movie_nraw(st) ? quality_to_tenc_factor(q) : 15u;
-    if (factor != st->applied_tenc_factor) {
+    uint32_t prev_factor = st->applied_tenc_factor;
+    if (factor != prev_factor) {
         nraw_og_backup_stock(st);
         write_tenc_factor(factor == 15u ? st->stock_tenc0_idx7 : factor,
                           factor == 15u ? st->stock_tenc1_idx7 : factor);
@@ -638,7 +660,9 @@ void z52_nraw_opengate_tick(void) {
     }
     uint32_t w, h;
     format_to_dims(st->applied_format, &w, &h);
-    update_bitrate_estimate(st, w, h, factor);
+    if (w != st->active_w || h != st->active_h || factor != prev_factor) {
+        update_bitrate_estimate(st, w, h, factor);
+    }
 }
 
 /* Only the second comparison decides the rebuild. Capture the decision
@@ -806,10 +830,6 @@ void z52_nraw_format_menu_pick(uint32_t mode) {
 
 /* ---- Native Frame size/frame rate (0x113) integration (z63patch-style unified list) ---- */
 
-static void store_nraw_label(const char *txt, uint32_t slot) {
-    z52_menu_set_label(txt, slot);
-}
-
 static void show_and_enable_item(void *window, uint32_t item_id, uint32_t hide) {
     int32_t ridx = fw_row_index(window, item_id);
     if (ridx >= 0) {
@@ -850,7 +870,7 @@ uint64_t z52_fsfr_entry(void *window) {
     uint32_t vft = fw_prop_get(FW_PROP_VIDEO_FILE_TYPE);
     if (vft == Z52_VIDEO_FILE_TYPE_NRAW) {
         for (uint32_t i = 0u; i < 9u; i++) {
-            store_nraw_label(k_fsfr_labels[i], fsfr_slot_for_idx(i));
+            z52_menu_set_label(k_fsfr_labels[i], fsfr_slot_for_idx(i));
         }
     }
 

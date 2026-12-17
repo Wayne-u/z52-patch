@@ -175,14 +175,15 @@ static void photo_lut_sync_from_persist(void) {
     uint16_t raw2 = 0u;
     if (z52_persist2_read_raw(&raw2)) {
         uint32_t m = ((uint32_t)raw2 >> Z52_PERSIST2_PHOTO_LUT_SHIFT) & Z52_PERSIST2_PHOTO_LUT_MASK;
-        if (m <= Z52_PHOTO_LUT_MODE_MAX) {
-            st->persist_loaded = 1u;
-            st->mode           = m;
-            st->tick_div       = 0u;
-            photo_lut_dmb_ishst();
-            if (m != Z52_PHOTO_LUT_MODE_OFF) {
-                z52_gate_arm_from_menu();
-            }
+        if (m > Z52_PHOTO_LUT_MODE_MAX) {
+            m = Z52_PHOTO_LUT_MODE_OFF;
+        }
+        st->persist_loaded = 1u;
+        st->mode           = m;
+        st->tick_div       = 0u;
+        photo_lut_dmb_ishst();
+        if (m != Z52_PHOTO_LUT_MODE_OFF) {
+            z52_gate_arm_from_menu();
         }
         return;
     }
@@ -289,10 +290,12 @@ void z52_photo_lut_tick(void) {
         }
     }
 
-    /* Initial 8-slot scan, explicit rescan_req, or QSD2 VFS hot-reload */
+    /* Initial 8-slot scan (deferred while INERT & OFF to avoid pointless boot SD probes),
+     * explicit rescan_req, or QSD2 VFS hot-reload */
     int did_rescan = 0;
     uint32_t vfs_gen = z52_lut_vfs_generation();
-    if (!st->scan_done || st->rescan_req != 0u || vfs_gen != st->last_vfs_gen) {
+    if (st->rescan_req != 0u || vfs_gen != st->last_vfs_gen ||
+        (!st->scan_done && (z52_is_armed() || st->mode >= 1u))) {
         photo_lut_scan_slots(st);
         did_rescan = 1;
     }
