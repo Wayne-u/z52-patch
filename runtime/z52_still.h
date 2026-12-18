@@ -68,6 +68,7 @@ typedef struct z52_still_id_summary {
     uint32_t group_count;
     uint32_t total_members;
     uint32_t raw_id;       /* First valid RAW (kind==2) ID or Z52_STILL_FILE_ID_INVALID */
+    uint32_t backup_raw_id; /* Second SD slot can reserve another NEF in G1 */
     uint32_t jpg_id;       /* First valid JPEG (kind==0) ID or Z52_STILL_FILE_ID_INVALID */
     uint32_t raw_count;
     uint32_t jpg_count;

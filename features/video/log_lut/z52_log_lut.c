@@ -279,8 +279,9 @@ void z52_log_lut_tick(void) {
     st->tick_div  = 0u;
 
     uint32_t vfs_gen = z52_lut_vfs_generation();
+    /* OFF and built-in Rec.709 need no SD probes on first load. */
     if (st->rescan_req != 0u || vfs_gen != st->last_vfs_gen ||
-        (st->scan_done == 0u && (z52_is_armed() || st->mode >= Z52_LUT_VIDEO_SLOT_MIN))) {
+        (st->scan_done == 0u && st->mode >= Z52_LUT_VIDEO_SLOT_MIN)) {
         log_lut_scan_slots(st);
     }
 

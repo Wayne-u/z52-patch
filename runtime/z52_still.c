@@ -263,6 +263,7 @@ void z52_still_parse_id_group(const void *id_buf, z52_still_id_summary_t *out) {
     out->group_count   = 0u;
     out->total_members = 0u;
     out->raw_id        = Z52_STILL_FILE_ID_INVALID;
+    out->backup_raw_id = Z52_STILL_FILE_ID_INVALID;
     out->jpg_id        = Z52_STILL_FILE_ID_INVALID;
     out->raw_count     = 0u;
     out->jpg_count     = 0u;
@@ -290,6 +291,8 @@ void z52_still_parse_id_group(const void *id_buf, z52_still_id_summary_t *out) {
             if (kind == Z52_STILL_FILE_KIND_RAW) {
                 if (out->raw_id == Z52_STILL_FILE_ID_INVALID) {
                     out->raw_id = fid;
+                } else if (fid != out->raw_id && out->backup_raw_id == Z52_STILL_FILE_ID_INVALID) {
+                    out->backup_raw_id = fid;
                 }
                 out->raw_count++;
             } else if (kind == Z52_STILL_FILE_KIND_JPEG) {

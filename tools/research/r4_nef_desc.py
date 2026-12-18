@@ -6,6 +6,8 @@ No firmware edits, no build artifacts, no hardware access.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import struct
 import sys
 from pathlib import Path
@@ -319,7 +321,7 @@ def parse_nef_header(buf: bytes, chunk0_len: int, prev1_len: int, chunk1_off: in
 # ---------------------------------------------------------------------------
 
 
-def emulate_slices(img: Image) -> None:
+def emulate_slices(img: Image, patch_manifest: Path | None = None) -> None:
     try:
         import unicorn as uc
         from unicorn import arm64_const as reg
@@ -574,6 +576,53 @@ def emulate_slices(img: Image) -> None:
 
     cpu.mem_write(thumb_buf, b"\xff\xd8" + b"\xaa" * 0xFC + b"\xff\xd9")
 
+    # Optional end-to-end check of the *built* P3/P4 callbacks against stock
+    # NEF generation. Capture registrations only, with no UI or scheduler.
+    callbacks: dict[tuple[int, int], int] = {}
+    regs = scratch + 0x371000
+    strip = scratch + 0x373000
+    if patch_manifest:
+        from firmware.z52_c120.symbols import FW_FUNCS, STATE_RAM_VA
+        from z52patch.wl_patch import unpack_wl_patch, verify_loader_manifest, verify_wl_patch_against_manifest
+
+        doc = json.loads(patch_manifest.read_text(encoding="utf-8"))
+        raw = (patch_manifest.parent / doc["wl_patch_file"]).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == doc["wl_patch_sha256"], "Wrong patch manifest")
+        loader = verify_loader_manifest(doc["pairing"]["loader_manifest"])
+        hdr = verify_wl_patch_against_manifest(raw, loader)
+        _, code, _ = unpack_wl_patch(raw)
+        cpu.mem_write(hdr.load_va, code)
+        cpu.mem_map(STATE_RAM_VA, 0x10000)
+        state = doc["ram_slots"]["raw_precapture"]["va"]
+        # Z5RP v1/v2 offsets in raw_precapture.h (one committed frame after TDEC).
+        frame, active = state + 504, state + 156
+        api, stub = scratch + 0x370000, stop + 0x1000
+        cpu.mem_map(stub, 0x1000)
+        ticks: list[int] = []
+
+        def register(m, addr, size, user):
+            a, b, c = (m.reg_read(reg.UC_ARM64_REG_X0 + i) for i in range(3))
+            if addr == stub:
+                ticks.append(a)
+            else:
+                callbacks[a, b] = c
+            m.reg_write(reg.UC_ARM64_REG_X0, 0)
+            # Stop before the generated menu table writes.
+            done = len(callbacks) == len(doc["hooks"])
+            m.reg_write(reg.UC_ARM64_REG_PC, stop if done else m.reg_read(reg.UC_ARM64_REG_LR))
+
+        cpu.hook_add(uc.UC_HOOK_CODE, register, begin=stub, end=stub + 4)
+        free_va = FW_FUNCS["fw_he_strip_free"]
+        cpu.hook_add(uc.UC_HOOK_CODE, make_stub(0), begin=free_va, end=free_va)
+        put(api, hdr.abi_version)
+        put(api + 4, loader.api_size)
+        put(api + 8, hdr.loader_id)
+        put(api + 32, stub, 8)
+        put(api + 40, stub + 4, 8)
+        run(hdr.entry_va, api)
+        run(ticks[doc["ticks"].index("z52_raw_precap_tick")])
+        require(get(state) == 0x5A355250 and get(state + 4) in (1, 2), "Unknown Z5RP layout")
+
     def run_nef_case(
         label: str,
         cat: int,
@@ -669,7 +718,21 @@ def emulate_slices(img: Image) -> None:
         require(wmode == 1, f"Expected RAW write mode 1, got {wmode}")
 
         # Optional handoff patch in window (after 0x40E7EAB4, before 0x40E7EAE0)
-        if handoff == "redirect_entry":
+        use_patch = patch_manifest is not None and fix_crop and not keep_aux_ptrs
+        if use_patch:
+            put(R + 0x6C0, strip, 8)
+            put(active, 1)
+            cpu.mem_write(frame, struct.pack("<QQQIIII8B", R, M, strip, 1, 1, 0x03200022, 0xFFFFFFFF,
+                                             1, 2, 1, 1, 0x10, 1, 0, 0))
+            put(frame + 56, 0xFFFFFFFF)  # no backup
+            cpu.mem_write(frame + 64, struct.pack("<IIHH4xQII", 3, raw_bit_code, 6064, 4040, raw_buf, 9186816, 0))
+            put(M + 0x2AC, 0)  # let the real before hook set metadata
+            call_args = struct.pack("<QQQ", 0, 1, entry + 0x48)
+            frees = stub_hits.get(free_va, 0)
+            cpu.mem_write(regs, call_args)
+            run(callbacks[33, 0], regs)
+            require(get(entry, 8) == frame + 64, "P3 did not redirect the descriptor")
+        elif handoff == "redirect_entry":
             # Populate external 32-byte RAW desc (simulating per-frame record / E+0x30)
             cpu.mem_write(ext_raw_desc, struct.pack("<IIHH4xQII", 3, raw_bit_code, 6064, 4040, raw_buf, 9186816, 0))
             put(entry + 0x00, ext_raw_desc, 8)
@@ -693,6 +756,15 @@ def emulate_slices(img: Image) -> None:
 
         # Run stock 0x406CB9C8(grp=0, mode=1, entry+0x48)
         hdr_len = run(0x406CB9C8, 0, 1, entry + 0x48)
+        require(hdr_len > 0 and hdr_len % 512 == 0 and hdr_len == get(entry + 0x2AC),
+                f"{label}: unexpected NEF header length {hdr_len:#x}")
+        require(get(entry + 0x48) == 0x03200022 and get(entry + 0x50, 8) == M,
+                f"{label}: file ID or M changed before G1 write")
+        if use_patch:
+            put(regs, hdr_len, 8)
+            run(callbacks[33, 1], regs)
+            cpu.mem_write(regs, call_args)
+            run(callbacks[34, 0], regs)
         total_size = get(entry + 0x78, 8)
         chunk0_len = get(entry + 0x9C)
         chunk1_len = get(entry + 0xA0)
@@ -709,6 +781,15 @@ def emulate_slices(img: Image) -> None:
             if rc == 0:
                 file_pos += length
 
+        if use_patch:
+            strips = [(ptr, length) for _, _, rc, _, ptr, length, _ in chunks if rc == 0 and length == 9186816]
+            print(f"  WL.PATCH {label}: G1 RAW chunks={strips}, frees before write={stub_hits.get(free_va, 0)-frees}")
+            require(strips == [(raw_buf, 9186816)] and stub_hits.get(free_va, 0) == frees,
+                    "G1 RAW pointer lost or strip released before write")
+            put(regs, 0, 8)  # simulated terminal G1 success, no physical media
+            run(callbacks[34, 1], regs)
+            require(stub_hits.get(free_va, 0) == frees + 1 and get(active) == 0 and get(R + 0x6C0, 8) == 0,
+                    "G1 completion did not release exactly one strip")
         require(file_pos == total_size, f"{label}: chunk sum {file_pos} != total_size {total_size}")
         hdr_bytes = bytes(cpu.mem_read(exif_buf, hdr_len))
         parsed = parse_nef_header(hdr_bytes, chunk0_len, get(get(entry + 0x08, 8) + 0x10), chunk1_off)
@@ -852,11 +933,12 @@ def emulate_slices(img: Image) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--emulate", action="store_true", help="Run Unicorn AArch64 instruction slices")
+    parser.add_argument("--patch-manifest", type=Path, help="Also run built RAW P3/P4 hooks for GoodD and GoodE")
     args = parser.parse_args()
     img = Image((ROOT / "unpacked_z52/eg2270_0120i0.bi").read_bytes()[:-2])
     inspect_static(img)
-    if args.emulate:
-        emulate_slices(img)
+    if args.emulate or args.patch_manifest:
+        emulate_slices(img, args.patch_manifest)
 
 
 if __name__ == "__main__":

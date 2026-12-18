@@ -2,7 +2,9 @@
 
 接手任务请先看[开发计划与 Agent 交接](RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md)，本页统一维护正式交互、架构约束、原厂证据和反例。任务依赖、验证样本、验收与回退步骤只在交接稿维护。
 
-> **状态更新（2026-12-18，`HEAD=937519c`）**：已完成 R1–R5、[D0 综合决策](research/raw_precapture/D0.md)、[D0 静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md)（`6c99f81`）、H1 配对检查（`5753bc8`）、**Loader v2**（`6f59a03`，ABI v2、`loader_id=0x325d8374`、73 物理点 → 38 活跃稀疏逻辑槽含 7 个静照槽 `30..36`、通用 `b_cond_skip`）、**`raw_precapture` 模块**（`7b2a05c`，`runtime/z52_still.{h,c}` + `features/photo/raw_precapture/`，默认不进 `full`）、重构清理（`999e772`）及 **v1 兼容彻底清除**（`937519c`）。**宿主（`selftest.py` 5/5 90 测、Unicorn 56/56 含 13 项实编译 C 故障注入、Pure-RO ELF）与无头 QEMU（L3 + Q1 + C15 UI-1..UI-4 / DEMO / `WL.SKIP`）全部通过**；因 `qemu-z63` 无 Z5 II SDHCI 卡仿真（`CARD_INSERTED=0`），真实 DCIM `.NEF`/`.JPG` 落盘与 **实机（O1/T1）完全未测试**，部署 v2 须重刷匹配的 `eg2270_loader.bi` 并更换 `SD:/Z52/WL.PATCH`。
+> **当前风险**　旧版 RAW 预拍实机卡死。P3/P4 生命周期修复通过离线复现，仍待实机验收。见[卡死复盘与复测](DEV_TESTING_AND_PITFALLS.md#raw-预拍卡死与释放模式键)。
+
+> **历史记录（`937519c`）**：已完成 R1–R5、[D0 综合决策](research/raw_precapture/D0.md)、[D0 静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md)（`6c99f81`）、H1 配对检查（`5753bc8`）、**Loader v2**（`6f59a03`，ABI v2、`loader_id=0x325d8374`、73 物理点 → 38 活跃稀疏逻辑槽含 7 个静照槽 `30..36`、通用 `b_cond_skip`）、**`raw_precapture` 模块**（`7b2a05c`，`runtime/z52_still.{h,c}` + `features/photo/raw_precapture/`，默认不进 `full`）、重构清理（`999e772`）及 **v1 兼容彻底清除**（`937519c`）。**宿主（`selftest.py` 5/5 90 测、Unicorn 56/56 含 13 项实编译 C 故障注入、Pure-RO ELF）与无头 QEMU（L3 + Q1 + C15 UI-1..UI-4 / DEMO / `WL.SKIP`）全部通过**；因 `qemu-z63` 无 Z5 II SDHCI 卡仿真（`CARD_INSERTED=0`），真实 DCIM `.NEF`/`.JPG` 落盘与 **实机（O1/T1）完全未测试**，部署 v2 须重刷匹配的 `eg2270_loader.bi` 并更换 `SD:/Z52/WL.PATCH`。
 >
 > [功能清单](FEATURE_STATUS.md) · [仓库规范](../AGENTS.md) · [D0 综合决策](research/raw_precapture/D0.md) · [D0 静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md) · [IMX410 与 N-RAW](Z52_IMX410_SENSOR_MODES.md) · [架构](FEATURES_AND_ARCH.md) · [底层参考](Z52_TECHNICAL_NOTES.md) · [构建与验证记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) · [只读复核工具](../tools/research/verify_raw_precapture.py)
 
@@ -19,7 +21,7 @@
 
 ### 0.1 正式版交互与文件结果
 
-**已决定直接采用原生画质联动。** 不增加独立 RAW 预拍菜单、临时启用项或第二套画质、时长和持久化设置。照片拍摄菜单与 i 菜单共用原厂画质偏好（`0x06000502`），释放模式栏选择 C15/C30，d3 管理时长。选择 JPEG 即沿用原厂高速 JPEG 流程。该策略已在 `features/photo/raw_precapture/` 实现并通过宿主及无头 QEMU（Q1 + C15 UI-1..UI-4 / DEMO / `WL.SKIP`）验证（默认排除出 `full` 预设）；QEMU 实测证实 C15 下 `0x01A` 的画质行在 Flag `0x1B` 灰显锁定时仍保留显示用户原偏好（如 `RAW+F★`），LiveView HUD 则读取 `0x201A` 显示 `NORM`，切回单拍即恢复，**实机（O1/T1）尚未验证**。
+**已决定直接采用原生画质联动。** 不增加独立 RAW 预拍菜单、临时启用项或第二套画质、时长和持久化设置。照片拍摄菜单与 i 菜单共用原厂画质偏好（`0x06000502`），释放模式栏选择 C15/C30，d3 管理时长。选择 JPEG 即沿用原厂高速 JPEG 流程。该策略已在 `features/photo/raw_precapture/` 实现并通过宿主及无头 QEMU（Q1 + C15 UI-1..UI-4 / DEMO / `WL.SKIP`）验证（默认排除出 `full` 预设）；QEMU 实测证实 C15 下 `0x01A` 的画质行在 Flag `0x1B` 灰显锁定时仍保留显示用户原偏好（如 `RAW+F★`），LiveView HUD 则读取 `0x201A` 显示 `NORM`，切回单拍即恢复，**旧版实机卡死，修复版待复测**。
 
 **正式目标**为 C15、C30 下的三种文件组合。下表的 N 从原厂选帧记录独立取得，包含选中的预拍旧帧和正拍帧，不能从已写文件数反推或剔除失败帧。表中数量是整批成功的期望值。内嵌预览不计为单独 JPEG 文件。
 
@@ -225,6 +227,8 @@ flowchart TD
 | 23、24 | `0x40E7EEA8 / F008 / F3D8 / F48C` | 第二组准备、提交与等待 |
 
 **两组文件列表（R3 静态更正）**。`M+0x131` 非零时两处准备动作均提前返回。`M+0x2494` 为 0 时只处理第一组，1 时只处理第二组，2 时均可进入。**R3 证实第一组（G1，`0x406D5BAC`）统一处理双 SD 卡槽 0/1，而第二组（G2，`0x406D6084`）是硬编码 `"P:"`（`0x41F1C9F6 → 0x40804A08`）的联机/PTP 管道，并非 SD 卡槽 2。** 两组均在 `0x40E7EAE4` / `0x40E7F108` 丢弃了 `0x406D49C4` 的返回值。
+
+**P3/P4 回收规则**　NEF 准备返回对齐头长。头长异常也只记诊断，已发布的描述符要保留到写入结束。按 `M + 文件 ID + 写入模式` 匹配 G1 主卡、备份卡，分别记录待准备和写入中的引用。最后一个引用退出时，先断开仍存活的 `R+0x6C0` 再归还条带。仅 G2 的返回值 2 触发外层重试。当前模块只接管 `M+0x2494==0` 的 SD 路由。
 
 | 字段 | 第一组 | 第二组 |
 | --- | --- | --- |

@@ -87,6 +87,7 @@ static z52_rp_frame_t *rp_alloc_slot(z52_raw_precap_state_t *st) {
             rp_zero_words((uint32_t *)&st->frames[i], (uint32_t)(sizeof(z52_rp_frame_t) / sizeof(uint32_t)));
             st->frames[i].in_use    = 1u;
             st->frames[i].g1_raw_id = Z52_STILL_FILE_ID_INVALID;
+            st->frames[i].g1_backup_raw_id = Z52_STILL_FILE_ID_INVALID;
             st->frames[i].g1_jpg_id = Z52_STILL_FILE_ID_INVALID;
             st->diag.active_count++;
             if (st->diag.active_count > st->diag.peak_active) {
@@ -147,13 +148,12 @@ static void rp_release_e_if_done(z52_raw_precap_state_t *st, z52_rp_frame_t *rec
     uint32_t fseq  = rec->frame_seq;
 
     rec->e_owner = Z52_RP_OWNER_FREEING;
-    if (e_ptr != 0ULL) {
-        (void)z52_still_free_he_strip((void *)(uintptr_t)e_ptr);
-    }
     /* Clear [R+0x6C0] only when R is guaranteed alive (early dtor already cleared it). */
     if (dtor == 0u && r_ptr != 0ULL) {
         rp_wr64(r_ptr, FW_R_OFF_HE_STRIP_E, 0ULL);
     }
+    /* Detach before the allocator can wake another user of this strip. */
+    (void)z52_still_free_he_strip((void *)(uintptr_t)e_ptr);
     if (dtor != 0u) {
         st->diag.deferred_frees++;
     }
@@ -327,7 +327,6 @@ void z52_raw_precap_submit_before(uint64_t *regs) {
     rec->e_ptr        = e_ptr;
     rec->batch_gen    = st->batch_gen;
     rec->frame_seq    = frame_seq;
-    rec->raw_tenc_len = view.tenc_len;
     if (is_old != 0u) {
         rec->flags |= Z52_RP_FLAG_OLD_PRECAP;
     }
@@ -440,10 +439,14 @@ void z52_raw_precap_reserve_after(uint64_t *regs) {
 
     rec->decision    = Z52_RP_DEC_COMMITTED;
     rec->g1_raw_id   = ids.raw_id;
+    rec->g1_backup_raw_id = ids.backup_raw_id;
     rec->g1_jpg_id   = ids.jpg_id;
     rec->raw_status  = Z52_RP_MEM_RESERVED;
     rec->jpg_status  = (ids.jpg_count > 0u) ? Z52_RP_MEM_RESERVED : Z52_RP_MEM_NONE;
     rec->reader_mask = (uint8_t)(Z52_RP_READER_TDEC | Z52_RP_READER_G1_AWAIT);
+    if (ids.backup_raw_id != Z52_STILL_FILE_ID_INVALID) {
+        rec->reader_mask |= Z52_RP_READER_BACKUP_AWAIT;
+    }
     st->diag.reserved_ok++;
     rp_log(st, Z52_RP_EVT_RESERVE_OK, (uint16_t)rec->target_mode, rec->batch_gen, ids.raw_id);
 }
@@ -486,23 +489,30 @@ void z52_raw_precap_tdec_e_rel_before(uint64_t *regs) {
 static z52_rp_frame_t *rp_find_committed_for_entry(
     z52_raw_precap_state_t *st, uint32_t grp, uint64_t m_ptr, uint32_t file_id, uint32_t write_mode
 ) {
+    /* The admitted route is SD only. Both physical cards are G1. G2 is PTP. */
+    if (grp != 0u || file_id == Z52_STILL_FILE_ID_INVALID) {
+        return (z52_rp_frame_t *)0;
+    }
     for (uint32_t i = 0u; i < Z52_RAW_PRECAP_MAX_SLOTS; i++) {
         z52_rp_frame_t *f = &st->frames[i];
         if (!f->in_use || f->decision != Z52_RP_DEC_COMMITTED || f->m_ptr != m_ptr) {
             continue;
         }
-        if (grp == 0u) {
-            if (write_mode == FW_STILL_FILE_WRITE_MODE_NEF && f->g1_raw_id == file_id) {
-                return f;
-            }
-            if (write_mode == 0u && f->g1_jpg_id == file_id) {
-                return f;
-            }
-        } else {
+        if ((write_mode == FW_STILL_FILE_WRITE_MODE_NEF &&
+             (f->g1_raw_id == file_id || f->g1_backup_raw_id == file_id)) ||
+            (write_mode == 0u && f->g1_jpg_id == file_id)) {
             return f;
         }
     }
     return (z52_rp_frame_t *)0;
+}
+
+static uint8_t rp_await_bit(const z52_rp_frame_t *rec, uint32_t fid) {
+    return rec->g1_raw_id == fid ? Z52_RP_READER_G1_AWAIT : Z52_RP_READER_BACKUP_AWAIT;
+}
+
+static uint8_t rp_io_bit(const z52_rp_frame_t *rec, uint32_t fid) {
+    return rec->g1_raw_id == fid ? Z52_RP_READER_G1_IO : Z52_RP_READER_BACKUP_IO;
 }
 
 void z52_raw_precap_file_prep_before(uint64_t *regs) {
@@ -539,9 +549,7 @@ void z52_raw_precap_file_prep_before(uint64_t *regs) {
     if (thumb_desc < FW_Y_OFF_DESC_THUMB_160) {
         st->diag.prep_fail++;
         rec->raw_status = Z52_RP_MEM_FAILED;
-        rec->reader_mask = (uint8_t)(rec->reader_mask & ~Z52_RP_READER_G1_AWAIT);
         rp_record_first_err(st, Z52_RP_ERR_PREVIEW_NOT_READY, rec->batch_gen, rec->frame_seq);
-        rp_release_e_if_done(st, rec);
         return;
     }
     uint64_t y_ptr = thumb_desc - FW_Y_OFF_DESC_THUMB_160;
@@ -556,18 +564,13 @@ void z52_raw_precap_file_prep_before(uint64_t *regs) {
     if (!z52_still_redirect_nef_entry((void *)(uintptr_t)entry, (void *)(uintptr_t)y_ptr, rec->raw_desc)) {
         st->diag.prep_fail++;
         rec->raw_status = Z52_RP_MEM_FAILED;
-        rec->reader_mask = (uint8_t)(rec->reader_mask & ~Z52_RP_READER_G1_AWAIT);
         rp_record_first_err(st, Z52_RP_ERR_PREVIEW_NOT_READY, rec->batch_gen, rec->frame_seq);
         rp_log(st, Z52_RP_EVT_PREP_FAIL, (uint16_t)Z52_RP_ERR_PREVIEW_NOT_READY, rec->batch_gen, file_id);
-        rp_release_e_if_done(st, rec);
         return;
     }
 
-    uint8_t io_bit = (grp == 0u) ? (uint8_t)Z52_RP_READER_G1_IO : (uint8_t)Z52_RP_READER_G2_IO;
-    if (grp == 0u) {
-        rec->reader_mask = (uint8_t)(rec->reader_mask & ~Z52_RP_READER_G1_AWAIT);
-    }
-    rec->reader_mask = (uint8_t)(rec->reader_mask | Z52_RP_READER_PREP | io_bit);
+    rec->reader_mask = (uint8_t)((rec->reader_mask & ~rp_await_bit(rec, file_id)) |
+                                 Z52_RP_READER_PREP | rp_io_bit(rec, file_id));
 
     st->prep_ctx[grp].entry_ptr  = entry;
     st->prep_ctx[grp].slot_idx   = rp_slot_index(st, rec);
@@ -604,18 +607,17 @@ void z52_raw_precap_file_prep_after(uint64_t *regs) {
         return;
     }
 
-    /* Capture w0 return code discarded by stock 0x40E7EAE4 / 0x40E7F108 */
-    int32_t rc = (int32_t)(uint32_t)regs[0];
-    rec->prep_rc = rc;
-    rec->reader_mask = (uint8_t)(rec->reader_mask & ~Z52_RP_READER_PREP);
-    if (rc != 0) {
-        uint8_t io_bit = (grp == 0u) ? (uint8_t)Z52_RP_READER_G1_IO : (uint8_t)Z52_RP_READER_G2_IO;
-        rec->reader_mask = (uint8_t)(rec->reader_mask & ~io_bit);
-        rec->raw_status  = Z52_RP_MEM_FAILED;
+    /* NEF mode returns the aligned header length (0x406CC300..30C, 0x406CCD70).
+     * Stock discards w0 and can still issue P4. Even a bad length must not
+     * invalidate entry[0] or free E while the writer can still read them. */
+    uint32_t len = (uint32_t)regs[0];
+    rec->nef_header_bytes = len;
+    rec->reader_mask &= (uint8_t)~Z52_RP_READER_PREP;
+    if (len == 0u || (len & 0x1ffu) != 0u) {
+        rec->raw_status = Z52_RP_MEM_FAILED;
         st->diag.prep_fail++;
         rp_record_first_err(st, Z52_RP_ERR_PREP_FAIL, rec->batch_gen, rec->frame_seq);
-        rp_log(st, Z52_RP_EVT_PREP_FAIL, (uint16_t)(uint32_t)rc, rec->batch_gen, fid);
-        rp_release_e_if_done(st, rec);
+        rp_log(st, Z52_RP_EVT_PREP_FAIL, (uint16_t)grp, rec->batch_gen, len);
     } else {
         rec->raw_status = Z52_RP_MEM_PREPARED;
         st->diag.prep_ok++;
@@ -651,8 +653,8 @@ void z52_raw_precap_file_write_before(uint64_t *regs) {
     }
 
     if (write_mode == FW_STILL_FILE_WRITE_MODE_NEF) {
-        uint8_t io_bit = (grp == 0u) ? (uint8_t)Z52_RP_READER_G1_IO : (uint8_t)Z52_RP_READER_G2_IO;
-        rec->reader_mask = (uint8_t)(rec->reader_mask | io_bit);
+        rec->reader_mask = (uint8_t)((rec->reader_mask & ~rp_await_bit(rec, file_id)) |
+                                     rp_io_bit(rec, file_id));
         rec->raw_status  = Z52_RP_MEM_WRITING;
     } else {
         rec->jpg_status  = Z52_RP_MEM_WRITING;
@@ -696,23 +698,14 @@ void z52_raw_precap_file_write_after(uint64_t *regs) {
 
     uint32_t rc = (uint32_t)regs[0];
     if (write_mode != FW_STILL_FILE_WRITE_MODE_NEF) {
-        if (rc != 2u) {
-            rec->jpg_status = (rc == 0u) ? Z52_RP_MEM_DONE : Z52_RP_MEM_FAILED;
-        }
+        rec->jpg_status = (rc == 0u) ? Z52_RP_MEM_DONE : Z52_RP_MEM_FAILED;
         return;
     }
 
+    /* 0x40E70CA4..0D18 consumes every G1 result, including 2. Only the
+     * separate PTP worker retries 2, and its route is excluded at admission. */
     rec->write_rc = (int32_t)rc;
-    if (rc == 2u) {
-        /* G2 / write retry: keep IO reader active so E stays alive across 100 ms sleep! */
-        st->diag.retries++;
-        rp_log(st, Z52_RP_EVT_WRITE_RETRY, (uint16_t)grp, rec->batch_gen, fid);
-        return;
-    }
-
-    /* Terminal completion (rc == 0 success, or non-2 error) */
-    uint8_t io_bit = (grp == 0u) ? (uint8_t)Z52_RP_READER_G1_IO : (uint8_t)Z52_RP_READER_G2_IO;
-    rec->reader_mask = (uint8_t)(rec->reader_mask & ~io_bit);
+    rec->reader_mask &= (uint8_t)~rp_io_bit(rec, fid);
     if (rc == 0u) {
         rec->raw_status = Z52_RP_MEM_DONE;
         st->diag.writes_ok++;
@@ -765,6 +758,8 @@ void z52_raw_precap_frame_dtor_e_before(uint64_t *regs) {
 
     if ((rec->reader_mask & Z52_RP_READER_ACTIVE_IO_MASK) != 0u) {
         /* Early destructor while file prep/write IO is in-flight: skip stock free to prevent UAF! */
+        /* Unprepared reservations die with R. Keep both outstanding write references. */
+        rec->reader_mask &= (uint8_t)~(Z52_RP_READER_G1_AWAIT | Z52_RP_READER_BACKUP_AWAIT);
         rec->dtor_seen = 1u;
         regs[Z52_COND_SKIP_REG_IDX] = 1ULL;
         rp_wr64(r_ptr, FW_R_OFF_HE_STRIP_E, 0ULL);

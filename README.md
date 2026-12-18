@@ -66,7 +66,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
 | `log` | `base` + `log` | Multi-Log 录制曲线（N-Log / S-Log3 / Log3G10） |
 | `default` | `log` + `ui_zh` | 加简体中文界面与字库修正（仅静态构建生效） |
 | `full` | 8 个默认模块（除 `raw_precapture` 外全部模块） | 含 `gate`、`log`、`false_color`、`log_lut`、`ui_zh`、`shutter_sound`、`photo_lut`、`nraw_opengate` |
-| 实验性 RAW 预拍 | `--preset full --features raw_precapture` | 显式附加第 9 模块 `raw_precapture`（默认排除出 `full`，实机 T1 未测） |
+| 实验性 RAW 预拍 | `--preset full --features raw_precapture` | 显式附加第 9 模块 `raw_precapture`（默认排除出 `full`，[旧版实机卡死，修复版待复测](docs/DEV_TESTING_AND_PITFALLS.md#raw-预拍卡死与释放模式键)） |
 
 单模块验证可用 `python3 patch.py --features log_lut --dry-run`，依赖解析器会自动补齐 `gate`、`log` 并校验 RAM 与镜像编辑范围。
 

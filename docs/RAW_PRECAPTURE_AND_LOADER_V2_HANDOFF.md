@@ -1,6 +1,8 @@
 # Z5 II C1.20 RAW 预拍验收计划与实机交接
 
-> **当前状态（2026-12-18，`HEAD = 937519c`）**：离线研究（`B0` / `R1–R5` / `D0` / `D0 静态闭环`）、构建器配对（`H1`）、常驻 **Loader v2**（`L1–L3`，`abi_version=2`，`loader_id=0x325d8374`）、**`raw_precapture` 模块实现**（`F1–F3` + 13 项实编译 C 故障注入）、**v1 兼容清除**（`937519c`）及无头 QEMU（`Q1` + **C15 UI-1..UI-4 / DEMO / `WL.SKIP`**）已全部完成。**当前仅剩需物理机身与实体 SD 卡的 `O1`（原厂对照与实机观测）→ `T1`（实机六格验收）→ `P1`（发布评审）阶段。**
+> **实机阻断**　旧版 C15/C30 的 RAW、RAW+JPEG 均有拍后卡死且无文件的反馈。原厂 JPEG 正常。修复版尚未完成实机验证。先用不含 RAW 的对照版隔离首次启动按键问题，见[卡死复盘与复测](DEV_TESTING_AND_PITFALLS.md#raw-预拍卡死与释放模式键)。
+
+> **历史基线（`937519c`）**：离线研究（`B0` / `R1–R5` / `D0` / `D0 静态闭环`）、构建器配对（`H1`）、常驻 **Loader v2**（`L1–L3`，`abi_version=2`，`loader_id=0x325d8374`）、**`raw_precapture` 模块实现**（`F1–F3` + 13 项实编译 C 故障注入）、**v1 兼容清除**（`937519c`）及无头 QEMU（`Q1` + **C15 UI-1..UI-4 / DEMO / `WL.SKIP`**）已全部完成。**当前仅剩需物理机身与实体 SD 卡的 `O1`（原厂对照与实机观测）→ `T1`（实机六格验收）→ `P1`（发布评审）阶段。**
 >
 > [功能清单](FEATURE_STATUS.md) · [仓库约束](../AGENTS.md) · [设计与原厂证据](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md) · [构建与验证记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) · [架构与内存](FEATURES_AND_ARCH.md) · [构建入口](../README.md)
 
@@ -24,7 +26,7 @@ flowchart LR
 | **D0 静态闭环** | **已完成** | `6c99f81` · [D0_STATIC_CLOSURE.md](research/raw_precapture/D0_STATIC_CLOSURE.md) | 闭合 SDHC `[vol+0x28]=0x402E99EC` 全 4 路同步 DMA、DAG `0x40D1A038` 对 `PID 0x35/0x36` 超时自动重试、DX CropArea 与 P1–P6 原指令审计 |
 | **Loader v2（L1–L3）** | **已完成** | `6f59a03` / `999e772` / `937519c` | `abi_version=2`，`loader_id=0x325d8374`，73 物理点 → 38 稀疏逻辑槽（含 7 静照槽 `30..36`），通用 `b_cond_skip` 零常驻策略，v1 兼容已彻底清除，QEMU L3 全负例透传通过 |
 | **`raw_precapture`（F1–F3 + Q1 + UI/DEMO E2E）** | **已完成** | `7b2a05c` / `937519c` · [核验记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) | Layer 2 `runtime/z52_still.{h,c}` + Layer 3 `features/photo/raw_precapture/`（`ram_bytes=5,888`，默认排除出 `full`，0 新增菜单/SNOR）；Unicorn 56/56（13 项 C 故障注入）与 QEMU UI-1..UI-4 / DEMO / `WL.SKIP` 通过 |
-| **O1 / T1 / P1（物理实机）** | **未测试** | 需另行获得设备操作授权 | 因 `qemu-z63` 无 Z5 II SDHCI 卡仿真（`CARD_INSERTED=0`），真机 DCIM `.NEF`/`.JPG`、HE 有效字节与位深、NX Studio/Lightroom 真解码、UHS-II 写速/停顿/散热及刷写均待实机 |
+| **O1 / T1 / P1（物理实机）** | **旧版失败，修复待测** | 见上方实机反馈 | 因 `qemu-z63` 无 Z5 II SDHCI 卡仿真（`CARD_INSERTED=0`），真机 DCIM `.NEF`/`.JPG`、HE 有效字节与位深、NX Studio/Lightroom 真解码、UHS-II 写速/停顿/散热及刷写均待实机 |
 
 ## 2. 红线与架构落点（已实装）
 
@@ -75,7 +77,7 @@ flowchart LR
 
 ### 4.2 T1 六格取样矩阵
 
-第一轮从 **FX 3:2、SDR、单卡、d3 预拍 0.5 秒 + 正拍 1 秒**开始（起始样本，不硬编码）。每格按原厂实际选帧数 `N` 对账，期望输出见[设计稿 §0.1](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md#01-正式版交互与文件结果)。DX、双卡备份/分流独立建表，不从单卡推断。
+下表记录修复候选版。第一轮从 **FX 3:2、SDR、单卡、d3 预拍 0.5 秒 + 正拍 1 秒**开始（起始样本，不硬编码）。每格按原厂实际选帧数 `N` 对账，期望输出见[设计稿 §0.1](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md#01-正式版交互与文件结果)。DX、双卡备份/分流独立建表，不从单卡推断。
 
 | 释放模式 | JPEG 对照 | RAW+JPEG Normal | RAW-only |
 | --- | :---: | :---: | :---: |

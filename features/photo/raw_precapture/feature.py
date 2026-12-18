@@ -112,7 +112,7 @@ class RawPrecaptureFeature(Feature):
                 fn="z52_raw_precap_file_prep_before",
                 stage="before",
                 priority=50,
-                purpose="G2 NEF entry[0..6] descriptor redirection",
+                purpose="Pass through PTP file preparation",
             ),
             HookSpec(
                 target_va=p3a_va,
@@ -120,7 +120,7 @@ class RawPrecaptureFeature(Feature):
                 fn="z52_raw_precap_file_prep_after",
                 stage="after",
                 priority=50,
-                purpose="Capture discarded G1 file_prep return code",
+                purpose="Capture G1 NEF header length",
             ),
             HookSpec(
                 target_va=p3b_va,
@@ -128,7 +128,7 @@ class RawPrecaptureFeature(Feature):
                 fn="z52_raw_precap_file_prep_after",
                 stage="after",
                 priority=50,
-                purpose="Capture discarded G2 file_prep return code",
+                purpose="Pass through excluded PTP route",
             ),
             # Slot 34 (P4a/P4b shared): File service write & retry tracking
             HookSpec(
@@ -145,7 +145,7 @@ class RawPrecaptureFeature(Feature):
                 fn="z52_raw_precap_file_write_before",
                 stage="before",
                 priority=50,
-                purpose="Track G2 file write start",
+                purpose="Pass through PTP write start",
             ),
             HookSpec(
                 target_va=p4a_va,
@@ -161,7 +161,7 @@ class RawPrecaptureFeature(Feature):
                 fn="z52_raw_precap_file_write_after",
                 stage="after",
                 priority=50,
-                purpose="Track G2 write completion, rc=2 retry & deferred E release",
+                purpose="Pass through PTP writes and retries",
             ),
             # Slot 35 (P6a): FE->BE metadata handoff
             HookSpec(

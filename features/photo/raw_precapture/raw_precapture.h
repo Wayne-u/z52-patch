@@ -8,7 +8,7 @@
 #include "z52_still.h"
 
 #define Z52_RAW_PRECAP_MAGIC          0x5A355250u  /* "Z5RP" */
-#define Z52_RAW_PRECAP_VERSION        1u
+#define Z52_RAW_PRECAP_VERSION        2u
 #define Z52_RAW_PRECAP_MAX_SLOTS      48u
 #define Z52_RAW_PRECAP_LOG_CAP        32u
 #define Z52_RAW_PRECAP_RAM_BUDGET     5888u
@@ -34,9 +34,10 @@
 #define Z52_RP_READER_TDEC            (1u << 0)
 #define Z52_RP_READER_PREP            (1u << 1)
 #define Z52_RP_READER_G1_IO           (1u << 2)
-#define Z52_RP_READER_G2_IO           (1u << 3)
+#define Z52_RP_READER_BACKUP_IO       (1u << 3)
 #define Z52_RP_READER_G1_AWAIT        (1u << 4)
-#define Z52_RP_READER_ACTIVE_IO_MASK  (Z52_RP_READER_PREP | Z52_RP_READER_G1_IO | Z52_RP_READER_G2_IO)
+#define Z52_RP_READER_BACKUP_AWAIT    (1u << 5)
+#define Z52_RP_READER_ACTIVE_IO_MASK  (Z52_RP_READER_PREP | Z52_RP_READER_G1_IO | Z52_RP_READER_BACKUP_IO)
 
 /* Per-member status */
 #define Z52_RP_MEM_NONE               0u
@@ -95,9 +96,9 @@ typedef struct z52_rp_frame {
     uint8_t  jpg_status;
     uint8_t  dtor_seen;
 
-    int32_t  prep_rc;
+    uint32_t nef_header_bytes;
     int32_t  write_rc;
-    uint32_t raw_tenc_len;
+    uint32_t g1_backup_raw_id;  /* HE byte length is already in raw_desc[6]. */
     uint32_t flags;
 
     /* Persistent 32-byte Y+0x58-compatible HE descriptor (NEVER stack-allocated!) */

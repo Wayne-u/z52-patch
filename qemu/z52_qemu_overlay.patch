@@ -246,7 +246,7 @@ Subject: [PATCH 2/5] Nikon Z5 II QEMU: GPIOF 5x6 key matrix, SNOR writeback
  5 files changed, 111 insertions(+), 36 deletions(-)
 
 diff --git a/hw/arm/nikon-z63-mcukeys.h b/hw/arm/nikon-z63-mcukeys.h
-index 2bac1bb..f6b8f78 100644
+index 2bac1bb..d1ffc40 100644
 --- a/hw/arm/nikon-z63-mcukeys.h
 +++ b/hw/arm/nikon-z63-mcukeys.h
 @@ -46,40 +46,36 @@ typedef struct Z63McuKey {
@@ -295,7 +295,7 @@ index 2bac1bb..f6b8f78 100644
 +    { "i",            0xfe, 0, 1 },         /* report 0x48 */
 +    { "disp",         0xfe, 0, 2 },         /* report 0x53 */
 +    { "menu",         0xfe, 0, 3 },         /* report 0x43 */
-+    { "release-mode", 0xfe, 1, 4 },         /* report 0x33 */
++    { "release-mode", 0xfe, 0, 4 },         /* report 0x10, SW1_RELEASE_MODE */
 +    { "up",           0xfe, 2, 0 },         /* report 0x24 */
 +    { "down",         0xfe, 2, 1 },         /* report 0x25 */
 +    { "left",         0xfe, 2, 2 },         /* report 0x23 */
@@ -313,7 +313,7 @@ index 2bac1bb..f6b8f78 100644
 +    { "ss-down",      0xfe, 1, 1 },
 +    { "ss-left",      0xfe, 1, 2 },
 +    { "ss-right",     0xfe, 1, 3 },
-+    { "ss-center",    0xfe, 0, 4 },
++    { "ss-center",    0xfe, 1, 4 },         /* report 0x33, SW2_SS_CENTER */
  };
  
  /* The GPIO inputs that must idle released: the keys above and the 10-pin
@@ -1068,7 +1068,7 @@ index 602be28..41a3b40 100644
      }
  
 diff --git a/hw/arm/nikon-z63-mcukeys.h b/hw/arm/nikon-z63-mcukeys.h
-index f6b8f78..259effb 100644
+index d1ffc40..8843753 100644
 --- a/hw/arm/nikon-z63-mcukeys.h
 +++ b/hw/arm/nikon-z63-mcukeys.h
 @@ -227,8 +227,13 @@ static struct {
@@ -1231,7 +1231,7 @@ Subject: [PATCH 5/5] z52: fix MTTCG boot stability, 800Hz USB-PD storm, and
  6 files changed, 338 insertions(+), 63 deletions(-)
 
 diff --git a/hw/arm/nikon-z63-mcukeys.h b/hw/arm/nikon-z63-mcukeys.h
-index 259effb..ace91fb 100644
+index 8843753..be30de9 100644
 --- a/hw/arm/nikon-z63-mcukeys.h
 +++ b/hw/arm/nikon-z63-mcukeys.h
 @@ -370,6 +370,20 @@ static bool z63_mcuin_token(Z63Stm32 *m, const char *token, bool apply,

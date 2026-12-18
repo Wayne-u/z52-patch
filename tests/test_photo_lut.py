@@ -962,6 +962,8 @@ int main(void) {
     z52_photo_lut_tick();
     assert(st->magic == Z52_PHOTO_LUT_MAGIC);
     assert(st->version == 2u);
+    assert(g_mock_armed && st->scan_done == 0u);
+    z52_photo_lut_menu_on_open();
     assert(st->scan_done == 1u);
     assert(st->loaded_mask == 0x07u);
     assert(st->imported_mask == 0x00u);

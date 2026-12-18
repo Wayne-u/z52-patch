@@ -290,12 +290,12 @@ void z52_photo_lut_tick(void) {
         }
     }
 
-    /* Initial 8-slot scan (deferred while INERT & OFF to avoid pointless boot SD probes),
+    /* Defer boot SD probes while OFF, even after the loader arms the gate,
      * explicit rescan_req, or QSD2 VFS hot-reload */
     int did_rescan = 0;
     uint32_t vfs_gen = z52_lut_vfs_generation();
     if (st->rescan_req != 0u || vfs_gen != st->last_vfs_gen ||
-        (!st->scan_done && (z52_is_armed() || st->mode >= 1u))) {
+        (!st->scan_done && st->mode >= 1u)) {
         photo_lut_scan_slots(st);
         did_rescan = 1;
     }

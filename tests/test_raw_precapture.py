@@ -45,6 +45,7 @@ static uint32_t g_pool_free_35 = 6u;
 static uint32_t g_crop_calls   = 0u;
 static uint32_t g_last_crop_q_mode = 99u;
 static uint32_t g_free_calls   = 0u;
+static int      g_backup = 0;
 static void    *g_last_freed_e = NULL;
 
 z52_raw_precap_state_t *z52_raw_precap_host_state(void) { return &g_state; }
@@ -126,6 +127,7 @@ static void reset_env(void) {
     g_crop_calls   = 0u;
     g_last_crop_q_mode = 99u;
     g_free_calls   = 0u;
+    g_backup = 0;
     g_last_freed_e = NULL;
 }
 
@@ -217,6 +219,13 @@ static uint32_t call_reserve(sim_frame_t *f, uint32_t base_fid, int fail_reserve
             wr32(g1, 0x04u, 1u);
             wr32(g1, 0x08u, (base_fid << 5) | Z52_STILL_FILE_KIND_JPEG);
         }
+        if (g_backup) {
+            wr32(g1, 0u, 2u);
+            wr32(g1, 16u, rd32(g1, 4u));
+            for (uint32_t j = 0; j < rd32(g1, 4u); j++) {
+                wr32(g1, 20u + 4u*j, rd32(g1, 8u + 4u*j) | (1u << 29));
+            }
+        }
     }
     z52_raw_precap_reserve_after(regs);
     /* Verify Q pointer restored to original M+0x26C and M+0x294 stayed 3 */
@@ -248,22 +257,27 @@ static void setup_nef_entry(sim_frame_t *f, uint32_t file_id) {
     wr64(f->entry_raw, Z52_ENTRY_OFF_META_M,  (uint64_t)(uintptr_t)f->M);
 }
 
-static void call_file_prep(sim_frame_t *f, uint32_t grp, uint32_t mode, uint32_t rc) {
+/* R4 GoodD/GoodE. NEF prep returns the aligned header size, not a status. */
+#define NEF_HEADER_BYTES 0xD600u
+static void call_file_prep(sim_frame_t *f, uint32_t grp, uint32_t mode, uint32_t header_bytes) {
     uint8_t *ent = (mode == FW_STILL_FILE_WRITE_MODE_NEF) ? f->entry_raw : f->entry_jpg;
     uint64_t regs[8] = { grp, mode, (uint64_t)(uintptr_t)(ent + FW_FILE_ENTRY_PAYLOAD_OFF) };
     z52_raw_precap_file_prep_before(regs);
-    regs[0] = rc; /* Trampoline overwrites regs[0..1], preserves regs[2..7] */
+    regs[0] = header_bytes; /* Trampoline overwrites regs[0..1], preserves regs[2..7] */
     regs[1] = 0ULL;
     z52_raw_precap_file_prep_after(regs);
 }
 
-static void call_file_write(sim_frame_t *f, uint32_t grp, uint32_t mode, uint32_t rc) {
-    uint8_t *ent = (mode == FW_STILL_FILE_WRITE_MODE_NEF) ? f->entry_raw : f->entry_jpg;
+static void write_entry(uint8_t *ent, uint32_t grp, uint32_t mode, uint32_t rc) {
     uint64_t regs[8] = { grp, mode, (uint64_t)(uintptr_t)(ent + FW_FILE_ENTRY_PAYLOAD_OFF) };
     z52_raw_precap_file_write_before(regs);
     regs[0] = rc;
     regs[1] = 0ULL;
     z52_raw_precap_file_write_after(regs);
+}
+
+static void call_file_write(sim_frame_t *f, uint32_t grp, uint32_t mode, uint32_t rc) {
+    write_entry(mode == FW_STILL_FILE_WRITE_MODE_NEF ? f->entry_raw : f->entry_jpg, grp, mode, rc);
 }
 
 static uint64_t call_frame_dtor(sim_frame_t *f) {
@@ -363,7 +377,10 @@ static void test_normal_c15_c30_raw_jpg_and_raw_only(void) {
 
         /* File prep redirects entry[0..6] with zero mutation of shared Y */
         setup_nef_entry(&f, raw_id);
-        call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+        call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, NEF_HEADER_BYTES);
+        assert(g_free_calls == 0u && g_state.diag.active_count == 1u);
+        assert(g_state.diag.prep_ok == 1u && g_state.diag.prep_fail == 0u);
+        assert(g_state.frames[0].nef_header_bytes == NEF_HEADER_BYTES);
         assert(memcmp(f.Y, y_snap, sizeof(y_snap)) == 0);
         assert(rd64(f.entry_raw, 0x00u) == (uint64_t)(uintptr_t)g_state.frames[0].raw_desc);
         assert(rd64(f.entry_raw, 0x08u) == (uint64_t)(uintptr_t)(f.Y + FW_Y_OFF_DESC_PREV_640));
@@ -454,7 +471,7 @@ static void test_gate_revocation_mid_flight(void) {
     /* Already-committed Frame 1 MUST still drain cleanly through TDEC/prep/write/free! */
     assert(call_tdec_e_rel(&f1) == 1ULL);
     setup_nef_entry(&f1, (401u << 5) | Z52_STILL_FILE_KIND_RAW);
-    call_file_prep(&f1, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+    call_file_prep(&f1, 0u, FW_STILL_FILE_WRITE_MODE_NEF, NEF_HEADER_BYTES);
     call_file_write(&f1, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
     assert(g_free_calls == 1u && g_last_freed_e == f1.E && g_state.diag.active_count == 0u);
 }
@@ -471,7 +488,7 @@ static void test_reserve_and_prep_failures(void) {
     assert(g_state.diag.partial_fail == 1u && g_state.diag.reserved_ok == 0u && g_state.diag.active_count == 0u);
     assert(call_tdec_e_rel(&f) == 0ULL && g_free_calls == 1u);
 
-    /* Scenario 7: file_prep 0x406D49C4 returns non-zero error -> captured in after, E released once */
+    /* Scenario 7: stock discards a zero header length and may still call write. */
     reset_env();
     init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
     call_handoff(&f);
@@ -479,14 +496,18 @@ static void test_reserve_and_prep_failures(void) {
     assert(call_reserve(&f, 502u, 0) == FW_STILL_MODE_RAW_JPG);
     assert(call_tdec_e_rel(&f) == 1ULL);
     setup_nef_entry(&f, (502u << 5) | Z52_STILL_FILE_KIND_RAW);
-    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0x80000001u);
+    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
     assert(g_state.diag.prep_fail == 1u && g_state.diag.first_error == Z52_RP_ERR_PREP_FAIL);
+    assert(g_free_calls == 0u && g_state.diag.active_count == 1u);
+    assert(g_state.frames[0].raw_desc[6] == 0x008C2E00u);
+    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 1u);
+    assert(g_state.diag.write_fail == 1u);
     assert(g_free_calls == 1u && g_last_freed_e == f.E && g_state.diag.active_count == 0u);
     assert(call_frame_dtor(&f) == 0ULL && g_free_calls == 1u);
 }
 
-/* ---- Scenarios 8 & 9: Early dtor while IO in-flight & G2 rc=2 retry ---- */
-static void test_early_dtor_uaf_guard_and_retry(void) {
+/* ---- Scenarios 8 & 9: Early dtor while IO in-flight & G1/G2 isolation ---- */
+static void test_early_dtor_and_group_isolation(void) {
     /* Scenario 8: Early destructor during active IO -> skip=1, deferred free in file_write after */
     reset_env();
     sim_frame_t f;
@@ -496,7 +517,7 @@ static void test_early_dtor_uaf_guard_and_retry(void) {
     assert(call_reserve(&f, 601u, 0) == FW_STILL_MODE_RAW_JPG);
     assert(call_tdec_e_rel(&f) == 1ULL);
     setup_nef_entry(&f, (601u << 5) | Z52_STILL_FILE_KIND_RAW);
-    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, NEF_HEADER_BYTES);
 
     /* Wipe Y pointer in R to prove destructor NEVER reads Y (Stage 10 already freed Y) */
     wr64(f.R, FW_R_OFF_FILE_Y, 0ULL);
@@ -508,7 +529,7 @@ static void test_early_dtor_uaf_guard_and_retry(void) {
     assert(g_free_calls == 1u && g_last_freed_e == f.E);
     assert(g_state.diag.deferred_frees == 1u && g_state.diag.active_count == 0u);
 
-    /* Scenario 9: Write rc=2 retry keeps E alive until terminal completion */
+    /* Scenario 9: PTP retries never consume an SD reader. G1 has no retry loop. */
     reset_env();
     init_frame(&f, FW_HSFC_SPEED_C30, 1u, 0u);
     call_handoff(&f);
@@ -516,12 +537,47 @@ static void test_early_dtor_uaf_guard_and_retry(void) {
     assert(call_reserve(&f, 602u, 0) == FW_STILL_MODE_RAW_JPG);
     assert(call_tdec_e_rel(&f) == 1ULL);
     setup_nef_entry(&f, (602u << 5) | Z52_STILL_FILE_KIND_RAW);
-    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
-    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 2u /* retry #1 */);
-    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 2u /* retry #2 */);
-    assert(g_free_calls == 0u && g_state.diag.retries == 2u && g_state.diag.active_count == 1u);
-    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u /* terminal OK */);
-    assert(g_free_calls == 1u && g_state.diag.writes_ok == 1u && g_state.diag.active_count == 0u);
+    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, NEF_HEADER_BYTES);
+    call_file_write(&f, 1u, FW_STILL_FILE_WRITE_MODE_NEF, 2u);
+    call_file_write(&f, 1u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+    assert(g_free_calls == 0u && g_state.diag.writes_ok == 0u);
+    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 2u);
+    assert(g_free_calls == 1u && g_state.diag.write_fail == 1u && g_state.diag.active_count == 0u);
+}
+
+static void test_backup_and_pending_writes(void) {
+    for (uint32_t reverse = 0u; reverse < 2u; reverse++) {
+        reset_env();
+        sim_frame_t f, next;
+        g_backup = 1;
+        init_frame(&f, FW_HSFC_SPEED_C30, 1u, 1u);
+        call_handoff(&f);
+        call_submit(&f);
+        assert(call_reserve(&f, 603u, 0) == FW_STILL_MODE_RAW_JPG);
+        assert(call_tdec_e_rel(&f) == 1ULL);
+        uint32_t primary = (603u << 5) | Z52_STILL_FILE_KIND_RAW;
+        uint32_t backup = primary | (1u << 29);
+        uint64_t desc = (uint64_t)(uintptr_t)g_state.frames[0].raw_desc;
+        setup_nef_entry(&f, primary);
+        call_file_prep(&f, 0u, 1u, NEF_HEADER_BYTES);
+        assert(rd64(f.entry_raw, 0) == desc);
+        uint8_t primary_entry[sizeof(f.entry_raw)];
+        memcpy(primary_entry, f.entry_raw, sizeof(primary_entry));
+        setup_nef_entry(&f, backup);
+        call_file_prep(&f, 0u, 1u, NEF_HEADER_BYTES + 512u);
+        assert(rd64(f.entry_raw, 0) == desc && g_state.diag.prep_ok == 2u);
+        write_entry(reverse ? f.entry_raw : primary_entry, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+        assert(g_free_calls == 0u && g_state.diag.active_count == 1u);
+        init_frame(&next, FW_HSFC_SPEED_C30, 2u, 0u);
+        call_handoff(&next);
+        assert(g_state.diag.active_count == 2u);
+        assert(rd64((void *)(uintptr_t)desc, 16u) == f.E_alloc.raw_base);
+        assert(rd32((void *)(uintptr_t)desc, 24u) == 9186816u);
+        write_entry(reverse ? primary_entry : f.entry_raw, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+        assert(g_free_calls == 1u && g_state.diag.writes_ok == 2u);
+        assert(call_frame_dtor(&f) == 0ULL && g_free_calls == 1u);
+        assert(call_frame_dtor(&next) == 0ULL && g_state.diag.active_count == 0u);
+    }
 }
 
 /* ---- Scenario 10: Same-address R/E reuse across batches + double-free guard ---- */
@@ -536,7 +592,7 @@ static void test_same_addr_reuse_and_double_free_guard(void) {
         assert(call_reserve(&f, 700u + batch, 0) == FW_STILL_MODE_RAW_JPG);
         assert(call_tdec_e_rel(&f) == 1ULL);
         setup_nef_entry(&f, ((700u + batch) << 5) | Z52_STILL_FILE_KIND_RAW);
-        call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+        call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, NEF_HEADER_BYTES);
         call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
         assert(g_free_calls == batch && g_state.diag.active_count == 0u);
     }
@@ -620,11 +676,12 @@ int main(void) {
     test_jpeg_passthrough_and_rejection_matrix();
     test_gate_revocation_mid_flight();
     test_reserve_and_prep_failures();
-    test_early_dtor_uaf_guard_and_retry();
+    test_early_dtor_and_group_isolation();
+    test_backup_and_pending_writes();
     test_same_addr_reuse_and_double_free_guard();
     test_backpressure_and_table_exhaustion();
     test_observe_only_and_warm_wake();
-    puts("ALL_13_RAW_PRECAP_HOST_TESTS_PASS");
+    puts("ALL_14_RAW_PRECAP_HOST_TESTS_PASS");
     return 0;
 }
 """
@@ -680,9 +737,19 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
             else:
                 self.assertEqual(img.read(hs.target_va, 4), branch(hs.target_va, hs.orig_callee, link=hs.link))
         self.assertEqual(len(checked_vas), 10)
+        # C1.20 NEF preparation returns a byte count. Stock discards it and
+        # dereferences the RAW descriptor again when assembling chunk 4.
+        for va, insn in {
+            0x406CC300: 0x92775916,  # and x22, x8, ... (512-byte alignment)
+            0x406CC30C: 0xB9000F56,  # str w22, [x26, #0xc]
+            0x406CCD70: 0x2A1603E0,  # mov w0, w22
+            0x40E7EAE4: 0x321A03E0,  # overwrite w0 after G1 prep
+            0x406D6834: 0xF9400909,  # ldr x9, [x8, #0x10]
+        }.items():
+            self.assertEqual(img.read(va, 4), struct.pack("<I", insn))
 
     @unittest.skipUnless(shutil.which("clang") or shutil.which("cc"), "host C compiler required")
-    def test_host_c_fault_injection_all_13_scenarios(self) -> None:
+    def test_host_c_fault_injection_all_14_scenarios(self) -> None:
         cc = shutil.which("clang") or shutil.which("cc")
         assert cc is not None
         with tempfile.TemporaryDirectory() as td:
@@ -701,7 +768,7 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
                 check=True,
             )
             out = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
-            self.assertIn("ALL_13_RAW_PRECAP_HOST_TESTS_PASS", out.stdout)
+            self.assertIn("ALL_14_RAW_PRECAP_HOST_TESTS_PASS", out.stdout)
 
     @unittest.skipUnless(
         shutil.which("clang") and shutil.which("llvm-readelf-21") and shutil.which("llvm-objdump-21"),

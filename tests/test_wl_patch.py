@@ -818,6 +818,16 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual((pm_rp["header"]["data_size"], pm_rp["header"]["bss_size"]), (0, 0))
             self.assertEqual(pm_rp["header"]["loader_id"], built_doc["loader_id"])
             self.assertEqual(len(pm_rp["hooks"]), 57)
+            if _HAS_UNICORN:
+                # A valid TIFF header alone does not guarantee that G1 can
+                # still read the strip through the deployed P3/P4 callbacks.
+                r4 = subprocess.run(
+                    [sys.executable, "-B", str(ROOT / "tools/research/r4_nef_desc.py"),
+                     "--patch-manifest", str(sd_rp / "patch_manifest.json")],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r4.returncode, 0, r4.stderr + r4.stdout)
+                self.assertEqual(r4.stdout.count("frees before write=0"), 2)
             rp_ram = pm_rp["ram_slots"]["raw_precapture"]
             self.assertLessEqual(rp_ram["offset"] + rp_ram["size"], 0xD000)
 
@@ -1151,6 +1161,9 @@ class TestLoaderV2UnicornExecution(unittest.TestCase):
         good_patch = pack_wl_patch(ret_code, entry_va=WL_LOAD_VA, abi_version=2, loader_id=loader_id)
         mu.mem_write(mock_sz_va, struct.pack("<I", len(good_patch)))
         mu.mem_write(mock_buf_va, good_patch)
+        # The mirrored RW alias above uses host mem_write. Unicorn can keep
+        # executing the previous failing init block at the same RX address.
+        mu.ctl_remove_cache(WL_LOAD_VA, WL_LOAD_VA + 0x10000)
 
         # 4a. 9 consecutive NO_FILE stay done=0; 10th finalizes done=1
         mu.mem_write(LOADER_RAM_VA, bytes(0x1000))

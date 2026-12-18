@@ -2,9 +2,41 @@
 
 [构建步骤](../README.md) · [功能清单](FEATURE_STATUS.md) · [状态分区](FEATURES_AND_ARCH.md) · [专题索引](README.md)
 
+## RAW 预拍卡死与释放模式键
+
+**实机反馈（2026-12-18）**　旧版 C15、C30 在 RAW 和 RAW+JPEG 下拍完卡死，偶尔短暂可回看，卡上无文件，原厂 JPEG 正常。首次刷写并加载后只有释放模式键不弹连拍栏，MENU 和 i 正常，重新插卡后恢复。机身加载的具体 CRC、卡槽配置及卡死现场栈未知。**新版尚未在机身验证，旧版停止 RAW 预拍测试。**
+
+### 写卡前的缺陷与回归
+
+C1.20 的 NEF 模式在 `0x406CC300..30C` 将头长按 512 B 对齐后写入 `entry+0x2AC`，在 `0x406CCD70` 通过 `w0` 返回。G1 调用者 `0x40E7EAE4` 直接覆盖 `w0`。旧版 P3 after 把正常的非零头长判成失败，归还 HE 条带并清掉 `entry[0]` 指向的帧内描述符。原厂写程序 `0x406D6830..34` 再取地址时读到零，但先前缓存的长度仍非零。预览正常不能证明 NEF 可写。
+
+- **宿主**　`python3 tools/selftest.py` 90 项通过，含 RAW 预拍 14 组 C 场景，包括两档速度、两种 RAW 组合、门控撤销、异常头长、双卡完成顺序及提前析构。Unicorn 测试在同一执行地址更换模拟补丁前清除旧翻译块，避免上一个失败入口污染重试。未改常驻 Loader、ABI、槽表或 SNOR。
+- **Unicorn**　对已配对的动态构建运行下列命令。R4 用模拟的 TDEC 完成状态、编码输出及释放桩，运行真实补丁槽 33、34 和原厂 NEF 头与分块代码，写入结果由桩提供。本地旧版 `CRC=CB9B498A` 在 `w0=0xD600` 后提前释放一次，RAW 块为 `(0, 9186816)`。候选版 12/14 位样本均为 `(0x10280000, 9186816)`，写入前零释放，成功后一次释放。地址为测试缓冲区。D0 复核 P1/P5 跳板等原厂路径。
+- **回收边界**　P3 只记录头长。两张 SD 卡的 NEF 分别持有 G1 引用，最后一个写调用返回才允许回收。`0x40E70CA4..0D18` 对返回值 2 也消耗该成员，只有不准入的 G2 联机路径重试。已重定向后若写回调始终缺席，仍有占用条带的风险，不能按超时盲目释放。
+
+```bash
+python3 tools/research/r4_nef_desc.py --patch-manifest build/rp_fix/patch_manifest.json
+python3 tools/research/d0_static_closure.py --emulate
+```
+
+**构建和无头 QEMU 结果**　沿用 `build/v2_loader/loader_manifest.json`，ABI v2、`loader_id=0xF8804223`。按 README 的动态构建命令分别指定下表的名字与输出目录，使用同一 manifest 查询 `loader-status`。文件配对成功不代表已核对机身 ID。
+
+| 输出目录 | 配置 | WL.LOG CRC | 动态加载 |
+| --- | --- | --- | --- |
+| `build/rp_control` | `--preset full` | `9BBEA8F5` | 46 hooks、6 ticks |
+| `build/rp_fix` | `--preset full --features raw_precapture` | `F0A45864` | 57 hooks、7 ticks，Z5RP v2 |
+
+两个补丁均为 `data=0 B, bss=0 B`，无头注入后 `loaded=true`、`manifest_match=true`，i 菜单可打开。两组关闭 LUT 时照片、视频 `scan_done` 均为 0。修复版进入 Photo 3D LUT 后照片 `scan_done=1`，标题与三项内置选项正常，半按可回取景。曾尝试延后初始化菜单文字，首次打开出现空标题，已撤回。静态构建保留 `.DO_NOT_FLASH`，配对验证与 `--wake-hud` 冒烟通过，未做实机休眠唤醒和持久化复测。
+
+### 首次加载与释放模式键
+
+- **启动改动**　Loader 成功后 `done=1`，同一会话的插拔卡不会主动重载。原先即使关闭 LUT，门控开启也会触发照片 8 槽和视频 7 槽的文件探测。现在关闭时延迟到打开 LUT 页，视频内置 Rec.709 也免探测。保留已启用外部 LUT 的恢复、显式重扫、QSD2 更新和首次菜单文字初始化。仅缓解启动时的文件访问，释放键失效的具体原因仍未证实。
+- **无头 QEMU**　修正 overlay 的 `release-mode` 为 GPIOF 矩阵 (0,4)，MCU 报告 `+0x10` 使 `0x0A03FB48CC` 出现 `ID_SW1_RELEASE_MODE=0x08000000`。旧映射 (1,4) 的报告 `+0x33` 属于 `ss-center`。既有模拟器需更新该映射并重编，旧二进制可用 `ss-center` 发送释放模式键。此改动不涉及机身。原厂和补丁在无卡仿真下按住均未弹栏，既有 UI 测试借助 f1 绑定 i 菜单。SD 邮箱、JPEG 桩和 TCG 不能复现物理卡挂载或证明文件已落盘。
+- **实机隔离**　先在普通单拍下只测按钮。等待写入结束并正常关机后换卡或替换补丁，依次比较 `Z52/WL.SKIP`、`rp_control` 和 `rp_fix`。记录首次启动与正常重启、版本页状态、当次 `Z52/WL.LOG` 中的 `S` 与 `CRC`、按住释放键和 i 菜单入口有无差异。若跳过补丁仍复现，优先检查原厂卡状态与常驻路径。若仅加载后复现，再排查加载阶段。无需为复现重刷或带电拔卡。
+
 ## 构建核验记录
 
-当前主干基线为 `HEAD = 937519c`（Loader v2 + `raw_precapture` + 清理重构 + **v1 兼容彻底清除**）。具体构建请始终核对同版 `manifest.json` / `loader_manifest.json` 与自检日志。
+下表为历史基线 `937519c`（Loader v2 + `raw_precapture` + 清理重构 + **v1 兼容彻底清除**）。具体构建请始终核对同版 `manifest.json` / `loader_manifest.json` 与自检日志。
 
 | 维度 | 核对结果 |
 | --- | --- |
@@ -396,6 +428,8 @@ with tempfile.NamedTemporaryFile() as f:
 
 | 现象 | 优先检查 |
 | --- | --- |
+| 预拍短暂能回看，随后卡死且无文件 | 停用旧版 RAW 预拍，见[写卡前的缺陷与回归](#写卡前的缺陷与回归)。 |
+| 首次加载时释放模式键无反应 | 见[按键映射和实机隔离](#首次加载与释放模式键)。 |
 | QMP 无响应 | `qmp.sock` 同时只服务一个客户端。释放已有连接后再运行 `z52_ctl.py`。GDB 写入后用 QMP `cont` 恢复，工具默认自动发送。 |
 | 按键无效、截图不变 | `qom-set` 写 `/machine` 的 `mcu-keys`，如 `menu` 保持 360–450 ms 后写空串释放。轮询 `menu-status` 和 `gate` 状态，切换拨杆用 `lever=video` 或 `lever=photo`，连续截图用 `screendump`。 |
 | 实机找不到补丁或报 `BAD_ABI` / `BAD_ID` | 检查 `Z52` 目录、`WL.SKIP` 和 8.3 短名 `WL~1.PAT`/`WL.PAT`、`WL~1.SKI`/`WL.SKI`。Loader v2（`abi_version=2`, `0x325d8374`）与旧 v1 严格互拒，须先核对机身 Loader 与 manifest 配对。 |

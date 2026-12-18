@@ -30,7 +30,7 @@
 
 | 文档 | 内容 | 核对依据 |
 | --- | --- | --- |
-| [RAW 预拍与 Loader v2 架构设计](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md) | 原生画质联动交互、前后端/预拍环/HE 长度/描述符/生命周期证据、静照 P1–P6 槽与 `b_cond_skip` 设计论证、T1 实机待测边界 | `runtime/z52_still.{h,c}`、`features/photo/raw_precapture/`、Loader v2（`0x325d8374`） |
+| [RAW 预拍与 Loader v2 架构设计](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md) | 原生画质联动交互、前后端/预拍环/HE 长度/描述符/生命周期证据、静照 P1–P6 槽与 `b_cond_skip` 设计论证、旧版卡死与修复复测 | `runtime/z52_still.{h,c}`、`features/photo/raw_precapture/`、Loader v2（按同版 manifest 配对） |
 | [RAW 预拍验收计划与实机交接](RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md) | 里程碑总览（B0→Q1+E2E 已完成，余 O1/T1/P1）、T1 六格实机取样矩阵、UI-1..UI-6 验收、三层对账、停止条件与回退流程 | [当前核验记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) |
 | [RAW 预拍离线研究档案](research/raw_precapture/D0.md) | 历史离线逆向与静照闭环原始档案：[D0 架构决策](research/raw_precapture/D0.md) · [D0 静态闭环](research/raw_precapture/D0_STATIC_CLOSURE.md) · [R1](research/raw_precapture/R1.md) · [R2](research/raw_precapture/R2.md) · [R3](research/raw_precapture/R3.md) · [R4](research/raw_precapture/R4.md) · [R5](research/raw_precapture/R5.md) | `tools/research/` 只读复核脚本 |
 
