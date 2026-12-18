@@ -1,52 +1,51 @@
+<div align="center">
+
 # Nikon Z5 II C1.20 自制固件工具链
 
-为 Nikon Z5 II C1.20 构建 AArch64 补丁，支持**一体化静态固件**和**常驻 Loader v2（ABI v2）加 SD 卡动态补丁**两种模式。提供原生菜单扩展、Multi-Log 录制曲线、8 槽拍照与视频 LUT（`.ZLUT v3`）、实时取景伪色、自定义电子快门音、N-RAW OpenGate 与零重压缩 C15/C30 RAW 预拍。
+**面向 Nikon Z5 II C1.20 的开源研究与 AArch64 补丁构建工具链**
+
+支持 **一体化静态固件** 与 **常驻 Loader v2（ABI v2）+ SD 卡动态补丁** 双模式
+
+[![Target](https://img.shields.io/badge/Target-Nikon%20Z5%20II%20C1.20-007ACC?style=flat-square)](#)
+[![Arch](https://img.shields.io/badge/Arch-AArch64%20EXPEED%207-4B5563?style=flat-square)](#)
+[![Runtime](https://img.shields.io/badge/Patch-Pure--RO%20(data%3D0%2C%20bss%3D0)-16A34A?style=flat-square)](#)
+[![Project](https://img.shields.io/badge/Nature-Non--Profit%20%2F%20Research-EA580C?style=flat-square)](#公益性质与免责声明)
+
+[主要功能](#主要功能features) · [快速开始](#快速开始) · [构建模式](#构建模式) · [机身菜单](#机身菜单速查) · [功能清单](docs/FEATURE_STATUS.md) · [文档索引](docs/README.md) · [开发规范](AGENTS.md)
+
+</div>
+
+---
 
 > [!WARNING]
-> **仅供研究。** 默认固件包保留 `.DO_NOT_FLASH` 后缀。`.bi` 为 EXPEED 7 MAIN 镜像，可直接用于 QEMU。打包校验通过只说明文件结构与预期一致，不保证刷机安全。动态模式要求机身 Loader 与 `WL.PATCH` 的 `loader_id` 一致，Loader 的 ABI 或槽表变化后需要重刷匹配的 `eg2270_loader.bi`。
+> **仅供技术研究与学习交流，风险自负。**
+> - 本仓库**不包含**任何尼康原厂固件、密钥、私人转储或版权资产，所有原厂材料须由用户自行合法准备。
+> - 默认固件包保留 `.DO_NOT_FLASH` 后缀。`.bi` 为 EXPEED 7 MAIN 镜像，可直接用于 QEMU。打包校验通过仅说明文件结构与预期一致，**不保证刷机安全**。
+> - 动态模式要求机身 Loader 与 `WL.PATCH` 的 `loader_id` 严格一致；Loader 的 ABI 或槽表变化后需要重刷匹配的 `eg2270_loader.bi`。
 
-[功能清单](docs/FEATURE_STATUS.md) · [文档索引](docs/README.md) · [开发规范](AGENTS.md)
+---
 
-## 仓库结构
+## 主要功能（Features）
 
-仓库分为电脑端与相机端两部分。电脑端 Python 解析只读原厂镜像、解析功能依赖、生成 C 代码与跳板并打包校验；相机端纯只读 AArch64 代码（`data=0 B, bss=0 B`）负责启动门控、菜单交互、硬件驱动与原厂调用点回调。
+以下模块均已包含在 `full` 预设中，验证状态与硬件边界详见[功能清单](docs/FEATURE_STATUS.md)：
 
-```text
-Z52_CUSTOM_FIRMWARE/
-├── patch.py                       构建入口：静态固件、Loader v2、动态 WL.PATCH
-├── firmware/z52_c120/             第一层：Z5 II C1.20 目标数据（纯目标常量/地址）
-│   ├── package.json               原包指纹、5 成员列表与段偏移
-│   ├── symbols.py / fw_api.h      Python 与 C 共用的原厂函数、数据与挂点
-│   ├── loader_slots.py            Loader v2 稀疏逻辑槽表
-│   ├── menu_catalog.py            原厂菜单页、行模板、事件回调与子页配置
-│   ├── z52_og_addrs.h / .py       N-RAW 计划、几何与码率表地址
-│   └── z52_*_addrs.h              MMU、DISP、MIPU_LV 与静照（z52_still_addrs.h）布局
-├── z52patch/                      第二层：电脑端构建器（目标无关）
-│   ├── image.py / builder.py      VA↔偏移转换、原值校验、代码洞与 RamAllocator
-│   ├── hooks.py / menu_gen.py     静态跳板（含 b_cond_skip）、菜单与事件表生成
-│   ├── linker.py / wl_patch.py    AArch64 Pure-RO 链接、Loader v2 ABI、H1 配对与原子发布
-│   └── crypto.py / package.py / verify.py   解包、重打包与独立校验
-├── runtime/                       第二层：相机端公共服务（Pure-RO，零 libc/libm）
-│   ├── z52_gate.c / z52_loader.c  开机门控、暖唤醒清零、周期调度与 Loader v2
-│   ├── z52_ram.h / z52_mem.h      64 KiB 状态分区、DMA WB 别名转换与缓存维护
-│   ├── z52_menu_kit.c / z52_fwver.c   多域原生菜单框架与固件版本页（0x2ED）
-│   ├── z52_persist.c / z52_fs.c / z52_lut_io.c   双字 SNOR 持久化与 SD/ZLUT 读取
-│   └── z52_disp_va.c / z52_isp_mipu.c / z52_lv_pipe.c / z52_still.c   显示、取景与静照驱动
-├── features/                      第三层：9 个具体功能策略（禁止裸地址与跨功能包含）
-│   ├── __init__.py                ALL_FEATURES、PRESETS 与冲突/依赖解析
-│   ├── core/                      gate、ui_zh
-│   ├── video/                     log、log_lut、nraw_opengate
-│   ├── photo/                     photo_lut、raw_precapture
-│   ├── display/                   false_color
-│   └── audio/                     shutter_sound
-├── tests/                         宿主单测、Unicorn 切片与 C 故障注入回归
-├── tools/                         selftest、z52_ctl、色卡/色彩评估、音频与 ZLUT 工具
-├── qemu/                          仿真器补丁、合成 SNOR、NAND 初始化与启动脚本
-├── docs/                          文档，入口见 docs/README.md
-└── build/                         本地生成的镜像、补丁、manifest 与中间文件
-```
+| 类别 | 功能 | 说明 |
+| --- | --- | --- |
+| **核心加载** | **常驻 Loader v2 + SD 动态补丁** | 刷一次常驻加载器，按 `loader_id` 配对加载 `SD:/Z52/WL.PATCH`；无卡、缺文件、校验失败或存在 `WL.SKIP` 时完全透传原厂行为 |
+| **核心框架** | **门控与持久化 (`gate`)** | 开机门控、暖唤醒清零、双字 SNOR 掉电持久化、固件版本页（`0x2ED`）状态显示与取景帧缓存 |
+| **视频曲线** | **Multi-Log (`log`)** | 在 N-Log 基础上新增 **S-Log3** / **Log3G10** 录制曲线，已用 40 色色卡完成 ΔE00 校准 |
+| **视频监看** | **8 槽视频监看 LUT (`log_lut`)** | 内置 Rec.709 + SD 槽 `2–8`（`.ZLUT v3`）；Log 走 DISP Mode-1，SDR 走 Mode-0，机内免算 |
+| **视频拍摄** | **N-RAW OpenGate (`nraw_opengate`)** | 解锁 FX `6K`/`4K` 的 `3:2` OpenGate 与 `16:9` N-RAW（`24p`/`25p`/`30p`），提供 4 档码率（`Normal`/`Basic`/`Low`/`Fine`）、兼容保存及 MP4 代理 SAR 修正（`27:32`） |
+| **照片调色** | **8 槽照片 3D LUT (`photo_lut`)** | 内置 `Cine Teal`、`Kodak Warm`、`B&W High` + SD 槽 `1–8` 外部 `.ZLUT v3`；`MIPU_LV` 硬件预览 + JPEG 四面体烘焙 |
+| **静照连拍** | **零重压缩 RAW 预拍 (`raw_precapture`)** | 在 `C15`/`C30` 下解锁零重压缩 HE `RAW+NORMAL` / `RAW` 预拍，联动原生图像品质、释放模式与 `d3` 预拍时长 |
+| **取景辅助** | **实时取景伪色 (`false_color`)** | 支持 `ARRI IRE` / `SmallHD IRE`，60 FPS 实时渲染（开启时自动暂停视频监看 LUT） |
+| **音频定制** | **自定义电子快门音 (`shutter_sound`)** | 48 kHz 16-bit 立体声，内置 `Leica M`、`Mech DSLR`、`Film Click` 3 组预设（静音模式自动灰显） |
+| **界面增强** | **中文界面与 LiveView HUD (`ui_zh` / HUD)** | 简体中文界面与英文 ASCII 字库修正（`ui_zh` 仅静态构建）；HUD 显示 `6K`/`4K` OpenGate 图标、`S·LOG3`/`LOG3G10` 曲线名及 `(FC)`/`(LUT)` 徽标 |
 
-新增或修改功能前先读[开发规范](AGENTS.md)和[架构说明](docs/ARCHITECTURE.md)，可以从[伪色声明](features/display/false_color/feature.py) → [回调](features/display/false_color/false_color.c) → [取景驱动](runtime/z52_lv_pipe.c)这条最短的链路读起。遇到问题先查[按现象排查](docs/PITFALLS.md#按现象排查)。
+> [!NOTE]
+> **已知限制**：MP4 代理仅修正 H.264 SPS 的 SAR（编码分辨率仍为 `1920×1080`）；RAW 预拍仅支持 HE 压缩，长时间 C30 RAW+JPEG 连拍可能受 SD 写速限制而积压。硬件限制（如 FX 6K60/4K60 不支持）与待开发路线见[功能清单](docs/FEATURE_STATUS.md)。
+
+---
 
 ## 快速开始
 
@@ -67,6 +66,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
 
 单模块验证可用 `python3 patch.py --features log_lut --dry-run`，依赖解析器会自动补齐 `gate`、`log` 并校验 RAM 与镜像编辑范围。
 
+---
+
 ## 构建模式
 
 | 场景 | 构建模式 | 必须一起归档的配对文件 |
@@ -75,6 +76,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
 | 首次部署 Loader v2 或变更常驻槽表/ABI | 先 `--build-loader`，再 `--build-patch` | `eg2270_loader.bi`、`loader_manifest.json`、`Z52/WL.PATCH` |
 | 机身已是匹配 `loader_id` 的 Loader v2，仅更新动态策略 | 指定已刷入版本的 `--loader-manifest` 重新 `--build-patch` | 原 `loader_manifest.json`、新 `Z52/WL.PATCH` 与 `gen/` |
 
+> [!TIP]
 > 同一个 `full` 预设在动态与静态模式下分工不同：动态模式下 `gate` 常驻于 Loader，`ui_zh` 修改原厂只读字库/指针表，无法仅靠 SD 补丁安装。详见[构建流程](docs/ARCHITECTURE.md#从构建命令到相机启动)。
 
 **1. 静态一体化固件**（适合 QEMU 直接启动，MAIN 输出至 `build/full/eg2270_full.bi`）：
@@ -112,6 +114,8 @@ Z52/
 3. 停用前若使用过 6K 或 OpenGate N-RAW，建议先切回普通 FX 4K 16:9 再关机，见[视频开机规则](docs/reference/SENSOR_VIDEO.md#视频开机窗口刷新和-mp4-代理)。
 4. 退回旧版常驻 Loader 或原厂固件需要重刷对应的包，只替换 `WL.PATCH` 不够。
 
+---
+
 ## 机身菜单速查
 
 | 机身路径 | 选项与行为 |
@@ -125,6 +129,8 @@ Z52/
 | 视频拍摄 → `Video quality (N-RAW)` | `Normal`、`Basic`、`Low`、`Fine`，估算见[N-RAW 写入量](docs/reference/SENSOR_VIDEO.md#n-raw-四档写入量估算) |
 | 设定 → 照相机声音 | `Shutter sound`：`Stock`、`Leica M`、`Mech DSLR`、`Film Click`（静音模式时自动灰显） |
 | 设定 → 固件版本 | 底部第 4 行显示 `WL`（`Loader v2 + Patch OK (<T>T/<H>H)` 等状态）或 `CF`（静态构建） |
+
+---
 
 ## 准备 LUT 与快门音
 
@@ -148,6 +154,80 @@ python3 tools/prepare_wav.py input.wav --out-header custom_shutter.h
 
 LUT 读取自动兼容 `.ZLT`、`~1.ZLU`、`.ZLU` 短名回退。重新生成内置资源请使用 `python3 tools/prepare_wav.py --gen-builtin` 与 `python3 tools/cube2zlut.py --gen-builtin`（会覆写源码内嵌表）；测试 LUT 包请输出到独立临时目录。
 
+---
+
+## 仓库结构
+
+仓库分为电脑端与相机端两部分。电脑端 Python 解析只读原厂镜像、解析功能依赖、生成 C 代码与跳板并打包校验；相机端纯只读 AArch64 代码（`data=0 B, bss=0 B`）负责启动门控、菜单交互、硬件驱动与原厂调用点回调。
+
+<details>
+<summary>展开查看完整目录结构</summary>
+
+```text
+Z52_CUSTOM_FIRMWARE/
+├── patch.py                       构建入口：静态固件、Loader v2、动态 WL.PATCH
+├── firmware/z52_c120/             第一层：Z5 II C1.20 目标数据（纯目标常量/地址）
+│   ├── package.json               原包指纹、5 成员列表与段偏移
+│   ├── symbols.py / fw_api.h      Python 与 C 共用的原厂函数、数据与挂点
+│   ├── loader_slots.py            Loader v2 稀疏逻辑槽表
+│   ├── menu_catalog.py            原厂菜单页、行模板、事件回调与子页配置
+│   ├── z52_og_addrs.h / .py       N-RAW 计划、几何与码率表地址
+│   └── z52_*_addrs.h              MMU、DISP、MIPU_LV 与静照（z52_still_addrs.h）布局
+├── z52patch/                      第二层：电脑端构建器（目标无关）
+│   ├── image.py / builder.py      VA↔偏移转换、原值校验、代码洞与 RamAllocator
+│   ├── hooks.py / menu_gen.py     静态跳板（含 b_cond_skip）、菜单与事件表生成
+│   ├── linker.py / wl_patch.py    AArch64 Pure-RO 链接、Loader v2 ABI、H1 配对与原子发布
+│   └── crypto.py / package.py / verify.py   解包、重打包与独立校验
+├── runtime/                       第二层：相机端公共服务（Pure-RO，零 libc/libm）
+│   ├── z52_gate.c / z52_loader.c  开机门控、暖唤醒清零、周期调度与 Loader v2
+│   ├── z52_ram.h / z52_mem.h      64 KiB 状态分区、DMA WB 别名转换与缓存维护
+│   ├── z52_menu_kit.c / z52_fwver.c   多域原生菜单框架与固件版本页（0x2ED）
+│   ├── z52_persist.c / z52_fs.c / z52_lut_io.c   双字 SNOR 持久化与 SD/ZLUT 读取
+│   └── z52_disp_va.c / z52_isp_mipu.c / z52_lv_pipe.c / z52_still.c   显示、取景与静照驱动
+├── features/                      第三层：9 个具体功能策略（禁止裸地址与跨功能包含）
+│   ├── __init__.py                ALL_FEATURES、PRESETS 与冲突/依赖解析
+│   ├── core/                      gate、ui_zh
+│   ├── video/                     log、log_lut、nraw_opengate
+│   ├── photo/                     photo_lut、raw_precapture
+│   ├── display/                   false_color
+│   └── audio/                     shutter_sound
+├── tests/                         宿主单测、Unicorn 切片与 C 故障注入回归
+├── tools/                         selftest、z52_ctl、色卡/色彩评估、音频与 ZLUT 工具
+├── qemu/                          仿真器补丁、合成 SNOR、NAND 初始化与启动脚本
+├── docs/                          文档，入口见 docs/README.md
+└── build/                         本地生成的镜像、补丁、manifest 与中间文件
+```
+
+</details>
+
+新增或修改功能前先读[开发规范](AGENTS.md)和[架构说明](docs/ARCHITECTURE.md)，可以从[伪色声明](features/display/false_color/feature.py) → [回调](features/display/false_color/false_color.c) → [取景驱动](runtime/z52_lv_pipe.c)这条最短的链路读起。遇到问题先查[按现象排查](docs/PITFALLS.md#按现象排查)。
+
+---
+
 ## 参考项目
 
 [WonderLantern](https://github.com/WonderLantern/wonder-lantern-z30) · [z63patch](https://github.com/RdWing/z63patch) · [NikonFirmwarePatch](https://github.com/XinmiaoZhao/NikonFirmwarePatch) · [Z63-Ultra](https://github.com/J-X-C-Z/Z63-Ultra)
+
+---
+
+## 公益性质与免责声明
+
+本项目为**个人兴趣驱动的公益、非盈利开源研究项目**，旨在分享相机固件逆向与系统开发的技术思路：
+
+- **非盈利**：所有代码与文档免费开源，不出售任何固件、刷机包或付费解锁服务。
+- **不担保、不担责**：本项目按“现状”（AS IS）提供，作者不对任何因使用、修改、构建或刷入本项目相关产物所导致的相机损坏、变砖、数据丢失、拍摄失败或保修失效等直接或间接损失承担任何责任。是否使用及一切后果均由使用者自行承担。
+- **版权声明**：本项目与 Nikon Corporation 无任何关联；“Nikon”、“EXPEED”、“N-Log”、“N-RAW” 等商标归原权利人所有。
+
+---
+
+## 自愿捐赠
+
+如果你觉得这个项目对你有帮助，且愿意支持后续开发维护，欢迎自愿请我喝杯咖啡。**所有捐赠将主要用于补贴 AI 订阅费等日常开发开销。**
+
+> 捐赠完全自愿，**不构成任何服务承诺、商业交易或售后担保**；即使不捐赠也可以自由使用本项目的全部开源内容。
+
+<div align="center">
+  <img src="docs/assets/donate_alipay.jpg" alt="支付宝收款码" width="260" />
+  <br />
+  <sub>支付宝扫码自愿赞助（感谢支持公益开源）</sub>
+</div>
