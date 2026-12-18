@@ -1,15 +1,15 @@
 # Z5 II C1.20 开发规范
 
-适用于整个仓库。修改代码、ROM 挂点、菜单或构建脚本前先读本页。具体版本和测试结果见[测试记录](docs/DEV_TESTING_AND_PITFALLS.md)。
+适用于整个仓库。修改代码、ROM 挂点、菜单或构建脚本前先读本页。具体版本见[变更记录](docs/CHANGELOG.md)，状态见[功能清单](docs/FEATURE_STATUS.md)。
 
 ## 安全与兼容性
 
 - **交接红线：保持现有常驻 Loader 的功能边界。** 无卡、缺文件、`WL.SKIP`、校验失败或 ID 不匹配时，视频和设置挂点必须透传原厂行为。禁止把 6K 计划兜底、OpenGate、代理、H.265、兼容保存或启动恢复逻辑放进 Loader，或经常驻依赖间接引入。槽 19 保留原厂选择器，槽 62 只提供通用保存挂点。扩展策略由成功加载的 `WL.PATCH` 实现。
-- 本轮代理与 H.265 研究沿用现有 Loader、ABI 和槽表。如确需新增常驻挂点或改变边界，先说明现有接口的限制、影响和重刷要求，取得用户明确同意后再改。旧版 `nraw-boot` 仅作历史参考。先读[代理限制与验证方法](docs/Z52_IMX410_SENSOR_MODES.md#mp4-代理的限制与验证方法)。
+- 本轮代理与 H.265 研究沿用现有 Loader、ABI 和槽表。如确需新增常驻挂点或改变边界，先说明现有接口的限制、影响和重刷要求，取得用户明确同意后再改。旧版 `nraw-boot` 仅作历史参考。先读[代理限制与验证方法](docs/reference/SENSOR_VIDEO.md#mp4-代理的限制与验证方法)。
 - 原厂 MAIN `unpacked_z52/eg2270_0120i0.bi` 只读。禁止绕过 `verify_package_pair` 或随意改动 `z52patch/{crypto,package,verify}.py`。默认包必须保留 `.DO_NOT_FLASH`。
 - 修改 `LOADER_HOOK_SLOTS`、`runtime/z52_loader_api.h`、`runtime/z52_loader.{h,c}` 后重新构建并核对 `loader_id`。ABI 或 ID 改变时，明确提醒用户需重刷匹配的 `eg2270_loader.bi`。保留 FAT32 短名回退。
 - 报告分开写宿主测试、QEMU 和实机结果。QEMU 使用 SD 桩、JPEG 寄存器桩和 TCG 计时。物理卡、成片、时序、带宽及散热需实机确认。
-- 做必要的修正后记得改相关文档
+- 修改后按[文档归属规则](docs/README.md#信息写在哪里)更新相关文档
 
 ## 依赖方向与内存
 
@@ -17,7 +17,7 @@
 2. `runtime/` 和 `z52patch/` 实现可复用驱动与构建器，禁止硬编码目标地址或功能特判。
 3. `features/` 仅实现策略、菜单和持久化。禁止裸 ROM/MMIO 地址和跨功能直接包含，公共能力经第二层提供。
 4. `runtime/` 和 `features/` 必须纯只读。禁止可写 `.data`、`.bss` 和 `.data.rel.ro`，指针表使用 `static const T *const` 或内联分支。禁止依赖 libc/libm，检查编译器生成的未定义符号。
-5. 可变状态仅用[既定分区](docs/FEATURES_AND_ARCH.md)。功能用 `ram_bytes` 和 `RamAllocator`，不得侵入 `+0xD000` 以上区域。驱动用专属区，LUT 用固定池。补丁必须 `data=0 B, bss=0 B`。
+5. 可变状态仅用[既定分区](docs/ARCHITECTURE.md#状态-ram)。功能用 `ram_bytes` 和 `RamAllocator`，不得侵入 `+0xD000` 以上区域。驱动用专属区，LUT 用固定池。补丁必须 `data=0 B, bss=0 B`。
 
 ## 关键文件与分区
 
@@ -35,16 +35,16 @@
 - ROM 用 `z52patch.image.Image` 读写工作副本，禁止手算 DATA_DELTA。反汇编用带可执行节的 ELF64 ET_EXEC，勿向 `llvm-objdump-21` 传 `-b binary` 或 `--adjust-vma`。
 - 新增规范槽同步 `firmware/z52_c120/loader_slots.py`、Loader API、Loader 实现、`z52patch/wl_patch.py` 和 `tests/test_wl_patch.py`。最多 64 槽，每槽的 before、after 各最多 3 个订阅者。需要返回后修改出参时，在 before 捕获原始指针。
 - DMA 像素访问经 `z52_mem_to_cacheable()`，读前 invalidate，写后 clean 或 clean_inv。LiveView 禁止新增 CPU LUT 循环或设置 `lv->log_lut_va`、`lv->photo_lut_va`。视频用 DISP，照片预览用 MIPU_LV。保留伪色格式、裁剪、地址与防重复处理检查。
-- [N-RAW](docs/Z52_IMX410_SENSOR_MODES.md) 的 FX OpenGate 分类映射为 9 → 8。严禁把 6K 行 75–77 改指 4K。不得根据菜单推断 FX 4K60 可用。
-- 新模块在 `features/__init__.py` 注册，补充 `tests/test_<name>.py`。当前 `full` 预设已纳入全部 9 个已实现模块（含 `nraw_opengate` 与 `raw_precapture`，功能区 State RAM 止 `+0xCEC0`，余 `320 B`），新增模块须先核对功能区 RAM 与逻辑槽余量。更新[对应专题](docs/README.md)，运行 `python3 tools/selftest.py`，按[构建指南](README.md)生成所需产物并完成无头 QEMU 验证。未验证的项目明确说明。
+- [N-RAW](docs/reference/SENSOR_VIDEO.md) 的 FX OpenGate 分类映射为 9 → 8。严禁把 6K 行 75–77 改指 4K。不得根据菜单推断 FX 4K60 可用。
+- 新模块在 `features/__init__.py` 注册，补充 `tests/test_<name>.py`。新增模块须先按[资源预算](docs/FEATURE_STATUS.md#四资源预算)和同版 manifest 核对功能区 RAM 与逻辑槽余量。更新[对应专题](docs/README.md)，运行 `python3 tools/selftest.py`，按[构建指南](README.md)生成所需产物并完成无头 QEMU 验证。未验证的项目明确说明。
 
 ## 新增模块或挂点的工作流
 
-1. 用[ROM 切片示例](docs/DEV_TESTING_AND_PITFALLS.md#复核-rom-调用点)验证调用点和原目标。检查参数、返回值、寄存器存活范围和数据原值，确认同一个函数还有哪些入口。
+1. 用[ROM 切片示例](docs/TESTING.md#复核-rom-调用点)验证调用点和原目标。检查参数、返回值、寄存器存活范围和数据原值，确认同一个函数还有哪些入口。
 2. 目标常量放第一层。通用驱动放 `runtime/`，业务逻辑放 `features/<domain>/<name>/`。在 `feature.py` 声明 requires、c_sources、include_dirs、tick_fn、ram_bytes 及所需菜单和挂点。状态结构用 `_Static_assert` 核对分配大小。
-3. 按[架构说明](docs/FEATURES_AND_ARCH.md)核对注册顺序、已有槽和驱动所有权。静态检查 `gen/z52_hooks.c`，动态检查 `gen/z52_wl_entry.c`。不能只改生成文件。
+3. 按[架构说明](docs/ARCHITECTURE.md)核对注册顺序、已有槽和驱动所有权。静态检查 `gen/z52_hooks.c`，动态检查 `gen/z52_wl_entry.c`。不能只改生成文件。
 4. 宿主单测覆盖正常路径、禁用或回退、地址与原指令校验。QEMU 验证启动、菜单、退出、唤醒和持久化。Loader 相关变更再测缺文件、WL.SKIP、错误 ID 和成功加载。
-5. 把结果写回[测试记录](docs/DEV_TESTING_AND_PITFALLS.md)。保留可复现的步骤、既有研究线索和未解决限制。只合并重复说明。
+5. 版本结果写进 [CHANGELOG](docs/CHANGELOG.md)，新定位的故障写进 [PITFALLS](docs/PITFALLS.md)，状态变化更新 [FEATURE_STATUS](docs/FEATURE_STATUS.md)。保留可复现的步骤和未解决的限制。
 
 ### 单文件纯只读检查
 
@@ -63,6 +63,6 @@ llvm-objdump-21 -t "$obj" | grep -F '*UND*'
 
 ### 实机与仿真边界
 
-- 图像库 NC 地址从 0x0840000000 起，WB 别名从 0x0C40000000 起。系统 DRAM 0x0A 段为混合属性，WB 别名从 0x0E00000000 起。校验整段区间，见[MMU 表](docs/Z52_TECHNICAL_NOTES.md#mmu-与-dma)。
+- 图像库 NC 地址从 0x0840000000 起，WB 别名从 0x0C40000000 起。系统 DRAM 0x0A 段为混合属性，WB 别名从 0x0E00000000 起。校验整段区间，见[MMU 表](docs/reference/FIRMWARE_FORMAT.md#mmu-与-dma)。
 - 视频 Log 用 DISP Mode-1，SDR 用 Mode-0，Q10 系数限制为 −2048…2047。照片预览仅用 MIPU_LV，禁止污染 Still。伪色仅处理 fmt 3/4，保留裁剪与 8 槽重复帧保护。
 - QEMU 默认工作区 `~/z52-qemu-build`。QMP 同时只服务一个客户端，GDB 写入后立即 cont。连续截图用 screendump。状态查询指定同版 manifest。
