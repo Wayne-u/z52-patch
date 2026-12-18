@@ -469,7 +469,7 @@ int main(void) {
     /* User manually selects 4K 16:9 -> cancels pending auto-restore */
     z52_nraw_format_menu_pick(Z52_NRAW_FMT_4K_16_9);
     wr32(FW_OG_LV_PHASE_VA, 0u);
-    z52_nraw_opengate_tick();
+    for (unsigned i = 0; i < 30; ++i) z52_nraw_opengate_tick();
     assert(st->restore_checked == 1u && g_restores == 0u);
     assert(rd32(FW_OG_NRAW_SIZE_VA) == 4u);
     return 0;

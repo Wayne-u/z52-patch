@@ -146,6 +146,7 @@ class Feature:
     conflicts: tuple[str, ...] = ()
     c_sources: tuple[Path, ...] = ()
     include_dirs: tuple[Path, ...] = ()
+    patch_init_fn: str | None = None  # Private RAM setup before dynamic callbacks become visible
     tick_fn: str | None = None
     ram_bytes: int = 0
     ram_align: int = 64

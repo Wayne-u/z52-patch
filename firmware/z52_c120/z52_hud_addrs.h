@@ -1,6 +1,11 @@
 #ifndef Z52_HUD_ADDRS_H
 #define Z52_HUD_ADDRS_H
 
+/* 0x40FF5258..5268: switch buffer, 0x40FF56D0..56F4: report +0x10,
+ * 0x40FF5940..5960: merge bit 27 and publish SW1 at buffer +4. */
+#define FW_UI_SW1_VA                 0x0A03FB48CCULL
+#define FW_UI_SW1_RELEASE_MODE       (1u << 27)
+
 /*
  * Layer 1: Disassembly-verified Nikon Z5 II (C1.20) LiveView HUD & UI
  * Restriction / Graying addresses, icon codes, item IDs, and hook sites.

@@ -193,6 +193,7 @@ class NrawOpengateFeature(Feature):
     requires = ("gate",)
     c_sources = (FEAT_DIR / "nraw_opengate.c",)
     include_dirs = (FEAT_DIR,)
+    patch_init_fn = "z52_nraw_opengate_init"
     tick_fn = "z52_nraw_opengate_tick"
     ram_bytes = 32592  # state plus four save buffers, checked by _Static_assert
 
@@ -358,4 +359,18 @@ class NrawOpengateFeature(Feature):
                               purpose="Set 27:32 pixel aspect in the OpenGate AVC proxy"))
         specs.append(HookSpec(*FW_HOOKS["settings_save"], "z52_og_settings_before",
                               purpose="Serialize stock-compatible N-RAW settings"))
+        flag_va, flag_ft, flag_kind, flag_skip, flag_insn = FW_HOOKS["flag_pred_eval"]
+        specs.append(
+            HookSpec(
+                target_va=flag_va,
+                orig_callee=flag_ft,
+                fn="z52_og_ui_restore_before",
+                stage="before",
+                priority=50,
+                purpose="Restore 6K N-RAW size on UI thread (Slot 37)",
+                kind=flag_kind,
+                skip_va=flag_skip,
+                orig_insn=flag_insn,
+            )
+        )
         return specs

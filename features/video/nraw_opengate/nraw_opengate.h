@@ -162,6 +162,7 @@ static inline volatile z52_nraw_opengate_state_t *z52_nraw_og_state(void) {
 #endif
 }
 
+void     z52_nraw_opengate_init(void);
 void     z52_nraw_opengate_tick(void);
 uint32_t z52_nraw_quality_menu_get(void);
 void     z52_nraw_quality_menu_pick(uint32_t mode);
@@ -177,6 +178,7 @@ void     z52_nraw_rate_row_before(uint64_t *regs);
 void     z52_nraw_rate_row_after(uint64_t *regs);
 void     z52_og_active_geom_before(uint64_t *regs);
 void     z52_og_settings_before(uint64_t *regs);
+void     z52_og_ui_restore_before(uint64_t *regs);
 void     z52_og_compare_before(uint64_t *regs);
 void     z52_og_compare_after(uint64_t *regs);
 void     z52_og_apply_before(uint64_t *regs);

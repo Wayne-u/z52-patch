@@ -236,18 +236,21 @@ static void nraw_og_init_if_needed(volatile z52_nraw_opengate_state_t *st) {
     st->magic = Z52_NRAW_OG_MAGIC;
 }
 
+void z52_nraw_opengate_init(void) {
+    nraw_og_init_if_needed(z52_nraw_og_state());
+}
+
 static void nraw_og_sync_from_persist(volatile z52_nraw_opengate_state_t *st) {
-    if (st->persist_loaded) {
+    if (__atomic_load_n(&st->persist_loaded, __ATOMIC_ACQUIRE)) {
         return;
     }
     uint16_t raw = 0u;
     if (z52_persist_read_raw(&raw)) {
         uint32_t q = ((uint32_t)raw >> Z52_PERSIST_NRAW_TIER_SHIFT) & Z52_PERSIST_NRAW_TIER_MASK;
         uint32_t f = ((uint32_t)raw >> Z52_PERSIST_OPENGATE_SHIFT) & Z52_PERSIST_OPENGATE_MASK;
-        st->persist_loaded = 1u;
-        st->quality_mode   = q;
-        st->format_mode    = f;
-        __asm__ volatile("dmb ishst" ::: "memory");
+        st->quality_mode = q;
+        st->format_mode = f;
+        __atomic_store_n(&st->persist_loaded, 1u, __ATOMIC_RELEASE);
         if (q != Z52_NRAW_QUAL_NORMAL_15 || f != Z52_NRAW_FMT_4K_16_9) {
             z52_gate_arm_from_menu();
         }
@@ -569,6 +572,17 @@ static void og_shadow_bank_apply(
     }
 }
 
+static void og_live_bank_normalize(
+    volatile uint32_t *bank, uint32_t size, uint32_t rate, uint32_t prev, uint32_t tag) {
+    bank[OG_SIZE] = 4u;
+    if (size == 6u && (rate < 6u || rate > 8u)) bank[OG_RATE] = 6u;
+    if (prev != tag) {
+        bank[OG_RESTORE] = z52_persist2_update_word(
+            bank[OG_RESTORE], bank[OG_FORMAT],
+            Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, tag);
+    }
+}
+
 void z52_og_settings_before(uint64_t *regs) {
     uint64_t image = regs[1], hdr = regs[2];
     if ((uint32_t)regs[0] != 0x10u || ((image | hdr) & 7u) ||
@@ -595,9 +609,28 @@ void z52_og_settings_before(uint64_t *regs) {
     }
     if (!need_mask) return; /* Fast path: 0 bytes copied, 100% stock save */
 
-    /* Pass 2: copy descriptors and only the bank(s) needing compatibility conversion. */
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
     nraw_og_init_if_needed(st);
+
+    /* During shutdown (0x40D64B88 -> power_state == 2), UI and the property
+     * subsystem are already stopped. Normalize live banks in-place so the stock
+     * settings save runs unmodified AND an aborted-shutdown quick restart
+     * (0x40D64A3C) resumes with stock-compatible size=4 in DRAM. */
+    if (rd32(FW_OG_POWER_STATE_VA) == FW_OG_POWER_SHUTDOWN) {
+        for (unsigned i = 0; i < FW_OG_BANK_COUNT; i++) {
+            if ((need_mask & (1u << i)) != 0u) {
+                volatile uint32_t *bank =
+                    (volatile uint32_t *)(uintptr_t)(FW_OG_BANK_BASE + i * FW_OG_BANK_BYTES);
+                og_live_bank_normalize(bank, b_size[i], b_rate[i], b_prev[i], b_tag[i]);
+            }
+        }
+        __atomic_store_n(&st->restore_checked, 0u, __ATOMIC_RELEASE);
+        st->shadow_saves++;
+        __asm__ volatile("dmb ishst" ::: "memory");
+        return;
+    }
+
+    /* Runtime save: copy descriptors and only the bank(s) needing compatibility conversion. */
     volatile z52_og_snapshot_t *s = &st->snapshots[nraw_og_cpu_slot()];
     for (unsigned i = 0; i < FW_OG_SETTINGS_COUNT; i++)
         for (unsigned j = 0; j < 3; j++)
@@ -617,32 +650,55 @@ void z52_og_settings_before(uint64_t *regs) {
     regs[2] = (uintptr_t)s->header;
 }
 
+static int og_release_held(void) {
+    return (rd32(FW_UI_SW1_VA) & FW_UI_SW1_RELEASE_MODE) != 0u;
+}
+
 static void og_restore_once(volatile z52_nraw_opengate_state_t *st) {
-    if (st->restore_checked || st->pending_format ||
-        !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW) ||
-        rd32(FW_OG_LV_MODE_VA) == 7u || rd32(FW_OG_LV_PHASE_VA) == 3u) return;
+    if (__atomic_load_n(&st->restore_checked, __ATOMIC_ACQUIRE) ||
+        !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW) || st->pending_format ||
+        rd32(FW_OG_POWER_STATE_VA) >= FW_OG_POWER_SHUTDOWN ||
+        rd32(FW_OG_LV_MODE_VA) == 7u || rd32(FW_OG_LV_PHASE_VA) == 3u ||
+        rd32(FW_STILL_MOVIE_REC_STATE_VA) >= 2u || og_release_held()) return;
+
     uint32_t size = rd32(FW_OG_NRAW_SIZE_VA), rate = rd32(FW_OG_NRAW_RATE_VA);
-    if (!size || !rate || (size != 6u && (!st->persist_loaded ||
-        rd32(FW_OG_VIDEO_FILE_TYPE_VA) != Z52_VIDEO_FILE_TYPE_NRAW))) return;
-    st->restore_checked = 1u;
+    if (!rate || (size != 6u && (size != 4u || rd32(FW_OG_SHOOT_MODE_VA) != 1u ||
+        rd32(FW_OG_VIDEO_FILE_TYPE_VA) != Z52_VIDEO_FILE_TYPE_NRAW ||
+        !__atomic_load_n(&st->persist_loaded, __ATOMIC_ACQUIRE)))) return;
+    uint32_t tag = og_restore_tag(st->format_mode, rate);
+    uint32_t saved = z52_persist2_get_field(Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, 0);
+    /* A transient rate or incomplete settings bank must not consume the request. */
+    if (size == 4u && (st->format_mode < Z52_NRAW_FMT_6K_16_9 || !tag || saved != tag)) return;
+    if (__atomic_exchange_n(&st->restore_checked, 1u, __ATOMIC_ACQ_REL)) return;
     if (size == 6u) {
-        fw_save_settings(); /* Migrate a live legacy 6K setting once. */
+        /* A retained live 6K size does not by itself prove a legacy bank. */
+        if (st->format_mode < Z52_NRAW_FMT_6K_16_9 || !tag || saved != tag)
+            fw_save_settings();
         return;
     }
-    uint32_t tag = og_restore_tag(st->format_mode, rate);
-    if (size != 4u || st->format_mode < Z52_NRAW_FMT_6K_16_9 || !tag ||
-        z52_persist2_get_field(Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, 0) != tag) return;
     const uint32_t keys[] = {FW_PROP_NRAW_SIZE, FW_PROP_NRAW_RATE};
     const uint32_t values[] = {6u, rate};
     st->restore_requests++;
     st->restore_result = fw_prop_set_batch(keys, values, 2u);
 }
 
+/* Slot 37 (flag_pred_eval, 0x403A8D98): run 6K batch property restoration on
+ * the native UI thread (all 125 stock callers of 0x403F8D74 are in UI) instead
+ * of the pipeline worker tick at 0x41013668. Never modifies regs[]. */
+void z52_og_ui_restore_before(uint64_t *regs) {
+    (void)regs;
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    if (st->magic != Z52_NRAW_OG_MAGIC ||
+        __atomic_load_n(&st->restore_checked, __ATOMIC_ACQUIRE) ||
+        rd32(FW_OG_POWER_STATE_VA) >= FW_OG_POWER_SHUTDOWN) return;
+    nraw_og_sync_from_persist(st);
+    og_restore_once(st);
+}
+
 void z52_nraw_opengate_tick(void) {
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
     nraw_og_init_if_needed(st);
     nraw_og_sync_from_persist(st);
-    og_restore_once(st);
     uint32_t q = z52_feature_enabled(Z52_FEAT_NRAW_TIERS) ? st->quality_mode : 0u;
     uint32_t factor = og_in_movie_nraw(st) ? quality_to_tenc_factor(q) : 15u;
     uint32_t prev_factor = st->applied_tenc_factor;
@@ -699,7 +755,7 @@ void z52_og_compare_after(uint64_t *regs) {
     uint32_t cpu = nraw_og_cpu_slot();
     uint8_t mark = st->compare_format[cpu];
     st->compare_format[cpu] = 0u;
-    if (!mark || (regs[0] & 1u) || mark == st->replan_mark ||
+    if (!mark || (regs[0] & 1u) || mark == st->replan_mark || og_release_held() ||
         !og_in_movie_nraw(st) || rd32(FW_OG_LV_MODE_VA) == 7u ||
         rd32(FW_OG_LV_PHASE_VA) == 3u) return;
     st->replan_mark = mark;
@@ -721,7 +777,7 @@ void z52_og_view_mask_before(uint64_t *regs) {
         !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW)) return;
     /* Native area override sets bit 3, shared by both window masks
      * (0x5d and 0x6e). Keep it pending until output 0 actually refreshes. */
-    if (og_monitor_open(st) != st->window_og) regs[24] |= 8u;
+    if (!og_release_held() && og_monitor_open(st) != st->window_og) regs[24] |= 8u;
 }
 
 void z52_og_window_before(uint64_t *regs) {
@@ -795,7 +851,7 @@ void z52_nraw_quality_menu_pick(uint32_t mode) {
     if (mode != Z52_NRAW_QUAL_NORMAL_15) {
         z52_gate_arm_from_menu();
     }
-    st->persist_loaded = 1u;
+    __atomic_store_n(&st->persist_loaded, 1u, __ATOMIC_RELEASE);
     if (!z52_persist_try_set_field(Z52_PERSIST_NRAW_TIER_SHIFT, Z52_PERSIST_NRAW_TIER_MASK, mode)) {
         st->persist_failures++;
     }
@@ -816,13 +872,21 @@ void z52_nraw_format_menu_pick(uint32_t mode) {
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
     nraw_og_init_if_needed(st);
     nraw_og_sync_from_persist(st);
-    st->restore_checked = 1u; /* Manual selection wins over deferred restore. */
+    /* Manual selection wins over deferred restore. */
+    __atomic_store_n(&st->restore_checked, 1u, __ATOMIC_RELEASE);
     st->format_mode = mode;
     if (mode != Z52_NRAW_FMT_4K_16_9) {
         z52_gate_arm_from_menu();
     }
-    st->persist_loaded = 1u;
-    if (!z52_persist_try_set_field(Z52_PERSIST_OPENGATE_SHIFT, Z52_PERSIST_OPENGATE_MASK, mode)) {
+    __atomic_store_n(&st->persist_loaded, 1u, __ATOMIC_RELEASE);
+    /* The save snapshot is not the bank retained on a quick power cycle.
+     * Publish the rate tag in the live bank too, even for a rate-only edit. */
+    int dirty;
+    uint32_t tag = og_restore_tag(mode, rd32(FW_OG_NRAW_RATE_VA));
+    int tagged = z52_persist2_try_stage_field(
+        Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, tag, &dirty);
+    if (!z52_persist_try_flush_field(Z52_PERSIST_OPENGATE_SHIFT,
+            Z52_PERSIST_OPENGATE_MASK, mode, dirty) || !tagged) {
         st->persist_failures++;
     }
     z52_nraw_opengate_tick();
@@ -945,6 +1009,8 @@ void z52_fsfr_pick_nraw(void *nav) {
     nraw_og_init_if_needed(st);
     nraw_og_sync_from_persist(st);
     if (next_fmt != Z52_NRAW_FMT_4K_16_9) z52_gate_arm_from_menu();
+    /* Cancel deferred restore before the stock OK handler. */
+    __atomic_store_n(&st->restore_checked, 1u, __ATOMIC_RELEASE);
     st->pending_format = next_fmt + 1u;
     __asm__ volatile("dmb ish" ::: "memory");
     fw_fsfr_ok(nav);

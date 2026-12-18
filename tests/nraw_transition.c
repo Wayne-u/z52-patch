@@ -2,6 +2,17 @@
 #include <assert.h>
 #include <sys/mman.h>
 #include "nraw_opengate.c"
+static void idle_ticks(unsigned n) {
+    while (n--) z52_nraw_opengate_tick();
+}
+static void ui_restore_ticks(unsigned n) {
+    uint64_t ui_regs[32];
+    while (n--) {
+        for (unsigned i = 0; i < 32; i++) ui_regs[i] = 0;
+        z52_og_ui_restore_before(ui_regs);
+        assert(ui_regs[30] == 0); /* never set b_cond_skip skip flag */
+    }
+}
 static unsigned restore_calls;
 uint32_t fw_prop_set_batch(const uint32_t *keys, const uint32_t *vals, uint32_t n) {
     assert(n == 2 && keys[0] == FW_PROP_NRAW_SIZE && keys[1] == FW_PROP_NRAW_RATE);
@@ -56,7 +67,15 @@ static void apply(void) {
     uint64_t regs[8] = {new_ctx};
     z52_og_apply_before(regs);
 }
-int z52_feature_enabled(uint32_t bit) { return bit != 0; }
+static int interleave_restore;
+int z52_feature_enabled(uint32_t bit) {
+    /* A second caller passes the fast check before the first claims the request. */
+    if (interleave_restore && bit == Z52_FEAT_OPENGATE_NRAW) {
+        interleave_restore = 0;
+        og_restore_once(z52_nraw_og_state());
+    }
+    return bit != 0;
+}
 void z52_gate_arm_from_menu(void) {}
 int z52_persist_read_raw(uint16_t *out) {
     return z52_persist_decode_word(rd32(FW_PERSIST_WORD_VA), out);
@@ -79,6 +98,10 @@ void fw_fsfr_ok(void *nav) {
     }
     unsigned open = expected == 1 || expected == 3;
     uint64_t mask[29] = {[8] = 123, [24] = 0x11};
+    wr32(FW_UI_SW1_VA, FW_UI_SW1_RELEASE_MODE);
+    z52_og_view_mask_before(mask);
+    assert(mask[24] == 0x11);
+    wr32(FW_UI_SW1_VA, 0);
     z52_og_view_mask_before(mask);
     assert(mask[8] == 123 && mask[24] == (open != st->window_og ? 0x19 : 0x11));
     uint64_t view[8] = {0,1};
@@ -96,6 +119,9 @@ void fw_fsfr_ok(void *nav) {
     wr32(FW_OG_LV_MODE_VA, 7);
     assert(compare(0) == 0);
     wr32(FW_OG_LV_MODE_VA, 0);
+    wr32(FW_UI_SW1_VA, FW_UI_SW1_RELEASE_MODE);
+    assert(compare(0) == 0 && compare(1) == 1);
+    wr32(FW_UI_SW1_VA, 0);
     assert(compare(0) == (old_size == size && previous != expected));
     assert(compare(0) == 0);
     apply();
@@ -149,7 +175,11 @@ static void check_settings(void) {
         wr32(table[3*i]+4*OG_SIZE, i == 1 ? 5 : 6);
     }
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    wr32(FW_OG_POWER_STATE_VA, 1); /* RUNNING */
     for (unsigned fmt = 1; fmt <= 3; fmt++) for (unsigned rate = 6; rate <= 8; rate++) {
+        for (unsigned i = 0; i < FW_OG_BANK_COUNT; i++) {
+            wr32(table[3*i]+4*OG_SIZE, i == 1 ? 5 : 6);
+        }
         unsigned sz = fmt == 1 ? 4 : 6;
         wr32(FW_OG_NRAW_SIZE_VA, sz);
         wr32(FW_OG_NRAW_RATE_VA, rate);
@@ -175,27 +205,95 @@ static void check_settings(void) {
             wr32(FW_PERSIST_WORD2_VA, bank[OG_RESTORE] ^ (bad == 2 ? 1u<<24 : 0));
             wr32(FW_OG_NRAW_RATE_VA, bad == 1 ? 5 : rate);
             st->magic = 0;
+            z52_nraw_opengate_init();
+            wr32(FW_OG_SHOOT_MODE_VA, 1);
             wr32(FW_OG_VIDEO_FILE_TYPE_VA, 2);
-            z52_nraw_opengate_tick();
+            ui_restore_ticks(1);
             assert(!st->restore_checked);
             wr32(FW_OG_VIDEO_FILE_TYPE_VA, 6);
             wr32(FW_OG_LV_MODE_VA, 7);
-            z52_nraw_opengate_tick();
+            ui_restore_ticks(1);
             assert(!st->restore_checked);
             wr32(FW_OG_LV_MODE_VA, 0);
-            z52_nraw_opengate_tick();
-            z52_nraw_opengate_tick();
+            /* Non-UI pipeline ticks must never invoke fw_prop_set_batch or fw_save_settings. */
+            idle_ticks(8);
+            assert(!st->restore_checked && restore_calls == before);
+            /* Shutdown / resuming power states must block UI restore too. */
+            wr32(FW_OG_POWER_STATE_VA, FW_OG_POWER_SHUTDOWN);
+            ui_restore_ticks(2);
+            assert(!st->restore_checked && restore_calls == before);
+            wr32(FW_OG_POWER_STATE_VA, 3);
+            ui_restore_ticks(2);
+            assert(!st->restore_checked && restore_calls == before);
+            wr32(FW_OG_POWER_STATE_VA, 1);
+            /* Photo boot with a saved video choice must leave the property
+             * bus idle and keep restoration pending through repeated ticks. */
+            wr32(FW_OG_SHOOT_MODE_VA, 0);
+            unsigned saved = saves;
+            for (unsigned i = 0; i < 4; i++) { z52_nraw_opengate_tick(); ui_restore_ticks(1); }
+            assert(restore_calls == before && saves == saved);
+            assert(!st->restore_checked && rd32(FW_OG_NRAW_SIZE_VA) == 4);
+            wr32(FW_OG_SHOOT_MODE_VA, 1);
+            wr32(FW_UI_SW1_VA, FW_UI_SW1_RELEASE_MODE);
+            ui_restore_ticks(30);
+            assert(!st->restore_checked && restore_calls == before);
+            wr32(FW_UI_SW1_VA, 0);
+            wr32(FW_STILL_MOVIE_REC_STATE_VA, 2);
+            ui_restore_ticks(25);
+            assert(!st->restore_checked && restore_calls == before);
+            wr32(FW_STILL_MOVIE_REC_STATE_VA, 0);
+            interleave_restore = 1;
+            og_restore_once(st);
+            assert(!interleave_restore && saves == saved);
+            ui_restore_ticks(2);
             if (!bad) break;
-            assert(restore_calls == before);
+            assert(!st->restore_checked && restore_calls == before);
         }
         assert(restore_calls == before + (fmt >= 2));
         assert(rd32(FW_OG_NRAW_SIZE_VA) == sz);
+        if (fmt >= 2) {
+            /* Shutdown (power_state == 2) normalizes live bank in-place and passes
+             * stock hdr untouched so aborted-shutdown quick restart resumes at size=4. */
+            unsigned unchanged = saves;
+            wr32(FW_OG_SHOOT_MODE_VA, 0);
+            wr32(FW_OG_POWER_STATE_VA, FW_OG_POWER_SHUTDOWN);
+            uint64_t sd_args[] = {16, image, hdr};
+            z52_og_settings_before(sd_args);
+            assert(sd_args[2] == hdr); /* 100% stock save, no shadow table */
+            assert(rd32(FW_OG_NRAW_SIZE_VA) == 4);
+            assert(!st->restore_checked);
+            /* Aborted shutdown resumes in Photo mode: size stays 4, no prop/save calls. */
+            wr32(FW_OG_POWER_STATE_VA, 1);
+            idle_ticks(10);
+            ui_restore_ticks(10);
+            assert(!st->restore_checked && rd32(FW_OG_NRAW_SIZE_VA) == 4);
+            assert(saves == unchanged && restore_calls == before + 1);
+            /* Switching back to Video restores 6K cleanly via UI hook (not pipeline tick). */
+            wr32(FW_OG_SHOOT_MODE_VA, 1);
+            idle_ticks(10);
+            assert(!st->restore_checked && restore_calls == before + 1);
+            wr32(FW_UI_SW1_VA, FW_UI_SW1_RELEASE_MODE);
+            ui_restore_ticks(10);
+            assert(!st->restore_checked && restore_calls == before + 1);
+            wr32(FW_UI_SW1_VA, 0);
+            wr32(FW_OG_NRAW_RATE_VA, 5);
+            ui_restore_ticks(1);
+            assert(!st->restore_checked && restore_calls == before + 1);
+            wr32(FW_OG_NRAW_RATE_VA, rate);
+            ui_restore_ticks(1);
+            assert(st->restore_checked && rd32(FW_OG_NRAW_SIZE_VA) == 6);
+            assert(restore_calls == before + 2 && saves == unchanged);
+        }
     }
+    wr32(FW_OG_POWER_STATE_VA, 1);
     wr32(FW_PERSIST_WORD_VA, 0x59);
     st->magic = 0;
+    z52_nraw_opengate_init();
+    wr32(FW_OG_SHOOT_MODE_VA, 0); /* legacy size 6 migration via UI hook */
     unsigned initial = saves;
-    z52_nraw_opengate_tick();
-    z52_nraw_opengate_tick();
+    idle_ticks(5);
+    assert(saves == initial); /* non-UI tick never calls fw_save_settings */
+    ui_restore_ticks(1);
     assert(saves == initial + 1);
 }
 
@@ -208,6 +306,7 @@ int main(void) {
     wr32(FW_OG_SHOOT_MODE_VA, 1);
     wr32(FW_OG_VIDEO_FILE_TYPE_VA, 6);
     wr32(FW_OG_NRAW_SIZE_VA, 4);
+    wr32(FW_OG_NRAW_RATE_VA, 6);
     wr32(old_ctx, 1);
     wr32(new_ctx, 1);
     wr32(new_ctx + 8, 2);
@@ -240,9 +339,23 @@ int main(void) {
         assert(confirmations == i+1 && saves == i+1);
         assert(rd8(FW_PERSIST_WORD_VA) == 0x59);
         assert(og_effective_format(z52_nraw_og_state()) == expected);
+        assert(z52_persist2_get_field(Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, 0)
+               == og_restore_tag(expected, 6));
         if (expected == 3) wr16(FW_OG_REC6_VA + 2, 4040); /* simulate live REC6 */
     }
     assert(z52_nraw_og_state()->replan_requests == 3);
+    wr32(FW_PERSIST_WORD2_VA, z52_persist_encode_word(0x42, 0x87));
+    wr32(FW_OG_NRAW_SIZE_VA, 6);
+    z52_nraw_format_menu_pick(3);
+    unsigned prior = saves;
+    wr32(FW_OG_NRAW_RATE_VA, 7);
+    z52_nraw_format_menu_pick(3);
+    z52_nraw_format_menu_pick(3);
+    assert(saves == prior + 1);
+    assert((rd32(FW_PERSIST_WORD2_VA) & 0xffff) == 0x8742);
+    assert(z52_persist2_get_field(Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, 0)
+           == og_restore_tag(3, 7));
+    z52_nraw_format_menu_pick(0);
     wr32(new_ctx + 0x37c, 6);
     wr8(new_ctx + 12, 1);
     wr32(new_ctx + 0x380, 5);

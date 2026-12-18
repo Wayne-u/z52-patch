@@ -107,7 +107,8 @@ void     z52_persist_set_field(uint32_t shift, uint32_t mask, uint32_t val);
 /* Patch-side bounded update for menu callbacks. A strong CAS may retry
  * STXR indefinitely inside one attempt. Weak CAS lets the caller fall
  * back to RAM-only settings when the exclusive store cannot complete. */
-static inline int z52_persist_try_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
+static inline int z52_persist_try_flush_field(
+    uint32_t shift, uint32_t mask, uint32_t val, int other_dirty) {
     uint32_t *slot = (uint32_t *)(uintptr_t)FW_PERSIST_WORD_VA;
     uint32_t old = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     for (unsigned tries = 0; tries < 8; ++tries) {
@@ -116,8 +117,8 @@ static inline int z52_persist_try_set_field(uint32_t shift, uint32_t mask, uint3
         payload = (uint16_t)((payload & ~(mask << shift)) | ((val & mask) << shift));
         payload = (uint16_t)((payload & ~Z52_PERSIST_MAGIC_MASK) | Z52_PERSIST_MAGIC_VAL);
         uint32_t next = z52_persist_encode_word(old, payload);
-        if (next == old) return 1;
-        if (__atomic_compare_exchange_n(slot, &old, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (next == old && !other_dirty) return 1;
+        if (next == old || __atomic_compare_exchange_n(slot, &old, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             (void)z52_persist_read_raw((uint16_t *)0);
             z52_core_ram()->persist.save_count++;
             fw_save_settings();
@@ -125,6 +126,10 @@ static inline int z52_persist_try_set_field(uint32_t shift, uint32_t mask, uint3
         }
     }
     return 0;
+}
+
+static inline int z52_persist_try_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
+    return z52_persist_try_flush_field(shift, mask, val, 0);
 }
 
 /* Word classification states (distinguish factory-empty, valid, and corrupt CRC/magic) */
@@ -194,6 +199,26 @@ static inline uint32_t z52_persist2_get_field(uint32_t shift, uint32_t mask, uin
         return default_val;
     }
     return ((uint32_t)payload >> shift) & mask;
+}
+
+/* Stage a companion field before a single settings flush. Preserve the original
+ * word when clearing an absent field. Each CAS is bounded independently. */
+static inline int z52_persist2_try_stage_field(
+    uint32_t shift, uint32_t mask, uint32_t val, int *dirty) {
+    uint32_t *slot = (uint32_t *)(uintptr_t)FW_PERSIST_WORD2_VA;
+    uint32_t old = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    *dirty = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        uint32_t first = *(volatile const uint32_t *)(uintptr_t)FW_PERSIST_WORD_VA;
+        uint16_t payload = z52_persist2_seed_payload(old, first);
+        if (((payload >> shift) & mask) == (val & mask)) return 1;
+        uint32_t next = z52_persist2_update_word(old, first, shift, mask, val);
+        if (__atomic_compare_exchange_n(slot, &old, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            *dirty = 1;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Atomically update a bit-field in Word 2 (preserving stock bits 0..7, other fields,

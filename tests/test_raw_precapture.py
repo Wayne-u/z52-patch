@@ -956,7 +956,7 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
                 ram.reserve(f.name, f.ram_bytes, align=f.ram_align)
         self.assertLessEqual(ram.cursor - STATE_RAM_VA, 0xD000)
 
-        # Verify dynamic logical slot resolution: 7 still + 6 UI/HUD slots (18 regs) + 46 full = 64 regs
+        # Verify dynamic logical slot resolution: 7 still + 6 UI/HUD slots (18 regs) + 47 full = 65 regs
         used_only, regs_only = resolve_dynamic_hook_registrations([feat], slots=LOADER_HOOK_SLOTS)
         self.assertEqual(
             used_only,
@@ -970,7 +970,7 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
         self.assertEqual(len(regs_only), 18)
 
         used_combo, regs_combo = resolve_dynamic_hook_registrations(combo, slots=LOADER_HOOK_SLOTS)
-        self.assertEqual(len(regs_combo), 46 + 18)
+        self.assertEqual(len(regs_combo), 47 + 18)
         for sname in used_only:
             self.assertIn(sname, used_combo)
 

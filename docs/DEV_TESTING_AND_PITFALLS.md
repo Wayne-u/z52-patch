@@ -32,10 +32,52 @@ python3 tools/research/d0_static_closure.py --emulate
 
 ### 首次加载与释放模式键
 
-- **启动改动**　Loader 成功后 `done=1`，同一会话的插拔卡不会主动重载。原先即使关闭 LUT，门控开启也会触发照片 8 槽和视频 7 槽的文件探测。现在关闭时延迟到打开 LUT 页，视频内置 Rec.709 也免探测。保留已启用外部 LUT 的恢复、显式重扫、QSD2 更新和首次菜单文字初始化。仅缓解启动时的文件访问，释放键失效的具体原因仍未证实。
+- **启动改动**　Loader 成功后 `done=1`，同一会话的插拔卡不会主动重载。原先即使关闭 LUT，门控开启也会触发照片 8 槽和视频 7 槽的文件探测。现在关闭时延迟到打开 LUT 页，视频内置 Rec.709 也免探测。保留已启用外部 LUT 的恢复、显式重扫和 QSD2 更新。首次菜单文字初始化见下文。仅缓解启动时的文件访问，释放键失效的具体原因仍未证实。
 - **无头 QEMU**　修正 overlay 的 `release-mode` 为 GPIOF 矩阵 (0,4)，MCU 报告 `+0x10` 使 `0x0A03FB48CC` 出现 `ID_SW1_RELEASE_MODE=0x08000000`。旧映射 (1,4) 的报告 `+0x33` 属于 `ss-center`。既有模拟器需更新该映射并重编，旧二进制可用 `ss-center` 发送释放模式键。此改动不涉及机身。原厂和补丁在无卡仿真下按住均未弹栏，既有 UI 测试借助 f1 绑定 i 菜单。SD 邮箱、JPEG 桩和 TCG 不能复现物理卡挂载或证明文件已落盘。
 - **实机隔离**　先在普通单拍下只测按钮。等待写入结束并正常关机后换卡或替换补丁，依次比较 `Z52/WL.SKIP`、`rp_control` 和 `rp_fix`。记录首次启动与正常重启、版本页状态、当次 `Z52/WL.LOG` 中的 `S` 与 `CRC`、按住释放键和 i 菜单入口有无差异。若跳过补丁仍复现，优先检查原厂卡状态与常驻路径。若仅加载后复现，再排查加载阶段。无需为复现重刷或带电拔卡。
 - **2026-12-18 常驻 Loader 与 HUD 复现修复（`loader_id=0x04154f3f`）**　① `z52_raw_precap_tick()` 退出 `C15/C30` 时改由 `z52_hud_map_eff_qual_prop(prop[0x201A], prop[0x2019])` 同步回原厂有效画质，消除切回 `CH/CL/CH+`（`0x2100` 仍为 `1`）时 HUD 被误写回 `NORM` 的问题；② 常驻 Loader 移除 `z52_gate_boot_trampoline`（`0x40E86A04`）中的周期/SD 轮询并增加原子 `load_in_progress` 守卫，`z52_fs.c` 访问 SD 前先非阻塞核验原厂卡初始化完成标志 `FW_SD_SLOT_INIT_DONE_VA`（`0x0A04A7F980[slot]`，来自 `0x40878E60 / 0x4087D914`）且绝不盲探未就绪槽位，首次探测延后至 `210 ticks`（~1.5 s），`READ_ERR` 重试扩至 6 次并在版本页区分显示 `(ERR: READ)`，支持未加载成功时拔插卡 `0->1` 热插拔重试。宿主 `tools/selftest.py`（90 项）与 Pure-RO ELF 检查通过；无头 QEMU 注入 `build/loader_latest/eg2270_loader.bi` + `build/sd_precap_latest/Z52/WL.PATCH`（`crc32=0x9124f7f8`）验证 `loaded=true`、`last_status=OK`、`7 ticks / 64 hooks`。实机冷启与释放模式键稳定性待重刷 `eg2270_loader.bi` 后确认。
+- **快速关开机复测（2026-12-18）**　实机反馈上一版在关机数秒后再开可弹栏，立即重开则不弹，自动息屏后唤醒恢复。未确认机身 CRC 或是否经过早期复位。候选版仅去掉动态入口对 `z52_menu_refresh_all_texts()` 的提前调用，见[文本与版本页](Z52_UI_AND_MENU_RE.md#文本与版本页)。不改变 Loader、槽表、SD 探测或画质逻辑。原厂 `0x410135C4` 在从 MAIN 基址起 0x1300000 字节内找到 20 处直接分支引用，`0x41013668` 位于其中的日志路径，仿真 `probe_ticks` 曾停在 97，退出菜单回到取景后继续增长。不能将 210 次调用当成固定的 1.5 秒或 UI 就绪信号。
+- **宿主**　启用 Unicorn 2.1.4 后运行 `python3 tools/selftest.py`，90 项通过。修正旧测试仍把槽 37 当空洞的问题，覆盖 37/39/40 仅允许 before。R4 以未启用门控的桩执行首次 tick，按槽 37 注册区分旧版与 HUD 版帧表偏移（504/512，Clang 核对当前布局）。两版补丁均为 `data=0 B, bss=0 B`。
+- **无头 QEMU**　沿用 `build/loader_latest/loader_manifest.json`（`0x04154f3f`），按下文动态注入步骤分别加载 `build/release_key_full`（CRC `0xf3363989`，6T/46H）与 `build/release_key_rp`（CRC `0x41f45698`，7T/64H），均为 OK。通过 QMP 读 `0x0A03423738 + 24 × slot`，观察到槽 280/281 长度从 0/0 在进入照片菜单时变为 12/5，退出回到取景。旧模拟器用 `ss-center` 观察到 SW1 位，原厂和候选版无卡环境下均未见横栏。SD 邮箱和 TCG 无法验证机身快速关开、息屏唤醒或物理卡时序，本轮未验证设置持久化。
+- **实机对照**　使用同一张卡、同一档位和普通单拍，等写入结束后分别测试快速关开与间隔数秒重开。开机后先按住释放键并转主拨轮，再试 MENU 或 i 菜单，记录是否切换模式、是否显示横栏。分别比较一直亮屏等待与自动息屏后唤醒，另用同卡 `Z52/WL.SKIP` 重复。若跳过时也复现，则本次动态入口改动无法覆盖该路径。无需进行 RAW 预拍拍摄。
+
+### 照片档延后恢复 6K 视频设置
+
+- **实机反馈**　仅延迟菜单文字的候选版仍复现。按住释放键转主拨轮能切换模式，横栏不可见。自动息屏后唤醒恢复，跳过补丁正常。视频配置为 6K N-RAW，照片 LUT 关闭。尚未确认本次改动能否消除实机症状。
+- **修改**　`og_restore_once` 只在视频档提交从兼容尺寸码 4 回到 6 的原厂批量属性请求。照片档不消耗恢复机会，手选帧率时在原厂 OK 前取消待恢复请求。已处于旧版尺寸码 6 的一次性兼容保存仍保留。沿用 Loader `0x04154f3f`，没有新增挂点。动态入口在公开回调前初始化 N-RAW 私有状态，恢复请求用原子交换保证只提交一次。候选补丁为 `build/key_fix_rp`（CRC `0xd5c15ff5`，7T/64H）和 `build/key_fix_full`（CRC `0x88014a5d`，6T/46H）。
+- **宿主**　新增照片档回归在旧代码触发 `restore_calls == before && saves == saved` 断言。修改后测试覆盖照片档多次 tick、切换视频、错误校验、帧率不匹配、录制延后及旧版迁移。使用 Unicorn 2.1.4 运行 `python3 tools/selftest.py`，90 项通过。
+- **无头 QEMU 对照**　在下方启动命令加 `--trace 0x403f8d74`，取景启动后、注入前用 GDB 写入下文 6K 3:2 25p 的 Word 1/2（`0x4dac0001`、`0x0cb70001`），视频文件类型、尺寸、帧率分别设为 6、4、7，保持照片档。旧 `release_key_rp` 同次加载记录 CPU2、CPU1 从 `0x4090f610` 分别调用批量设置，宿主日志时间相差 7 µs，`restore_requests=2`。延后恢复的中间版 `photo_boot_rp` 照片档请求为 0，切视频后为 1，尺寸码变为 6，未确认实际 6K 取景计划。宿主测试还在门控检查内插入第二次调用，验证外层不重复提交或触发兼容保存。最终 `key_fix_rp` 加载 OK，照片档从计数 648 到 2684 经过半按、释放键加拨轮和松开，恢复请求始终为 0，跟踪未见批量设置。无卡仿真中 SW1 位正常，但原厂和补丁均不弹栏，也未切换释放模式，与实机能切换的情况不同。模拟属性、SD 邮箱和 TCG 无法验证实机弹栏。
+- **等长空补丁**　若仍复现，运行 `python3 tools/research/release_key_control.py build/loader_latest/loader_manifest.json build/release_key_rp/Z52/WL.PATCH build/release_key_control`（输出使用新目录）。以第一轮候选为基准，245088 B，CRC `0xdd1d24c5`，QEMU 确认 `Patch OK (0T/0H)`。保留加载、校验、成功返回以及实机写 WL.LOG，排除动态回调和菜单写入。与 `WL.SKIP` 分别测试，勿同时放置。
+
+### 释放模式弹栏复测（key_idle）
+
+- **实机反馈**　上一版直接在照片档快速关开机基本正常。视频切回照片后快速关开机、视频档快速关开机仍可复现。按住释放模式键转拨轮可切换，缺少弹栏。以下候选尚未实机验证。
+- **调整**　尺寸码 6 且 6K 标记匹配时跳过兼容保存。其余迁移和视频档自动恢复等待连续 2 秒稳定取景，采样间隔超过 250 ms 或按住释放模式键等均重新计时。C1.20 的 0x40FF5258 附近取按键报告基址，0x40FF5940–0x40FF5960 检查 SW1 位 27。计时参考 0x401606E0。阈值为试验值，未确认设置写入与弹栏消失的因果关系。沿用 Loader 0x04154f3f，key_idle_rp CRC 0x636b5461，key_idle_full CRC 0x245b6d04，均无 data/bss。
+- **宿主**　Unicorn 2.1.4 下 selftest 90 项通过，r5_pool_audit.py 通过。覆盖按键、切档、采样中断、计时回绕、已匹配及旧版尺寸码 6。
+- **无头 QEMU**　沿用上一节 6K 3:2 25p 属性，跟踪 0x40FE721C 和 0x403F8D74。key_idle_rp 照片切视频，按住释放模式键期间未提交，松开约 2.1 秒后仅提交一次，尺寸码由 4 变 6，返回照片未重复。另在视频档注入 key_idle_rp，约 2 秒时已提交一次，随后按键未重复提交。key_idle_full 另测照片档预置尺寸码 6 且标记匹配，恢复检查完成，未见保存或批量设置。仅验证注入属性后的调用路径，不能模拟实机快速断电、确认弹栏或实际录制尺寸。
+
+### 新增视频格式的快速重启与预设回退（key_bank）
+
+- **实机反馈**　key_idle 在 6K 或 3:2 下快速关开仍缺释放模式栏，普通模式正常。关机数秒后再开还出现预设回退。无法仅凭菜单分辨保存失败、恢复未执行或取景计划未应用。停止使用 key_idle，以下候选待实机验证。
+- **修正**　取消 2 秒与 250 ms 的回调间隔要求。手选时把帧率和画幅标记同步到当前 Word 2，修正只有兼容副本有标记的问题。只改帧率也触发一次保存，重选同一设置不重复保存。保留槽 62 的尺寸码 6 → 4 兼容副本。按住释放模式键期间不额外强制重建取景或置窗口变化位。动态补丁 key_bank_rp CRC `0x23d6b468`、key_bank_full CRC `0x16d0509d`，均为 data/bss 0 B，仍配 Loader `0x04154f3f`。
+- **宿主**　旧代码未通过选中格式后读取当前 Word 2 的新断言。修改后 selftest 90 项通过，追加测试覆盖按键期间保留原厂变化掩码及帧率暂不匹配后重新恢复，test_nraw_opengate 7 项通过。
+- **无头 QEMU**　同上节跟踪两处调用。视频档加载 key_bank_rp，模拟 6K 3:2 25p 的兼容设置，尺寸码 4 → 6 只提交一次，切照片后仍为一次。另以同标记及尺寸码 6 在照片档加载，按键并切视频再切回照片，无保存或批量设置。视频档另注入 4K 3:2 25p（0x75a40001、0x02b50001），format_mode=1，未提交保存或批量设置。仿真仅注入设置，未验证实际取景画幅、真实断电重启或弹栏结果。
+- **实机复测步骤**　换补丁后重新选定格式。分别测 4K 3:2、6K 16:9、6K 3:2，普通 4K 16:9 作对照。每次先核对关机数秒后再开时画面尺寸菜单的勾选和帧率，再测视频档快速关开及视频转照片后快速关开。记录首次按键、转拨轮及松开后再次按键的弹栏表现。
+
+### 6K 关机原位归一化与 UI 线程恢复（key_ui）
+
+- **实机反馈**　`key_bank` 下 **4K 3:2** 快速关开机已正常弹栏；**6K 视频** 以及 **6K 视频切回照片档** 后快速关开机仍缺释放模式弹栏（按住释放键转拨轮可切换，自动息屏唤醒恢复）。
+- **C1.20 定位与修正**
+  1. 反汇编 `0x40D64354 → 0x40D64B88`（关机状态机）与 `0x40D64A3C`（关机中止热恢复）确认：快速关开机（未切断 PMIC 供电）会中止关机并由 `0x40D64A3C` 直接在原 DRAM 上恢复（不重走 `0x40D6C344` 冷启或重读 SNOR）。外层电源状态位于 `0x0A035B1458`（唯一写入点 `0x40D643BC → 0x40D645AC`：`1=RUNNING, 2=SHUTTING_DOWN, 3=RESUMING`）。在 `0x40D6B118 / 0x40D64D40` 调用 `0x40D6F958`（槽 62）前，`0x40D64034(1, 5)` 已停止 UI（`0x40385D84(4)`）与属性系统（`0x410B266C(4)`）。
+  2. 旧版槽 62 在关机时仅修改影子副本，导致 `0x40D6F958` 改走 `0x0A165F3B50` 影子表且实时 RAM 残留 `FW_OG_NRAW_SIZE_VA == 6` 进入热恢复。新版 `z52_og_settings_before` 在检测到 `power_state == 2`（关机阶段）时改为原位将需转换的设置槽归一回 `size = 4`（及合法帧率/Word 2 标记）并清零 `restore_checked`，保持 `regs[2]` 100% 透传原厂 `hdr`；正常运行期 `fw_save_settings()` 仍走影子副本，不打扰实时 6K 拍摄。
+  3. 反汇编 `fw_prop_set_batch`（`0x403F8D74 → 0x410B18BC`）确认全部 125 处原厂调用均位于 UI 线程，且释放属性锁后会同步触发 `0x403EC5E8 → 0x4038B794(1)` 改写无锁 UI 全局区。新版将 `og_restore_once()` 从非 UI 周期挂点 `0x41013668` 迁至常驻 Loader 已有 UI 线程槽 37（`flag_pred_eval`，`0x403A8D98`，`b_cond_skip` before 阶段，不修改 `regs[]`），并在 `power_state >= 2` 时禁止提交。
+  4. **沿用常驻 Loader `0x04154f3f`（ABI v2，无需重刷）**。动态候选补丁：`build/key_ui_rp/Z52/WL.PATCH`（`246,816 B`，CRC `0x1a9fef52`，`7 ticks / 65 hooks`，`data=0 B, bss=0 B`）与 `build/key_ui_full/Z52/WL.PATCH`（`234,736 B`，CRC `0x2031d71b`，`6 ticks / 47 hooks`，`data=0 B, bss=0 B`）。
+- **宿主（Host）**　`PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py` 90 项全部通过；`tests/nraw_transition.c` 新增覆盖关机原位归一化（`args[2] == hdr` 透传、实时槽 `6 → 4`、`restore_checked` 复位、中止恢复照片档保持 `4`、切回视频经槽 37 UI 恢复 `4 → 6`）、`power_state >= 2` 门控以及非 UI `z52_nraw_opengate_tick()` 零批量属性/保存调用。`nraw_opengate.o` AArch64 ELF 检查确认零 `.data/.bss/.data.rel.ro`、零 libc/libm 未定义符号。
+- **无头 QEMU**（SD/JPEG 桩 + TCG 计时，未建模物理卡与 MCU 断电后显示唤醒）　搭配 `build/loader_latest/eg2270_loader.bi`（`0x04154f3f`）：
+  - `key_ui_rp`（`65 hooks / 7 ticks`）与 `key_ui_full`（`47 hooks / 6 ticks`）：照片档预置 6K 3:2 25p（`size=4`）加载后保持静默（`restore_requests=0`）；拨至视频档后由槽 37 UI 线程（`cpu0`）单次调用 `0x403F8D74` 将 `size` 恢复为 `6`。
+  - `key_ui_rp` 切回照片档执行快速 `power=off → on`：复现 `0x40D64B88 → 0x40D6F958 → 0x40D64A3C` 关机中止路径，`0x40D6F958` 实测 `x2=0xa06cadce0`（原厂栈 `hdr`，未换影子表），中止恢复回照片档后 `pwr=1, size=4, restore_checked=0, restore_requests=1`（QEMU MCU 桩不建模 `power=off` 后的显示唤醒，`ui` 维持 `0`）。
+  - `key_ui_rp` 切回照片档执行完整冷关机 `power=off`：两次 `0x40D6F958` 均透传原厂 `hdr`（`0xa06cadce0` / `0xa06c1de60`），SNOR `bank0` 与 `bank1` 块 25 均校验为 `w1=0x4dac0001, w2=0x0cb70001, size=4, rate=7`。
+- **实机（UNTESTED）**　`key_ui_rp` / `key_ui_full` 尚待真机验证 6K 视频快速关开机、6K 视频切照片快速关开机、慢速冷重启 6K 恢复及释放模式弹栏表现。
 
 ## 构建核验记录
 

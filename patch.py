@@ -393,6 +393,8 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
             '#include "z52_menu_kit.h"',
             "",
         ]
+        init_fns = [feat.patch_init_fn for feat in dyn_features if feat.patch_init_fn]
+        entry_lines.extend(f"extern void {fn}(void);" for fn in init_fns)
         tick_fns: list[str] = []
         for feat in dyn_features:
             if feat.tick_fn:
@@ -416,10 +418,13 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
             entry_lines.append(f"    if (api->register_tick({tfn}) != 0) return -2;")
         for sid, stage_id, hfn in hook_regs:
             entry_lines.append(f"    if (api->register_hook({sid}u, {stage_id}u, {hfn}) != 0) return -3;")
+        # All registrations succeeded, but the loader still holds loaded=0.
+        # Prepare private state before publishing menu pointers or concurrent callbacks.
+        entry_lines.extend(f"    {fn}();" for fn in init_fns)
         # Apply .data patches LAST so any earlier registration failure leaves stock .data untouched
         entry_lines.extend(recorder.emit_c_apply_stmts())
-        if menu_specs:
-            entry_lines.append("    z52_menu_refresh_all_texts();")
+        # wl_patch_init runs on the periodic task. Leave stock text buffers and
+        # font caches to the UI task (parent entry prepares them before stock_entry).
         entry_lines.extend([
             "    return 0;",
             "}",

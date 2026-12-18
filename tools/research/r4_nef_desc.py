@@ -594,8 +594,9 @@ def emulate_slices(img: Image, patch_manifest: Path | None = None) -> None:
         cpu.mem_write(hdr.load_va, code)
         cpu.mem_map(STATE_RAM_VA, 0x10000)
         state = doc["ram_slots"]["raw_precapture"]["va"]
-        # Z5RP v1/v2 offsets in raw_precapture.h (one committed frame after TDEC).
-        frame, active = state + 504, state + 156
+        # The HUD revision added qual_menu_win before frames without changing
+        # Z5RP v2. Distinguish the two layouts by the registered flag hook.
+        active = state + 156
         api, stub = scratch + 0x370000, stop + 0x1000
         cpu.mem_map(stub, 0x1000)
         ticks: list[int] = []
@@ -620,6 +621,11 @@ def emulate_slices(img: Image, patch_manifest: Path | None = None) -> None:
         put(api + 32, stub, 8)
         put(api + 40, stub + 4, 8)
         run(hdr.entry_va, api)
+        frame = state + (512 if (37, 0) in callbacks else 504)
+        # This slice maps stock MAIN, not the resident loader. Model the
+        # disarmed gate during the initial tick, before seeding a committed frame.
+        gate_va = loader.symbols["z52_feature_enabled"]
+        cpu.hook_add(uc.UC_HOOK_CODE, make_stub(0), begin=gate_va, end=gate_va)
         run(ticks[doc["ticks"].index("z52_raw_precap_tick")])
         require(get(state) == 0x5A355250 and get(state + 4) in (1, 2), "Unknown Z5RP layout")
 

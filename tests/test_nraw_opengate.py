@@ -128,11 +128,11 @@ class TestNrawOpengateFeature(unittest.TestCase):
             + list(OG_NRAW_BUDGET_SITES)
             + list(OG_NRAW_HEADER_SITES)
             + [0x40F4F034, 0x40F4F3A0, 0x40F01118, 0x40F011C8, 0x40F03854, 0x40F038CC]
-            + [0x40EFEC0C, 0x40EFEC34, 0x40CF0174, 0x40FE6AB8]
+            + [0x40EFEC0C, 0x40EFEC34, 0x40CF0174, 0x40FE6AB8, 0x403A8D98]
         )
-        self.assertEqual(len(unique_sites), 55)
-        self.assertEqual(len(set(unique_sites)), 55)
-        self.assertEqual(len(specs), 97)
+        self.assertEqual(len(unique_sites), 56)
+        self.assertEqual(len(set(unique_sites)), 56)
+        self.assertEqual(len(specs), 98)
 
         # Verify every OpenGate hook site is covered by a matching resident Loader v2 slot & physical call site
         self.assertEqual(LOADER_MAX_SLOTS, 64)
@@ -143,7 +143,7 @@ class TestNrawOpengateFeature(unittest.TestCase):
         by_site: dict[int, dict[str, tuple[int, str, str]]] = {}
         for s in specs:
             self.assertIn(s.stage, ("before", "after"))
-            self.assertIn(s.kind, ("bl", "b_call", "b_tail_regs"))
+            self.assertIn(s.kind, ("bl", "b_call", "b_tail_regs", "b_cond_skip"))
             self.assertEqual(s.target_va & 3, 0)
             self.assertEqual(s.orig_callee & 3, 0)
             self.assertIn(s.target_va, LOADER_SLOT_BY_VA, f"Missing loader slot for {s.target_va:#x}")
@@ -234,10 +234,13 @@ class TestNrawOpengateFeature(unittest.TestCase):
         self.assertEqual(slot19.name, "og_plan_type_mov")
         self.assertEqual(slot19.orig_sym, "fw_og_plan_type_mov")
 
-        # 1. Verify all BL and B hook call sites match exact AArch64 instruction encoding in stock ROM
+        # 1. Verify all BL, B, and b_cond_skip hook sites match exact AArch64 instruction encoding in stock ROM
         feat = NrawOpengateFeature()
         for spec in feat.hooks():
             actual = struct.unpack_from("<I", fw, _va_to_off(spec.target_va))[0]
+            if spec.kind == "b_cond_skip":
+                self.assertEqual(actual, spec.orig_insn)
+                continue
             imm = ((spec.orig_callee - spec.target_va) >> 2) & 0x3FFFFFF
             opcode = 0x94000000 if spec.link else 0x14000000
             expected = opcode | imm
@@ -301,7 +304,7 @@ class TestNrawOpengateFeature(unittest.TestCase):
             tramps_c = generate_loader_tramps_source(td_path / "z52_loader_tramps_gen.c")
             hooks_c = td_path / "z52_hooks.c"
             records = generate_hooks_source(feat.hooks(), hooks_c)
-            self.assertEqual(len(records), 55)
+            self.assertEqual(len(records), 56)
 
             for src_path in (NRAW_DIR / "nraw_opengate.c", ROOT / "runtime" / "z52_loader.c", tramps_c, hooks_c):
                 obj = td_path / f"{src_path.stem}.o"

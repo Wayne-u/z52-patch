@@ -67,7 +67,7 @@
 
 1. `cmd_build_loader()` 读取第一层规范槽表 [loader_slots.py](../firmware/z52_c120/loader_slots.py)（73 物理点 → 38 稀疏逻辑槽），经 [wl_patch.py](../z52patch/wl_patch.py) 逐点校验原厂指令并生成 `gen/z52_loader_slots_gen.h` 与 `gen/z52_loader_tramps_gen.c`，随后将门控、文件访问、持久化、版本页和通用跳板编入常驻镜像。回填非零 `loader_id` 后写出结构化 v2 `loader_manifest.json`（含 `schema_version=2`、`abi_version=2`、`pre_backfill_sha256`、逻辑槽与物理点映射、`slot_valid_mask`、`before_only_mask` 及导出符号表）。
 2. `cmd_build_patch()` **在构建前**强制执行 H1 `verify_loader_manifest()`（严格拒收缺失清单、ABI≠2、`schema_version≠2`、零 ID、槽表或符号漂移），先在临时目录完成编译、链接与 `verify_wl_patch_against_manifest()` 校验，再原子发布 `Z52/WL.PATCH`。从解析后的功能中选出有 C 源码的非 gate 模块；分配 RAM 时仍遍历完整功能列表以保留 gate 取景缓存；`ui_zh` 只有构建期只读表编辑，无法经 SD 补丁安装。
-3. `RuntimeDataPatcher` 记录经校验的原厂可写数据修改。所需菜单框架、静照接口和硬件驱动随补丁链接。`z52_wl_entry.c` 中的 `wl_patch_init()` 检查 `abi_version == 2`、`struct_size == 144` 与 `loader_id`，再注册周期函数与逻辑槽回调，最后应用数据表修改并刷新文字；任一注册失败时原子回滚并清 `loaded = 0`。
+3. `RuntimeDataPatcher` 记录经校验的原厂可写数据修改。所需菜单框架、静照接口和硬件驱动随补丁链接。`z52_wl_entry.c` 中的 `wl_patch_init()` 检查 `abi_version == 2`、`struct_size == 144` 与 `loader_id`，再注册周期函数与逻辑槽回调。任一注册失败时原子回滚并清 `loaded = 0`。全部注册成功后，在菜单指针和回调公开之前执行可选的 `patch_init_fn`，仅初始化模块私有 RAM，最后应用数据表修改。菜单文字由 UI 入口准备。
 4. 启动后 `z52_loader_tick()` 等待存储挂载并探测补丁（含 FAT32 8.3 短名回退 `WL~1.PAT` / `WL.PAT` 与 `WL~1.SKI` / `WL.SKI`）。Loader 核验跳过标记、文件头、`abi_version == 2`、非零 `loader_id` 精确匹配与 IEEE CRC32，加载成功后分发已注册的周期函数；v1 补丁或任意校验失败均完全透传原厂行为。
 
 这里有两类容易混淆的写操作。`WL.PATCH` 自身必须保持 Pure-RO（`data=0 B, bss=0 B`）。菜单注册可以在初始化时更新原厂 RAM 中的表指针，构建日志中的 runtime .data patches 统计后者。

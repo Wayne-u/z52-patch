@@ -21,6 +21,9 @@
 
 /* ---- Settings & N-RAW state words (.data / RAM, resolved via 0x40FE9B64) ---- */
 #define FW_OG_SHOOT_MODE_VA         0x0A03EB4A24ULL  /* key 0x00000003: 0=Photo, 1=Video */
+/* Outer power state (single writer 0x40D643BC -> 0x40D645AC): 1=RUNNING, 2=SHUTTING_DOWN, 3=RESUMING. */
+#define FW_OG_POWER_STATE_VA        0x0A035B1458ULL
+#define FW_OG_POWER_SHUTDOWN        2u
 /* LiveView comparison early exits at 0x40F55CF8..0x40F55D00. */
 #define FW_OG_LV_MODE_VA            0x0A03D1B184ULL
 #define FW_OG_LV_PHASE_VA           0x0A03D1B198ULL

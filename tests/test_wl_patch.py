@@ -278,12 +278,12 @@ class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
             verify_loader_slots_against_image(img, (bad_cs,))
 
     def test_group_subscription_resolution_invariants(self) -> None:
-        # 1. Full preset resolves 109 physical HookSpecs -> exactly 46 logical registrations
+        # 1. Full preset resolves 110 physical HookSpecs -> exactly 47 logical registrations
         full_feats = resolve_features(list(PRESETS["full"]))
         phys_count = sum(len(f.hooks()) for f in full_feats)
-        self.assertEqual(phys_count, 109)
+        self.assertEqual(phys_count, 110)
         used_slots, hook_regs = resolve_dynamic_hook_registrations(full_feats, slots=LOADER_HOOK_SLOTS)
-        self.assertEqual(len(hook_regs), 46)
+        self.assertEqual(len(hook_regs), 47)
         self.assertIn("og_cls", used_slots)
         self.assertIn("og_plan", used_slots)
         self.assertIn("og_plan_type_mov", used_slots)
@@ -793,7 +793,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Companion loader MAIN slot 'tdec_e_rel'"):
                 verify_loader_manifest(tampered_manifest)
 
-            # Clean --build-patch build produces valid WL.PATCH (46 hooks, 0 data/bss)
+            # Clean --build-patch build produces valid WL.PATCH (47 hooks, 0 data/bss)
             sd_a = td_p / "sd_a"
             res_p = subprocess.run(
                 [
@@ -812,7 +812,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(pm_a["header"]["loader_id"], built_doc["loader_id"])
             self.assertEqual(pm_a["header"]["data_size"], 0)
             self.assertEqual(pm_a["header"]["bss_size"], 0)
-            self.assertEqual(len(pm_a["hooks"]), 46)
+            self.assertEqual(len(pm_a["hooks"]), 47)
             self.assertTrue(pm_a["pairing"]["verified_against_loader_main"])
 
             # Also verify full + raw_precapture dynamic WL.PATCH against the same Loader v2
@@ -830,7 +830,27 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             pm_rp = json.loads((sd_rp / "patch_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual((pm_rp["header"]["data_size"], pm_rp["header"]["bss_size"]), (0, 0))
             self.assertEqual(pm_rp["header"]["loader_id"], built_doc["loader_id"])
-            self.assertEqual(len(pm_rp["hooks"]), 64)
+            self.assertEqual(len(pm_rp["hooks"]), 65)
+            for sd in (sd_a, sd_rp):
+                entry = (sd / "gen" / "z52_wl_entry.c").read_text(encoding="utf-8")
+                self.assertIn("z52_menu_photo_entry", entry)
+                self.assertNotIn("z52_menu_refresh_all_texts(", entry)
+                self.assertNotIn("fw_text_store(", entry)
+                init = entry.index("    z52_nraw_opengate_init();")
+                self.assertLess(entry.rindex("api->register_hook("), init)
+                self.assertLess(init, entry.index("/* Verified runtime .data hooks"))
+            from tools.research.release_key_control import build_control
+            control_dir = td_p / "key_control"
+            reference = sd_rp / "Z52" / "WL.PATCH"
+            build_control(built_manifest, reference, control_dir)
+            control = (control_dir / "Z52" / "WL.PATCH").read_bytes()
+            self.assertEqual(len(control), reference.stat().st_size)
+            verified = verify_wl_patch_against_manifest(control, verify_loader_manifest(built_manifest))
+            self.assertEqual(verified.feature_mask, 0)
+            self.assertEqual(verified.entry_va, verified.load_va)
+            self.assertEqual(unpack_wl_patch(control)[1][:8], bytes.fromhex("00008052 c0035fd6"))
+            with self.assertRaises(ValueError):
+                build_control(built_manifest, reference, sd_rp)
             if _HAS_UNICORN:
                 # A valid TIFF header alone does not guarantee that G1 can
                 # still read the strip through the deployed P3/P4 callbacks.
@@ -1118,10 +1138,10 @@ class TestLoaderV2UnicornExecution(unittest.TestCase):
         reg_fn, cb = syms["z52_loader_register_hook"], syms["dummy_cb"]
         reg_cases = [
             (62, 0, 0), (62, 1, 0),
-            *((hole, 0, -1) for hole in (3, 4, 29, 37, 63)),
+            *((hole, 0, -1) for hole in (3, 4, 29, 43, 63)),
             (64, 0, -1), (999, 0, -1),
-            *((s, 1, -1) for s in (26, 30, 31)),
-            *((s, 0, 0) for s in (26, 30, 31)),
+            *((s, 1, -1) for s in (26, 30, 31, 37, 39, 40)),
+            *((s, 0, 0) for s in (26, 30, 31, 37, 39, 40)),
             (0, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, -1),
         ]
         for slot_id, stage, expected_rc in reg_cases:
