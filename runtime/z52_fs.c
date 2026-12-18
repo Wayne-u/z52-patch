@@ -155,6 +155,22 @@ void z52_fs_dcache_inv(void *buf, uint32_t len) {
     fw_dcache_inv(buf, len);
 }
 
+static int fs_slot_is_ready(uint32_t slot) {
+    if (slot > 1u) {
+        return 0;
+    }
+    /* Non-blocking check of stock boot card-init-complete flag (0x40878E60 / 0x4087D914)
+     * before querying mount state, so we never poke a slot mid-initialization. */
+    if (*(const volatile uint8_t *)(uintptr_t)(FW_SD_SLOT_INIT_DONE_VA + (uint64_t)slot) == 0u) {
+        return 0;
+    }
+    uint8_t mounted = 0u;
+    if (fw_sd_slot_is_mounted(slot, 0u, &mounted) == FW_SD_STATUS_OK && mounted != 0u) {
+        return 1;
+    }
+    return 0;
+}
+
 int z52_fs_is_mounted(void) {
     volatile z52_qemu_vfs_t *vfs = z52_qemu_vfs();
     if (vfs->magic == Z52_QEMU_VFS_MAGIC &&
@@ -166,16 +182,8 @@ int z52_fs_is_mounted(void) {
         (mb->flags & (Z52_QEMU_SD_FLAG_READY | Z52_QEMU_SD_FLAG_SKIP)) != 0u) {
         return 1;
     }
-    /* Check both Slot 1 (0) and Slot 2 (1) with non-blocking flag=0 */
-    uint8_t m0 = 0u;
-    if (fw_sd_slot_is_mounted(0u, 0u, &m0) == FW_SD_STATUS_OK && m0 != 0u) {
-        return 1;
-    }
-    uint8_t m1 = 0u;
-    if (fw_sd_slot_is_mounted(1u, 0u, &m1) == FW_SD_STATUS_OK && m1 != 0u) {
-        return 1;
-    }
-    return 0;
+    /* Check both Slot 1 (0) and Slot 2 (1) non-blockingly once boot init has completed */
+    return (fs_slot_is_ready(0u) || fs_slot_is_ready(1u)) ? 1 : 0;
 }
 
 int z52_fs_exists(const char *rel_path) {
@@ -186,10 +194,17 @@ int z52_fs_exists(const char *rel_path) {
     if (qemu_mailbox_matches(rel_path, NULL, NULL)) {
         return 1;
     }
-    static const char drives[2] = { 'A', 'B' };
     char full[Z52_FS_PATH_MAX];
+    int has_prefix = (rel_path[0] != '\0' && rel_path[1] == ':');
     for (uint32_t i = 0u; i < 2u; i++) {
-        if (!fs_build_path(full, sizeof(full), drives[i], rel_path)) continue;
+        if (has_prefix) {
+            uint32_t slot = (rel_path[0] == 'B' || rel_path[0] == 'b') ? 1u : 0u;
+            if (!fs_slot_is_ready(slot)) return 0;
+            if (!fs_build_path(full, sizeof(full), (slot == 0u) ? 'A' : 'B', rel_path)) return 0;
+            return (fw_fs_file_exists(full) >= 0) ? 1 : 0;
+        }
+        if (!fs_slot_is_ready(i)) continue;
+        if (!fs_build_path(full, sizeof(full), (i == 0u) ? 'A' : 'B', rel_path)) continue;
         if (fw_fs_file_exists(full) >= 0) {
             return 1;
         }
@@ -233,10 +248,10 @@ int32_t z52_fs_stat_size(const char *rel_path, uint32_t *out_size) {
         *out_size = qsz;
         return Z52_FS_OK;
     }
-    static const char drives[2] = { 'A', 'B' };
     char full[Z52_FS_PATH_MAX];
     for (uint32_t i = 0u; i < 2u; i++) {
-        if (!fs_build_path(full, sizeof(full), drives[i], rel_path)) continue;
+        if (!fs_slot_is_ready(i)) continue;
+        if (!fs_build_path(full, sizeof(full), (i == 0u) ? 'A' : 'B', rel_path)) continue;
         if (fs_stat_one(full, out_size) == Z52_FS_OK) {
             return Z52_FS_OK;
         }
@@ -285,11 +300,12 @@ int32_t z52_fs_read_file(
         return Z52_FS_OK;
     }
 
-    /* 3. Native SD Card Slots: try A:\ first, then B:\ */
-    static const char drives[2] = { 'A', 'B' };
+    /* 3. Native SD Card Slots: try mounted & init-complete A:\ first, then B:\ */
     char full[Z52_FS_PATH_MAX];
     for (uint32_t d_idx = 0u; d_idx < 2u; d_idx++) {
-        if (!fs_build_path(full, sizeof(full), drives[d_idx], rel_path)) continue;
+        char drv = (d_idx == 0u) ? 'A' : 'B';
+        if (!fs_slot_is_ready(d_idx)) continue;
+        if (!fs_build_path(full, sizeof(full), drv, rel_path)) continue;
         uint32_t file_sz = 0u;
         int32_t st = fs_stat_one(full, &file_sz);
         if (st == Z52_FS_ERR_TOO_LARGE) return Z52_FS_ERR_TOO_LARGE;
@@ -321,7 +337,7 @@ int32_t z52_fs_read_file(
             return Z52_FS_ERR_READ;
         }
         *out_len = total;
-        if (out_drive) *out_drive = drives[d_idx];
+        if (out_drive) *out_drive = drv;
         return Z52_FS_OK;
     }
 
@@ -351,6 +367,8 @@ int32_t z52_fs_write_file(
 
     char full[Z52_FS_PATH_MAX];
     for (uint32_t i = 0u; i < count; i++) {
+        uint32_t slot = (drives[i] == 'B') ? 1u : 0u;
+        if (!fs_slot_is_ready(slot)) continue;
         if (!fs_build_path(full, sizeof(full), drives[i], rel_path)) continue;
         int32_t fd = fw_fs_open(full, FW_FS_O_CREAT_WRONLY, FW_FS_ATTR_ARCHIVE);
         if (fd < 0) continue;

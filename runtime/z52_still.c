@@ -159,6 +159,32 @@ uint32_t z52_still_read_precap_depth(void) {
 #endif
 }
 
+int z52_still_is_hsfc_c15_c30_eligible(void) {
+    if (z52_still_read_movie_rec_state() >= 2u) {
+        return 0;
+    }
+    if (fw_prop_get_u32(FW_PROP_ID_HSFC_ENABLE) != 1u) {
+        return 0;
+    }
+    uint32_t speed = fw_prop_get_u32(FW_PROP_ID_HSFC_SPEED);
+    if (speed != FW_HSFC_SPEED_C15 && speed != FW_HSFC_SPEED_C30) {
+        return 0;
+    }
+    if (fw_prop_get_u32(FW_PROP_ID_SPECIAL_CAP) != 0u) {
+        return 0;
+    }
+    if (fw_prop_get_u32(FW_PROP_ID_EFF_IMG_AREA) != FW_IMG_AREA_FX) {
+        return 0;
+    }
+    if (fw_prop_get_u32(FW_PROP_ID_ASPECT) != 0u) {
+        return 0;
+    }
+    if (fw_prop_get_u32(FW_PROP_ID_TONE_MODE) != 0u) {
+        return 0;
+    }
+    return 1;
+}
+
 uint32_t z52_still_free_he_strip(void *e_obj) {
     if (!e_obj) {
         return 0u;

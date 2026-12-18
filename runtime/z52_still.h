@@ -87,6 +87,9 @@ uint32_t z52_still_read_normal_quality_pref(void);
 uint32_t z52_still_read_movie_rec_state(void);
 uint32_t z52_still_read_precap_depth(void);
 
+/* Check live camera state for HSFC+ C15/C30 FX 3:2 SDR eligibility (matches capture admission). */
+int z52_still_is_hsfc_c15_c30_eligible(void);
+
 /* Safe NULL-guarded wrapper around fw_he_strip_free (0x41026488 crashes on NULL). */
 uint32_t z52_still_free_he_strip(void *e_obj);
 

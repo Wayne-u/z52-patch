@@ -22,7 +22,10 @@
 #define FW_PROP_ID_EFF_JPG_SIZE       0x201Cu     /* Effective JPEG size */
 #define FW_PROP_ID_EFF_IMG_AREA       0x2024u     /* Effective image area */
 #define FW_PROP_ID_HSFC_SPEED         0x2026u     /* 3=C30, 4=C120, 5=C60, 6=C15 */
+#define FW_PROP_ID_SPECIAL_CAP        0x208Cu     /* Non-zero overrides HSFC+ (forces A+0=1) */
 #define FW_PROP_ID_HSFC_ENABLE        0x2100u     /* 1=HSFC+ active */
+#define FW_PROP_ID_ASPECT             0x04001A0Cu /* 0=3:2 */
+#define FW_PROP_ID_TONE_MODE          0x040020E7u /* 0=SDR, 1=HLG */
 
 #define FW_PROP_USER_IMG_AREA_VA      0x0A03E9CFF4ULL /* 0x07000501 (u32): 0=FX, 1=DX */
 #define FW_PROP_USER_QUAL_VA          0x0A03E9CFF8ULL /* 0x06000502 (u32): user normal quality pref */

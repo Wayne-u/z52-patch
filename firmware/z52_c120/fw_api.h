@@ -223,6 +223,7 @@ extern void     fw_font_align(uint32_t language, uint32_t label, uint8_t *h, uin
 #define FW_FS_STAT_SIZE_LO_OFF    0x218u
 #define FW_FS_STAT_SIZE_HI_OFF    0x21Cu
 #define FW_SD_STATUS_OK           0x04320080u
+#define FW_SD_SLOT_INIT_DONE_VA   0x0A04A7F980ULL /* u8[2]: per-slot boot card-init complete (0x40878E60 / 0x4087D914) */
 
 extern int32_t  fw_fs_open(const char *path, uint32_t flags, uint32_t attr);
 extern int32_t  fw_fs_close(int32_t fd);
@@ -291,11 +292,22 @@ extern void     fw_tdec_e_rel_skip(void);
 extern void     fw_frame_dtor_e_fallthrough(void);
 extern void     fw_frame_dtor_e_skip(void);
 
-/* Layer-1 subsystem address headers (MMU, DISP View Assist, ISP MIPU_LV, OpenGate, Still) */
+/* Verified UI Restriction / Quality Menu Hiding / LiveView HUD helpers (Slots 37..42) */
+extern void     fw_menu_set_item_disabled(void *window, uint32_t item_id, uint32_t disabled);
+extern uint32_t fw_qual_pref_idx(void);
+extern void     fw_flag_pred_fallthrough(void);
+extern void     fw_flag_pred_skip(void);
+extern void     fw_imenu_qual_lcd_fallthrough(void);
+extern void     fw_imenu_qual_lcd_skip(void);
+extern void     fw_imenu_qual_evf_fallthrough(void);
+extern void     fw_imenu_qual_evf_skip(void);
+
+/* Layer-1 subsystem address headers (MMU, DISP View Assist, ISP MIPU_LV, OpenGate, Still, HUD/UI) */
 #include "z52_mmu_addrs.h"
 #include "z52_disp_va_addrs.h"
 #include "z52_isp_mipu_addrs.h"
 #include "z52_og_addrs.h"
 #include "z52_still_addrs.h"
+#include "z52_hud_addrs.h"
 
 #endif /* Z52_FW_API_H */

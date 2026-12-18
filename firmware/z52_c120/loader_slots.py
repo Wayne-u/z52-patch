@@ -1,8 +1,8 @@
 """Layer 1: Canonical Loader v2 sparse logical slot & physical call-site table for Z5 II (C1.20).
 
-Maps 73 disassembly-verified physical ROM call sites (63 existing + 10 verified
-still/precapture sites from D0_STATIC_CLOSURE.md) onto 38 stable sparse logical
-slot IDs in 0..63 (leaving 26 free slots; slot 19 = og_plan_type_mov,
+Maps 82 disassembly-verified physical ROM call sites (63 existing + 10 verified
+still/precapture sites + 9 verified UI/HUD sites) onto 44 stable sparse logical
+slot IDs in 0..63 (leaving 20 free slots; slot 19 = og_plan_type_mov,
 slot 62 = settings_save, slot 63 = unassigned hole).
 
 Rules:
@@ -231,7 +231,60 @@ LOADER_SLOT_DEFS: tuple[dict[str, object], ...] = (
         "orig_sym": "fw_precap_submit",
         "hooks": ("precap_submit_0", "precap_submit_1"),
     },
-    # Sparse holes: 37..44 (previously og_cls_9..16)
+
+    # ---- Verified UI Restriction / Quality Hiding / LiveView HUD Slots (6 logical slots, 9 sites: IDs 37..42) ----
+    {
+        "id": 37,
+        "name": "flag_pred_eval",
+        "mode": "single",
+        "tramp_kind": "cond_skip",
+        "orig_sym": "fw_flag_pred_fallthrough",
+        "skip_sym": "fw_flag_pred_skip",
+        "hooks": ("flag_pred_eval",),
+    },
+    {
+        "id": 38,
+        "name": "qual_menu_hide",
+        "mode": "single",
+        "tramp_kind": "call",
+        "orig_sym": "fw_hide_row",
+        "hooks": ("qual_menu_hide",),
+    },
+    {
+        "id": 39,
+        "name": "imenu_qual_lcd",
+        "mode": "single",
+        "tramp_kind": "cond_skip",
+        "orig_sym": "fw_imenu_qual_lcd_fallthrough",
+        "skip_sym": "fw_imenu_qual_lcd_skip",
+        "hooks": ("imenu_qual_lcd",),
+    },
+    {
+        "id": 40,
+        "name": "imenu_qual_evf",
+        "mode": "single",
+        "tramp_kind": "cond_skip",
+        "orig_sym": "fw_imenu_qual_evf_fallthrough",
+        "skip_sym": "fw_imenu_qual_evf_skip",
+        "hooks": ("imenu_qual_evf",),
+    },
+    {
+        "id": 41,
+        "name": "lv_hud_qual",
+        "mode": "shared",
+        "tramp_kind": "call",
+        "orig_sym": "fw_prop_get",
+        "hooks": ("lv_hud_qual_0", "lv_hud_qual_1", "lv_hud_qual_2"),
+    },
+    {
+        "id": 42,
+        "name": "qual_pref_idx",
+        "mode": "shared",
+        "tramp_kind": "call",
+        "orig_sym": "fw_qual_pref_idx",
+        "hooks": ("qual_pref_idx_0", "qual_pref_idx_1"),
+    },
+    # Sparse holes: 43..44 (unassigned)
 
     # ---- Remaining Existing Slots (45..62; 63 unassigned hole) ----
     {

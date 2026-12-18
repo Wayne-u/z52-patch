@@ -189,3 +189,35 @@ entry, refresh = image.u64(handler), image.u64(handler + 0x20)
 | `fw_set_mark` | `0x403BA900` | `uint64_t (void *window, uint32_t item_id, uint32_t on)` — 设置右侧勾选/选中框 |
 | `fw_prop_get` / `_set` | `0x403F8D44` / `0x403F8D48` | 读写 32 位固件属性（如 `0x06000F06` = 视频文件类型 `vft`） |
 | `fw_fwver_is_update` | `0x403F8D2C` | `uint32_t (uint32_t flag_id)` — 查询 16 位 UI 标志（`0x111` 在 SD 升级确认页返回非零） |
+
+---
+
+## LiveView HUD 与原生菜单解锁/隐藏开发指南（可复用接口）
+
+本节沉淀 Z5 II C1.20 取景画面 HUD 与原生菜单限制/行裁剪的可复用三层接口，供后续功能（如自定义连拍、视频/照片模式扩展、自定义 HUD 标识）直接复用，避免重复逆向。
+
+### 1. LiveView HUD 属性驱动架构（勿混淆 PTP/HDMI 通道）
+
+- **主取景 HUD 通道（已 QEMU 实证）**：
+  - 取景右上角画质图标（`NORM` / `RAW` / `RAW+N` 等）与 `[L]` 尺寸图标由 **UI 显示属性 `0x2403`**（RAM `0x0A03EB4F60`，缓存 `0x0A029806B0`）驱动，而非 `0x4083F18C`（后者为 PTP/HDMI 辅助通道，在 LiveView 屏显下不触发）。
+  - `0x406B1054` 监听有效拍摄属性 `0x2019` / `0x201A`，把组合映射为 `0x2403`（`0=RAW+F`, `1=RAW+N`, `2=RAW+B`, `3=RAW`, `4=TIFF`, `5=FINE`, `6=NORM`, `7=BASIC`）。
+  - LiveView 渲染器在 `0x404DA05C`（JPEG `[L]` 尺寸）、`0x404DA168`（RAW 尺寸）与 `0x404E9530`（右上角文字/图标表 `0x429DCD30/D50`）读取 `prop[0x2403]`，同时通过原厂属性总线监听 `0x2403` 变更并立即重绘 HUD。
+- **推荐 HUD 修改流程（零管线污染）**：
+  1. **绝不直接篡改拍摄有效属性 `0x201A`**（会牵连 `A+0x3B8` / `M+0x294` 与后端流水线）。
+  2. 在 `tick_fn` 中调用 Layer 2 通用接口 `z52_hud_sync_prop_u32(FW_PROP_ID_LV_HUD_QUAL, desired)`（内部先读 `fw_prop_get_u32` 比对，仅在值变化时调用 `fw_prop_set` `0x403F8D48` 触发原厂 HUD 重绘）；退出条件或门控关闭时通过 `z52_hud_map_eff_qual_prop(prop[0x201A], prop[0x2019])` 恢复原厂有效画质值（切勿只凭 `prop[0x2100] == 1` 写回 `NORM`，因 `CL/CH/CH+` 下 `0x2100` 同样为 `1`）。
+  3. 配合共享逻辑槽 **Slot 41 (`lv_hud_qual`)** 在 `0x404DA05C / 0x404DA168 / 0x404E9530` 的 `after` 回调兜底，消除 tick 间隔内的瞬时闪烁。
+
+### 2. 原生菜单解锁、行隐藏/灰显与父页描述同步
+
+| 层次 | 文件 | 职责与核心接口 |
+| --- | --- | --- |
+| **第一层（目标常量）** | `firmware/z52_c120/z52_hud_addrs.h`、`symbols.py`、`loader_slots.py` | 存放 `0x2403` 枚举、Flag 谓词表指针（`FW_UI_FLAG_1B_PREDS_VA=0x42CC53F4`、`FW_UI_FLAG_20E_PREDS_VA=0x42CC6528`）、`0x02D` 13 项 ID、`i` 菜单索引及常驻纯透传槽 `37..42` |
+| **第二层（可复用驱动）** | `runtime/z52_hud.{h,c}`（仅随 `WL.PATCH` 链接，绝不入 Loader） | 提供纯只读通用 API：`z52_ui_flag_pred_matches()` / `z52_ui_flag_pred_skip()`（精准跳过单个 Flag 中的单个谓词，不影响其他 Flag）、`z52_ui_set_menu_item_hidden()` / `z52_ui_hide_qual_menu_mask()`（复用原厂 `fw_row_index` + `fw_hide_row` 移除/恢复行）、`z52_ui_set_menu_item_disabled()` / `z52_ui_apply_qual_menu_mask()`（可选灰显）、`z52_ui_imenu_apply_qual_mask()`（LCD/EVF i 菜单过滤）、`z52_ui_map_normal_qual_pref_idx()`（同步 `0x01A` 父页右值与 `0x02D` 光标）、`z52_hud_sync_prop_u32()`（通用 HUD 属性同步） |
+| **第三层（功能策略）** | `features/<domain>/<name>/` | 仅决定何时激活（如 `z52_still_is_hsfc_c15_c30_eligible()`）及传入的 13 位掩码（如 `Z52_QUAL_MASK_HSFC_NORMAL`） |
+
+### 3. 新增 HUD/UI 功能的标准开发步骤
+
+1. **查属性表**：用 `0x43EA1D00 / 0x43E85920` 确认目标显示属性（`0x24xx` UI 层 vs `0x20xx` 拍摄层 vs `0x0600xxxx` 用户偏好层）的 RAM VA，优先操作纯 UI 显示属性 `0x24xx`。
+2. **精准解锁 Flag**：若菜单被 `0x403A8D28` 锁定，检查 `0x42CC68B0[flag_id]` 的谓词列表指针 `x25` 与触发谓词索引 `w22`，直接订阅已有 **Slot 37 (`flag_pred_eval`)** 跳过指定 `(x25, w22)`，避免误伤共用该谓词的其他菜单。
+3. **移除/灰显选项并同步父页**：在子页 `entry` 的隐藏点调用 `z52_ui_set_menu_item_hidden()`（退出模式时传全 1 掩码恢复），并同步父页右值/光标索引函数，确保切回上一级菜单时描述、光标与取景 HUD 三处完全一致。
+4. **验证清单**：宿主纯只读 ELF 检查（`data=0 B, bss=0 B`）→ C 宿主桩测试正反例与回退 → 无头 QEMU 逐屏截屏确认父页、子页、LiveView HUD 与退出恢复。

@@ -138,22 +138,22 @@ class TestWlPatchFormat(unittest.TestCase):
 
 
 class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
-    def test_canonical_38_logical_73_physical_slots_sparse_ids_and_holes(self) -> None:
+    def test_canonical_44_logical_82_physical_slots_sparse_ids_and_holes(self) -> None:
         self.assertEqual(LOADER_MAX_SLOTS, 64)
         self.assertEqual(LOADER_MAX_SUBS, 3)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 38)
-        self.assertEqual(len(LOADER_CALL_SITES), 73)
-        self.assertEqual(len(LOADER_SLOT_BY_VA), 73)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 44)
+        self.assertEqual(len(LOADER_CALL_SITES), 82)
+        self.assertEqual(len(LOADER_SLOT_BY_VA), 82)
 
-        # 26 unassigned sparse holes (64 - 38), including slot 63!
+        # 20 unassigned sparse holes (64 - 44), including slot 63!
         holes = [i for i in range(LOADER_MAX_SLOTS) if i not in LOADER_SLOT_BY_ID]
-        self.assertEqual(len(holes), 26)
+        self.assertEqual(len(holes), 20)
         self.assertIn(63, holes)
         self.assertNotIn(62, holes)
         self.assertNotIn(19, holes)
         self.assertEqual((LOADER_VALID_SLOT_MASK >> 62) & 1, 1)
         self.assertEqual((LOADER_VALID_SLOT_MASK >> 63) & 1, 0)
-        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 38)
+        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 44)
 
         # Existing single slots keep exact v1 IDs; slot 19 & 62 preserved
         self.assertEqual(LOADER_SLOT_BY_ID[19].name, "og_plan_type_mov")
@@ -181,10 +181,23 @@ class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
         self.assertEqual(LOADER_SLOT_BY_ID[31].orig_insn, 0xF9436260)
         self.assertEqual(LOADER_SLOT_BY_ID[31].skip_va, 0x40E71A00)
 
-        # before_only_mask covers tail_regs (26, 27, 59, 60) + cond_skip (30, 31)
+        # 6 verified UI/HUD logical slots occupy sparse IDs 37..42 (9 physical sites)
+        ui_ids = list(range(37, 43))
+        ui_slots = [LOADER_SLOT_BY_ID[i] for i in ui_ids]
+        self.assertEqual([s.name for s in ui_slots], [
+            "flag_pred_eval",
+            "qual_menu_hide",
+            "imenu_qual_lcd",
+            "imenu_qual_evf",
+            "lv_hud_qual",
+            "qual_pref_idx",
+        ])
+        self.assertEqual(sum(len(s.sites) for s in ui_slots), 9)
+
+        # before_only_mask covers tail_regs (26, 27, 59, 60) + cond_skip (30, 31, 37, 39, 40)
         self.assertEqual(
             LOADER_BEFORE_ONLY_MASK,
-            (1 << 26) | (1 << 27) | (1 << 30) | (1 << 31) | (1 << 59) | (1 << 60),
+            (1 << 26) | (1 << 27) | (1 << 30) | (1 << 31) | (1 << 37) | (1 << 39) | (1 << 40) | (1 << 59) | (1 << 60),
         )
 
     def test_parse_loader_slots_rejects_dup_va_oob_id_and_pc_relative_cond_skip(self) -> None:
@@ -638,7 +651,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             res = verify_loader_manifest(p_v2, required_slots=["jpeg_kick_0", "og_cls", "tdec_e_rel", "settings_save"])
             self.assertEqual(
                 (res.schema_version, res.abi_version, res.api_size, res.slot_count, res.slot_valid_mask, res.baseline_source),
-                (2, 2, LOADER_API_STRUCT_SIZE, 38, LOADER_VALID_SLOT_MASK, "manifest_only"),
+                (2, 2, LOADER_API_STRUCT_SIZE, 44, LOADER_VALID_SLOT_MASK, "manifest_only"),
             )
             ctl_meta = z52_ctl._read_loader_manifest_meta(p_v2)
             self.assertIsNotNone(ctl_meta)
@@ -753,12 +766,12 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(built_doc["abi_version"], 2)
             self.assertEqual(built_doc["api_size"], LOADER_API_STRUCT_SIZE)
             self.assertEqual(built_doc["target"], LOADER_TARGET)
-            self.assertEqual(built_doc["slot_count"], 38)
-            self.assertEqual(built_doc["physical_site_count"], 73)
+            self.assertEqual(built_doc["slot_count"], 44)
+            self.assertEqual(built_doc["physical_site_count"], 82)
             self.assertEqual(int(built_doc["slot_valid_mask"], 16), LOADER_VALID_SLOT_MASK)
             self.assertNotEqual(int(built_doc["loader_id"], 16), 0)
             for sym in built_doc["symbols"]:
-                self.assertFalse(sym.startswith(("z52_still_", "z52_raw_precap_")), f"Leaked symbol in loader: {sym}")
+                self.assertFalse(sym.startswith(("z52_still_", "z52_hud_", "z52_ui_", "z52_raw_precap_")), f"Leaked symbol in loader: {sym}")
             self.assertEqual(
                 built_doc["post_backfill_main_sha256"],
                 hashlib.sha256((loader_out / "eg2270_loader.bi").read_bytes()).hexdigest(),
@@ -817,7 +830,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             pm_rp = json.loads((sd_rp / "patch_manifest.json").read_text(encoding="utf-8"))
             self.assertEqual((pm_rp["header"]["data_size"], pm_rp["header"]["bss_size"]), (0, 0))
             self.assertEqual(pm_rp["header"]["loader_id"], built_doc["loader_id"])
-            self.assertEqual(len(pm_rp["hooks"]), 57)
+            self.assertEqual(len(pm_rp["hooks"]), 64)
             if _HAS_UNICORN:
                 # A valid TIFF header alone does not guarantee that G1 can
                 # still read the strip through the deployed P3/P4 callbacks.

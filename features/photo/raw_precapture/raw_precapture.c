@@ -1,4 +1,5 @@
 #include "raw_precapture.h"
+#include "z52_hud.h"
 #include "z52_loader_api.h"
 
 #ifdef Z52_STILL_HOST_TEST
@@ -162,8 +163,21 @@ static void rp_release_e_if_done(z52_raw_precap_state_t *st, z52_rp_frame_t *rec
     rp_reclaim_slot(st, rec);
 }
 
+static int rp_ui_hsfc_active(void);
+
 void z52_raw_precap_tick(void) {
-    (void)rp_init_if_needed();
+    z52_raw_precap_state_t *st = rp_init_if_needed();
+    if (rp_ui_hsfc_active()) {
+        uint32_t desired = z52_hud_map_normal_qual_prop(z52_still_read_normal_quality_pref());
+        (void)z52_hud_sync_prop_u32(FW_PROP_ID_LV_HUD_QUAL, desired);
+        st->hud_qual_overridden = 1u;
+    } else if (st->hud_qual_overridden != 0u) {
+        st->hud_qual_overridden = 0u;
+        uint32_t stock_val = z52_hud_map_eff_qual_prop(
+            fw_prop_get_u32(FW_PROP_ID_EFF_QUAL),
+            fw_prop_get_u32(FW_PROP_ID_EFF_JPG_QUAL));
+        (void)z52_hud_sync_prop_u32(FW_PROP_ID_LV_HUD_QUAL, stock_val);
+    }
 }
 
 /* ---- Slot 35: fe_be_handoff (0x40F431B8 -> 0x41031CB8, before + after) ---- */
@@ -197,11 +211,11 @@ void z52_raw_precap_handoff_after(uint64_t *regs) {
     uint32_t speed    = rp_rd32(m_ptr, FW_M_OFF_HSFC_SPEED);
     uint8_t  skip_f   = rp_rd8(m_ptr, FW_M_OFF_SKIP_FILE);
     uint32_t mov_rec  = z52_still_read_movie_rec_state();
-    uint32_t depth    = z52_still_read_precap_depth();
 
+    /* Admit both HSFC+ C15/C30 pre-release capture (d3 > 0) and normal burst (d3 == 0). */
     if (cat != FW_STILL_CAT_HSFC || hsfc_on != 1u ||
         (speed != FW_HSFC_SPEED_C15 && speed != FW_HSFC_SPEED_C30) ||
-        skip_f != 0u || mov_rec >= 2u || depth == 0u) {
+        skip_f != 0u || mov_rec >= 2u) {
         st->diag.rej_mode++;
         st->diag.rejected_total++;
         return;
@@ -779,4 +793,64 @@ void z52_raw_precap_frame_dtor_e_before(uint64_t *regs) {
 
     /* STOCK owner (cancelled before TDEC): let stock free E (skip = 0) and reclaim slot. */
     rp_reclaim_slot(st, rec);
+}
+
+/* ---- Slots 37..43: C15/C30 Image Quality Unlock, Row Hiding, Parent Sync & LiveView HUD ---- */
+
+static int rp_ui_hsfc_active(void) {
+    z52_raw_precap_state_t *st = rp_init_if_needed();
+    if (st->observe_only != 0u || !z52_feature_enabled(Z52_FEAT_RAW_PRECAP)) {
+        return 0;
+    }
+    return z52_still_is_hsfc_c15_c30_eligible();
+}
+
+/* Slot 37: flag_pred_eval (0x403A8D98, b_cond_skip before) */
+void z52_raw_precap_flag_pred_before(uint64_t *regs) {
+    if (!z52_ui_flag_pred_matches(regs, FW_UI_FLAG_1B_PREDS_VA, FW_UI_PRED_HSFC_ID) &&
+        !z52_ui_flag_pred_matches(regs, FW_UI_FLAG_20E_PREDS_VA, FW_UI_PRED_HSFC_ID)) {
+        return;
+    }
+    if (rp_ui_hsfc_active()) {
+        z52_ui_flag_pred_skip(regs);
+    }
+}
+
+/* Slot 38: qual_menu_hide (0x405EEF90 -> 0x403BCB68, before + after) */
+void z52_raw_precap_qual_menu_hide_before(uint64_t *regs) {
+    z52_raw_precap_state_t *st = rp_init_if_needed();
+    st->qual_menu_win = regs[0];
+}
+
+void z52_raw_precap_qual_menu_hide_after(uint64_t *regs) {
+    (void)regs;
+    z52_raw_precap_state_t *st = rp_init_if_needed();
+    uint64_t win = st->qual_menu_win;
+    st->qual_menu_win = 0ULL;
+    if (win == 0ULL) {
+        return;
+    }
+    uint32_t mask = rp_ui_hsfc_active() ? Z52_QUAL_MASK_HSFC_NORMAL : Z52_QUAL_MASK_ALL;
+    z52_ui_hide_qual_menu_mask((void *)(uintptr_t)win, mask);
+}
+
+/* Slots 39 & 40: imenu_qual_lcd (0x404607EC) & imenu_qual_evf (0x4049A0EC), b_cond_skip before */
+void z52_raw_precap_imenu_qual_before(uint64_t *regs) {
+    if (rp_ui_hsfc_active()) {
+        z52_ui_imenu_apply_qual_mask(regs, Z52_QUAL_MASK_HSFC_NORMAL);
+    }
+}
+
+/* Slot 41: lv_hud_qual (0x404DA05C, 0x404DA168, 0x404E9530 -> fw_prop_get(0x2403), after) */
+void z52_raw_precap_lv_hud_qual_after(uint64_t *regs) {
+    if (rp_ui_hsfc_active()) {
+        regs[0] = (uint64_t)z52_hud_map_normal_qual_prop(z52_still_read_normal_quality_pref());
+    }
+}
+
+/* Slot 42: qual_pref_idx (0x405EDD30 & 0x405EEF34 -> 0x405EEAF4, after) */
+void z52_raw_precap_qual_pref_idx_after(uint64_t *regs) {
+    if (rp_ui_hsfc_active()) {
+        regs[0] = (uint64_t)z52_ui_map_normal_qual_pref_idx(z52_still_read_normal_quality_pref());
+    }
 }

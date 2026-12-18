@@ -31,18 +31,18 @@ STOCK_MAIN_BI = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
 
 
 class TestLoaderBoundary(unittest.TestCase):
-    """Section 6A: Frozen Loader v2 boundary, ABI v2, 38 sparse logical / 73 physical sites, and FAT32 fallback."""
+    """Section 6A: Frozen Loader v2 boundary, ABI v2, 44 sparse logical / 82 physical sites, and FAT32 fallback."""
 
-    def test_canonical_v2_38_logical_73_physical_slots_and_semantics(self) -> None:
+    def test_canonical_v2_44_logical_82_physical_slots_and_semantics(self) -> None:
         self.assertEqual(LOADER_ABI_VERSION, 2)
         self.assertEqual(LOADER_MAX_SLOTS, 64)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 38)
-        self.assertEqual(len(LOADER_CALL_SITES), 73)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 44)
+        self.assertEqual(len(LOADER_CALL_SITES), 82)
 
         ids = [s.id for s in LOADER_HOOK_SLOTS]
         self.assertEqual(ids, sorted(ids))
-        self.assertEqual(len(set(ids)), 38)
-        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 38)
+        self.assertEqual(len(set(ids)), 44)
+        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 44)
 
         # Slot 19 must call stock og_plan_type_mov directly (no resident 6K fallback)
         slot19 = LOADER_SLOT_BY_ID[19]
@@ -90,6 +90,12 @@ class TestLoaderBoundary(unittest.TestCase):
             (34, "file_write", "shared", "call", 2),
             (35, "fe_be_handoff", "single", "call", 1),
             (36, "precap_submit", "shared", "call", 2),
+            (37, "flag_pred_eval", "single", "cond_skip", 1),
+            (38, "qual_menu_hide", "single", "call", 1),
+            (39, "imenu_qual_lcd", "single", "cond_skip", 1),
+            (40, "imenu_qual_evf", "single", "cond_skip", 1),
+            (41, "lv_hud_qual", "shared", "call", 3),
+            (42, "qual_pref_idx", "shared", "call", 2),
         ):
             s = LOADER_SLOT_BY_ID[exp_id]
             self.assertEqual(s.name, exp_name)
@@ -97,8 +103,12 @@ class TestLoaderBoundary(unittest.TestCase):
             self.assertEqual(s.tramp_kind, exp_kind)
             self.assertEqual(len(s.sites), exp_sites)
 
-        # Verify before_only_mask covers exactly tail_regs (26, 27, 59, 60) + cond_skip (30, 31)
-        expected_bom = (1 << 26) | (1 << 27) | (1 << 30) | (1 << 31) | (1 << 59) | (1 << 60)
+        # Verify before_only_mask covers exactly tail_regs (26, 27, 59, 60) + cond_skip (30, 31, 37, 39, 40)
+        expected_bom = (
+            (1 << 26) | (1 << 27) | (1 << 30) | (1 << 31)
+            | (1 << 37) | (1 << 39) | (1 << 40)
+            | (1 << 59) | (1 << 60)
+        )
         self.assertEqual(LOADER_BEFORE_ONLY_MASK, expected_bom)
 
     def test_loader_contains_no_feature_policy_and_preserves_fat32_fallbacks(self) -> None:

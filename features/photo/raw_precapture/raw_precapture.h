@@ -185,7 +185,8 @@ typedef struct z52_raw_precap_state {
     /* Transient before->after contexts (serial CaptureService & per-group G1/G2) */
     uint64_t handoff_m_ptr;
     uint32_t handoff_active;
-    uint32_t _handoff_pad;
+    uint32_t hud_qual_overridden;
+    uint64_t qual_menu_win;
 
     uint64_t reserve_param_ptr;
     uint64_t reserve_orig_q_ptr;
@@ -224,5 +225,13 @@ void z52_raw_precap_file_prep_after(uint64_t *regs);
 void z52_raw_precap_file_write_before(uint64_t *regs);
 void z52_raw_precap_file_write_after(uint64_t *regs);
 void z52_raw_precap_frame_dtor_e_before(uint64_t *regs);
+
+/* Hook callbacks covering UI Restriction / Quality Menu Hiding / LiveView HUD slots (37..42) */
+void z52_raw_precap_flag_pred_before(uint64_t *regs);
+void z52_raw_precap_qual_menu_hide_before(uint64_t *regs);
+void z52_raw_precap_qual_menu_hide_after(uint64_t *regs);
+void z52_raw_precap_imenu_qual_before(uint64_t *regs);
+void z52_raw_precap_lv_hud_qual_after(uint64_t *regs);
+void z52_raw_precap_qual_pref_idx_after(uint64_t *regs);
 
 #endif /* Z52_RAW_PRECAPTURE_H */

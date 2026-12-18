@@ -180,6 +180,16 @@ FW_FUNCS: dict[str, int] = {
     "fw_tdec_e_rel_skip":         0x40E765E8,  # P1 b_cond_skip skip target (mov x0, sp)
     "fw_frame_dtor_e_fallthrough": 0x40E719F4,  # P5 b_cond_skip fallthrough (cbz x0, 0x40E71A00)
     "fw_frame_dtor_e_skip":       0x40E71A00,  # P5 b_cond_skip skip target (ldr x0, [x19, #0x3f0])
+
+    # Verified UI Restriction / Quality Menu Hiding / LiveView HUD helpers (Slots 37..42)
+    "fw_menu_set_item_disabled":      0x403BC6A8,  # void (void *win, uint32_t item_id, uint32_t disabled)
+    "fw_qual_pref_idx":               0x405EEAF4,  # uint32_t () -> 0..13 index for 0x01A label & 0x02D cursor
+    "fw_flag_pred_fallthrough":       0x403A8D9C,  # Slot 37 b_cond_skip fallthrough (mov x0, x19; blr x8)
+    "fw_flag_pred_skip":              0x403A8DA8,  # Slot 37 b_cond_skip skip target (add x21, x21, #1)
+    "fw_imenu_qual_lcd_fallthrough":  0x404607F0,  # Slot 39 b_cond_skip fallthrough (b.hi 0x40460820)
+    "fw_imenu_qual_lcd_skip":         0x40460824,  # Slot 39 b_cond_skip skip target (ret)
+    "fw_imenu_qual_evf_fallthrough":  0x4049A0F0,  # Slot 40 b_cond_skip fallthrough (b.hi 0x4049A110)
+    "fw_imenu_qual_evf_skip":         0x4049A114,  # Slot 40 b_cond_skip skip target (ret)
 }
 FW_FUNCS.update(OG_FW_FUNCS)
 
@@ -239,6 +249,16 @@ FW_HOOKS: dict[
     "fe_be_handoff":     (0x40F431B8, FW_FUNCS["fw_fe_be_handoff"]),
     "precap_submit_0":   (0x40F436CC, FW_FUNCS["fw_precap_submit"]),
     "precap_submit_1":   (0x40F43774, FW_FUNCS["fw_precap_submit"]),
+    # Verified UI Restriction / Quality Menu Hiding / LiveView HUD physical sites (Slots 37..42)
+    "flag_pred_eval":    (0x403A8D98, FW_FUNCS["fw_flag_pred_fallthrough"], "b_cond_skip", FW_FUNCS["fw_flag_pred_skip"], 0xF8767B08),
+    "qual_menu_hide":    (0x405EEF90, FW_FUNCS["fw_hide_row"]),
+    "imenu_qual_lcd":    (0x404607EC, FW_FUNCS["fw_imenu_qual_lcd_fallthrough"], "b_cond_skip", FW_FUNCS["fw_imenu_qual_lcd_skip"], 0x7100301F),
+    "imenu_qual_evf":    (0x4049A0EC, FW_FUNCS["fw_imenu_qual_evf_fallthrough"], "b_cond_skip", FW_FUNCS["fw_imenu_qual_evf_skip"], 0x7100301F),
+    "lv_hud_qual_0":     (0x404DA05C, FW_FUNCS["fw_prop_get"]),
+    "lv_hud_qual_1":     (0x404DA168, FW_FUNCS["fw_prop_get"]),
+    "lv_hud_qual_2":     (0x404E9530, FW_FUNCS["fw_prop_get"]),
+    "qual_pref_idx_0":   (0x405EDD30, FW_FUNCS["fw_qual_pref_idx"]),
+    "qual_pref_idx_1":   (0x405EEF34, FW_FUNCS["fw_qual_pref_idx"]),
 }
 FW_HOOKS.update(OG_FW_HOOKS)
 

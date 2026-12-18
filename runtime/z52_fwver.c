@@ -107,6 +107,8 @@ uint64_t z52_fwver_entry(void *window) {
                 (void)fwver_append_str(line, p, sizeof(line), " (ERR: BAD ABI)");
             } else if (st == Z52_LOADER_ST_BAD_HDR) {
                 (void)fwver_append_str(line, p, sizeof(line), " (ERR: BAD HDR)");
+            } else if (st == Z52_LOADER_ST_READ_ERR) {
+                (void)fwver_append_str(line, p, sizeof(line), " (ERR: READ)");
             } else if (st == Z52_LOADER_ST_INIT_FAIL) {
                 (void)fwver_append_str(line, p, sizeof(line), " (ERR: INIT)");
             } else {

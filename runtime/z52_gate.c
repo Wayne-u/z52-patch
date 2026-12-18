@@ -84,9 +84,11 @@ uint64_t z52_gate_periodic_trampoline(
     return fw_periodic_log(a0, a1, a2, a3, a4, a5, a6, a7);
 }
 
-/* Early boot trampoline (0x40E86A04 -> fw_set_batt_temp) */
+/* Early boot trampoline (0x40E86A04 -> fw_set_batt_temp):
+ * Initialize gate RAM only — never run periodic ticks or synchronous SD VFS I/O
+ * from the battery/thermal task (prevents dual-task re-entrancy with 0x41013668). */
 void z52_gate_boot_trampoline(int temp_c) {
-    z52_gate_poll();
+    z52_gate_init_if_needed(z52_gate_state());
     fw_set_batt_temp(temp_c);
 }
 

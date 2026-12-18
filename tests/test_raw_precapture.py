@@ -29,6 +29,7 @@ HOST_C_HARNESS = r"""
 #include <string.h>
 
 #include "raw_precapture.h"
+#include "z52_hud.h"
 #include "z52_loader_api.h"
 
 /* ---- Mock firmware / runtime state ---- */
@@ -48,14 +49,56 @@ static uint32_t g_free_calls   = 0u;
 static int      g_backup = 0;
 static void    *g_last_freed_e = NULL;
 
+/* Live UI/HUD mock properties & recorded hide/disable calls */
+static uint32_t g_prop_hsfc_en   = 1u;
+static uint32_t g_prop_hsfc_spd  = FW_HSFC_SPEED_C15;
+static uint32_t g_prop_special   = 0u;
+static uint32_t g_prop_img_area  = FW_IMG_AREA_FX;
+static uint32_t g_prop_aspect    = 0u;
+static uint32_t g_prop_tone_mode = 0u;
+static uint32_t g_prop_eff_qual  = FW_STILL_MODE_JPG;
+static uint32_t g_prop_eff_jpg_q = FW_JPG_QUAL_NORMAL;
+static uint32_t g_hidden_items[32];
+static uint32_t g_hidden_vals[32];
+static uint32_t g_hidden_count   = 0u;
+static uint32_t g_prop_lv_hud_qual = FW_LV_HUD_QUAL_NORM;
+
 z52_raw_precap_state_t *z52_raw_precap_host_state(void) { return &g_state; }
 int z52_feature_enabled(uint32_t bit) { return (bit == Z52_FEAT_RAW_PRECAP) ? g_gate_enabled : 1; }
 uint32_t z52_still_host_movie_rec_state(void) { return g_movie_rec; }
 uint32_t z52_still_host_precap_depth(void) { return g_precap_depth; }
 
+void z52_ui_host_set_item_disabled(void *window, uint32_t item_id, uint32_t disabled) {
+    (void)window; (void)item_id; (void)disabled;
+}
+
+void z52_ui_host_set_item_hidden(void *window, uint32_t item_id, uint32_t hide) {
+    (void)window;
+    assert(g_hidden_count < 32u);
+    g_hidden_items[g_hidden_count] = item_id;
+    g_hidden_vals[g_hidden_count]  = hide;
+    g_hidden_count++;
+}
+
+void z52_hud_host_prop_set(uint32_t prop_id, uint32_t val) {
+    assert(prop_id == FW_PROP_ID_LV_HUD_QUAL);
+    g_prop_lv_hud_qual = val;
+}
+
 uint32_t fw_prop_get_u32(uint32_t prop_id) {
-    assert(prop_id == FW_PROP_ID_USER_QUAL);
-    return g_user_qual;
+    switch (prop_id) {
+        case FW_PROP_ID_USER_QUAL:    return g_user_qual;
+        case FW_PROP_ID_HSFC_ENABLE:  return g_prop_hsfc_en;
+        case FW_PROP_ID_HSFC_SPEED:   return g_prop_hsfc_spd;
+        case FW_PROP_ID_SPECIAL_CAP:  return g_prop_special;
+        case FW_PROP_ID_EFF_IMG_AREA: return g_prop_img_area;
+        case FW_PROP_ID_ASPECT:       return g_prop_aspect;
+        case FW_PROP_ID_TONE_MODE:    return g_prop_tone_mode;
+        case FW_PROP_ID_EFF_QUAL:     return g_prop_eff_qual;
+        case FW_PROP_ID_EFF_JPG_QUAL: return g_prop_eff_jpg_q;
+        case FW_PROP_ID_LV_HUD_QUAL:  return g_prop_lv_hud_qual;
+        default: assert(0 && "unexpected prop_id"); return 0u;
+    }
 }
 
 uint32_t fw_he_strip_free(void *e_obj) {
@@ -128,6 +171,16 @@ static void reset_env(void) {
     g_last_crop_q_mode = 99u;
     g_free_calls   = 0u;
     g_backup = 0;
+    g_prop_hsfc_en   = 1u;
+    g_prop_hsfc_spd  = FW_HSFC_SPEED_C15;
+    g_prop_special   = 0u;
+    g_prop_img_area  = FW_IMG_AREA_FX;
+    g_prop_aspect    = 0u;
+    g_prop_tone_mode = 0u;
+    g_prop_eff_qual  = FW_STILL_MODE_JPG;
+    g_prop_eff_jpg_q = FW_JPG_QUAL_NORMAL;
+    g_hidden_count   = 0u;
+    g_prop_lv_hud_qual = FW_LV_HUD_QUAL_NORM;
     g_last_freed_e = NULL;
 }
 
@@ -415,8 +468,8 @@ static void test_jpeg_passthrough_and_rejection_matrix(void) {
     assert(call_reserve(&f, 200u, 0) == FW_STILL_MODE_JPG);
     assert(call_tdec_e_rel(&f) == 0ULL && g_free_calls == 1u);
 
-    /* Scenario 4: Table-driven rejection matrix */
-    enum { R_DX, R_ASPECT, R_HEIF, R_TETHER, R_MOVREC, R_C120, R_C60, R_CHP, R_D3OFF, R_DEMO, R_BADSTRIP };
+    /* Scenario 4: Table-driven rejection matrix (note: d3=OFF / depth=0 is now ADMITTED for C15/C30 normal burst!) */
+    enum { R_DX, R_ASPECT, R_HEIF, R_TETHER, R_MOVREC, R_C120, R_C60, R_CHP, R_DEMO, R_BADSTRIP };
     for (int kind = R_DX; kind <= R_BADSTRIP; kind++) {
         reset_env();
         init_frame(&f, FW_HSFC_SPEED_C15, 1u, 1u);
@@ -429,7 +482,6 @@ static void test_jpeg_passthrough_and_rejection_matrix(void) {
             case R_C120:     wr32(f.M, FW_M_OFF_HSFC_SPEED, FW_HSFC_SPEED_C120); break;
             case R_C60:      wr32(f.M, FW_M_OFF_HSFC_SPEED, FW_HSFC_SPEED_C60); break;
             case R_CHP:      wr32(f.M, FW_M_OFF_HSFC_SPEED, 2u); break;
-            case R_D3OFF:    g_precap_depth = 0u; break;
             case R_DEMO:     f.M[FW_M_OFF_SKIP_FILE] = 1u; break;
             case R_BADSTRIP: f.E_alloc.raw_cap = 0x1000u; break; /* smaller than L_tenc */
         }
@@ -670,6 +722,200 @@ static void test_observe_only_and_warm_wake(void) {
     assert(g_state.observe_only == 0u);
 }
 
+/* ---- Scenario 14: C15/C30 normal burst (d3=OFF) + UI hiding/unlock + parent label + HUD ---- */
+static void test_normal_burst_and_ui_hud(void) {
+    /* 14a: C15/C30 normal burst (precap_depth == 0, is_old == 0) admitted and commits cleanly */
+    reset_env();
+    g_precap_depth = 0u;
+    g_user_qual = FW_STILL_MODE_RAW;
+    sim_frame_t f;
+    init_frame(&f, FW_HSFC_SPEED_C30, 1u, 0u);
+    call_handoff(&f);
+    assert(g_state.diag.admitted == 1u);
+    call_submit(&f);
+    assert(call_reserve(&f, 1101u, 0) == FW_STILL_MODE_RAW);
+    assert(call_tdec_e_rel(&f) == 1ULL);
+    setup_nef_entry(&f, (1101u << 5) | Z52_STILL_FILE_KIND_RAW);
+    call_file_prep(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, NEF_HEADER_BYTES);
+    call_file_write(&f, 0u, FW_STILL_FILE_WRITE_MODE_NEF, 0u);
+    assert(g_free_calls == 1u && g_state.diag.active_count == 0u);
+
+    /* 14b: Slot 37 flag_pred_eval skips ONLY Flag 0x1B/0x20E pred[0x2F] when eligible */
+    reset_env();
+    uint64_t regs[Z52_COND_SKIP_REGS_COUNT];
+    memset(regs, 0, sizeof(regs));
+    regs[25] = FW_UI_FLAG_1B_PREDS_VA;
+    regs[22] = FW_UI_PRED_HSFC_ID;
+    z52_raw_precap_flag_pred_before(regs);
+    assert(regs[Z52_COND_SKIP_REG_IDX] == 1ULL);
+
+    memset(regs, 0, sizeof(regs));
+    regs[25] = FW_UI_FLAG_20E_PREDS_VA;
+    regs[22] = FW_UI_PRED_HSFC_ID;
+    z52_raw_precap_flag_pred_before(regs);
+    assert(regs[Z52_COND_SKIP_REG_IDX] == 1ULL);
+
+    /* Other predicate of Flag 0x1B or other flag -> NOT skipped */
+    memset(regs, 0, sizeof(regs));
+    regs[25] = FW_UI_FLAG_1B_PREDS_VA;
+    regs[22] = 0x07u;
+    z52_raw_precap_flag_pred_before(regs);
+    assert(regs[Z52_COND_SKIP_REG_IDX] == 0ULL);
+
+    memset(regs, 0, sizeof(regs));
+    regs[25] = 0x42CC9999ULL;
+    regs[22] = FW_UI_PRED_HSFC_ID;
+    z52_raw_precap_flag_pred_before(regs);
+    assert(regs[Z52_COND_SKIP_REG_IDX] == 0ULL);
+
+    /* Ineligible (HLG) -> NOT skipped */
+    g_prop_tone_mode = 1u;
+    memset(regs, 0, sizeof(regs));
+    regs[25] = FW_UI_FLAG_1B_PREDS_VA;
+    regs[22] = FW_UI_PRED_HSFC_ID;
+    z52_raw_precap_flag_pred_before(regs);
+    assert(regs[Z52_COND_SKIP_REG_IDX] == 0ULL);
+
+    /* 14c: Slot 38 qual_menu_hide hides 10 unsupported rows in C15/C30, shows all 13 outside */
+    reset_env();
+    uint64_t wregs[8] = { 0x12345678ULL, 0, 0, 0, 0, 0, 0, 0 };
+    z52_raw_precap_qual_menu_hide_before(wregs);
+    z52_raw_precap_qual_menu_hide_after(wregs);
+    assert(g_hidden_count == 13u);
+    uint32_t visible_cnt = 0u;
+    for (uint32_t i = 0u; i < 13u; i++) {
+        uint32_t id = g_hidden_items[i];
+        int exp_vis = (id == FW_QUAL_ITEM_RAW_NORM || id == FW_QUAL_ITEM_RAW || id == FW_QUAL_ITEM_NORM);
+        assert(g_hidden_vals[i] == (exp_vis ? 0u : 1u));
+        if (g_hidden_vals[i] == 0u) visible_cnt++;
+    }
+    assert(visible_cnt == 3u);
+
+    /* Exit C15/C30 -> all 13 rows restored visible */
+    g_prop_hsfc_en = 0u;
+    g_hidden_count = 0u;
+    z52_raw_precap_qual_menu_hide_before(wregs);
+    z52_raw_precap_qual_menu_hide_after(wregs);
+    assert(g_hidden_count == 13u);
+    for (uint32_t i = 0u; i < 13u; i++) {
+        assert(g_hidden_vals[i] == 0u);
+    }
+
+    /* 14d: Slots 39 & 40 i-menu LCD/EVF filter */
+    reset_env();
+    for (uint32_t idx = 0u; idx <= FW_IMENU_QUAL_IDX_MAX; idx++) {
+        memset(regs, 0, sizeof(regs));
+        regs[0] = idx;
+        z52_raw_precap_imenu_qual_before(regs);
+        int allowed = (idx == FW_IMENU_QUAL_IDX_RAW_NORM || idx == FW_IMENU_QUAL_IDX_RAW || idx == FW_IMENU_QUAL_IDX_NORM);
+        assert(regs[Z52_COND_SKIP_REG_IDX] == (allowed ? 0ULL : 1ULL));
+        if (!allowed) assert(regs[0] == 1ULL);
+    }
+
+    /* 14e: Slots 41 & 42 LiveView HUD 0x2403 and 0x01A/0x02D pref index sync */
+    reset_env();
+    uint64_t hregs[8] = { FW_LV_HUD_QUAL_NORM, 0 };
+    g_user_qual = FW_STILL_MODE_RAW_JPG;
+    z52_raw_precap_lv_hud_qual_after(hregs);
+    assert(hregs[0] == FW_LV_HUD_QUAL_RAW_NORM);
+    hregs[0] = 0ULL;
+    z52_raw_precap_qual_pref_idx_after(hregs);
+    assert(hregs[0] == FW_QUAL_PREF_IDX_RAW_NORM);
+
+    g_user_qual = FW_STILL_MODE_RAW;
+    hregs[0] = FW_LV_HUD_QUAL_NORM;
+    z52_raw_precap_lv_hud_qual_after(hregs);
+    assert(hregs[0] == FW_LV_HUD_QUAL_RAW);
+    hregs[0] = 0ULL;
+    z52_raw_precap_qual_pref_idx_after(hregs);
+    assert(hregs[0] == FW_QUAL_PREF_IDX_RAW);
+
+    g_user_qual = FW_STILL_MODE_JPG;
+    hregs[0] = FW_LV_HUD_QUAL_RAW;
+    z52_raw_precap_lv_hud_qual_after(hregs);
+    assert(hregs[0] == FW_LV_HUD_QUAL_NORM);
+    hregs[0] = 0ULL;
+    z52_raw_precap_qual_pref_idx_after(hregs);
+    assert(hregs[0] == FW_QUAL_PREF_IDX_NORM);
+
+    /* Tick syncs prop[0x2403] live and restores NORM if gate disabled while still in C15/C30 */
+    g_user_qual = FW_STILL_MODE_RAW;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_RAW);
+    g_user_qual = FW_STILL_MODE_RAW_JPG;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_RAW_NORM);
+
+    /* Feature disabled while still in C15/C30 (eff=JPG Normal) -> tick restores NORM */
+    g_gate_enabled = 0;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_NORM);
+    g_user_qual = FW_STILL_MODE_RAW;
+    hregs[0] = FW_LV_HUD_QUAL_NORM;
+    z52_raw_precap_lv_hud_qual_after(hregs);
+    assert(hregs[0] == FW_LV_HUD_QUAL_NORM);
+
+    /* 14f: C15/C30 -> CH/CL/HLG/Single must restore stock effective 0x2403 (e.g. RAW+F), NEVER NORM! */
+    assert(z52_hud_map_eff_qual_prop(FW_STILL_MODE_RAW_JPG, FW_JPG_QUAL_FINE)   == FW_LV_HUD_QUAL_RAW_FINE);
+    assert(z52_hud_map_eff_qual_prop(FW_STILL_MODE_RAW_JPG, FW_JPG_QUAL_NORMAL) == FW_LV_HUD_QUAL_RAW_NORM);
+    assert(z52_hud_map_eff_qual_prop(FW_STILL_MODE_RAW_JPG, FW_JPG_QUAL_BASIC)  == FW_LV_HUD_QUAL_RAW_BASIC);
+    assert(z52_hud_map_eff_qual_prop(FW_STILL_MODE_RAW,     FW_JPG_QUAL_FINE)   == FW_LV_HUD_QUAL_RAW);
+    assert(z52_hud_map_eff_qual_prop(2u,                    FW_JPG_QUAL_FINE)   == FW_LV_HUD_QUAL_TIFF);
+    assert(z52_hud_map_eff_qual_prop(FW_STILL_MODE_JPG,     FW_JPG_QUAL_FINE)   == FW_LV_HUD_QUAL_FINE);
+    assert(z52_hud_map_eff_qual_prop(FW_STILL_MODE_JPG,     FW_JPG_QUAL_NORMAL) == FW_LV_HUD_QUAL_NORM);
+    assert(z52_hud_map_eff_qual_prop(FW_STILL_MODE_JPG,     FW_JPG_QUAL_BASIC)  == FW_LV_HUD_QUAL_BASIC);
+
+    /* C15 -> CH (0x2100 stays 1, 0x2026=1, stock restores 0x201A=0/0x2019=0 RAW+F) */
+    reset_env();
+    g_user_qual = FW_STILL_MODE_RAW_JPG;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_RAW_NORM);
+    g_prop_hsfc_en   = 1u; /* Continuous mode flag stays 1 in CL/CH/CH+! */
+    g_prop_hsfc_spd  = 1u; /* CH */
+    g_prop_eff_qual  = FW_STILL_MODE_RAW_JPG;
+    g_prop_eff_jpg_q = FW_JPG_QUAL_FINE;
+    g_prop_lv_hud_qual = FW_LV_HUD_QUAL_RAW_FINE; /* Stock 0x406B1054 already updated HUD to RAW+F */
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_RAW_FINE); /* Must NOT clobber to NORM! */
+
+    /* C30 -> CL (even if tick runs before 0x406B1054 updates 0x2403, tick restores RAW+F) */
+    reset_env();
+    g_prop_hsfc_spd = FW_HSFC_SPEED_C30;
+    g_user_qual = FW_STILL_MODE_RAW_JPG;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_RAW_NORM);
+    g_prop_hsfc_en   = 1u;
+    g_prop_hsfc_spd  = 0u; /* CL */
+    g_prop_eff_qual  = FW_STILL_MODE_RAW_JPG;
+    g_prop_eff_jpg_q = FW_JPG_QUAL_FINE;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_RAW_FINE);
+
+    /* C15 -> HLG (stock downgrades 0x2026 to CH=1 with 0x2100=1, 0x040020E7=1, 0x201A=0/0x2019=0) */
+    reset_env();
+    g_user_qual = FW_STILL_MODE_RAW_JPG;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_RAW_NORM);
+    g_prop_tone_mode = 1u;
+    g_prop_hsfc_en   = 1u;
+    g_prop_hsfc_spd  = 1u;
+    g_prop_eff_qual  = FW_STILL_MODE_RAW_JPG;
+    g_prop_eff_jpg_q = FW_JPG_QUAL_FINE;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_RAW_FINE);
+
+    /* C15 -> DX (still in C15 HSFC+, stock effective stays JPG Normal) -> restores NORM */
+    reset_env();
+    g_user_qual = FW_STILL_MODE_RAW_JPG;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_RAW_NORM);
+    g_prop_img_area = FW_IMG_AREA_DX;
+    g_prop_eff_qual = FW_STILL_MODE_JPG;
+    g_prop_eff_jpg_q = FW_JPG_QUAL_NORMAL;
+    z52_raw_precap_tick();
+    assert(g_prop_lv_hud_qual == FW_LV_HUD_QUAL_NORM);
+}
+
 int main(void) {
     test_layer2_helpers();
     test_normal_c15_c30_raw_jpg_and_raw_only();
@@ -681,6 +927,7 @@ int main(void) {
     test_same_addr_reuse_and_double_free_guard();
     test_backpressure_and_table_exhaustion();
     test_observe_only_and_warm_wake();
+    test_normal_burst_and_ui_hud();
     puts("ALL_14_RAW_PRECAP_HOST_TESTS_PASS");
     return 0;
 }
@@ -699,7 +946,7 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
         self.assertEqual(feat.menu_items(), [])
         self.assertEqual(feat.ram_bytes, 5888)
         self.assertEqual(feat.ram_align, 64)
-        self.assertEqual(len(feat.hooks()), 16)
+        self.assertEqual(len(feat.hooks()), 26)
 
         # Verify RamAllocator total for full + raw_precapture stays strictly <= +0xD000
         combo = resolve_features([*PRESETS["full"], "raw_precapture"])
@@ -709,16 +956,21 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
                 ram.reserve(f.name, f.ram_bytes, align=f.ram_align)
         self.assertLessEqual(ram.cursor - STATE_RAM_VA, 0xD000)
 
-        # Verify dynamic logical slot resolution: 7 still slots (11 regs) + 46 full = 57 regs
+        # Verify dynamic logical slot resolution: 7 still + 6 UI/HUD slots (18 regs) + 46 full = 64 regs
         used_only, regs_only = resolve_dynamic_hook_registrations([feat], slots=LOADER_HOOK_SLOTS)
         self.assertEqual(
             used_only,
-            ["tdec_e_rel", "frame_dtor_e", "still_reserve", "file_prep", "file_write", "fe_be_handoff", "precap_submit"],
+            [
+                "tdec_e_rel", "frame_dtor_e", "still_reserve", "file_prep", "file_write",
+                "fe_be_handoff", "precap_submit",
+                "flag_pred_eval", "qual_menu_hide", "imenu_qual_lcd", "imenu_qual_evf",
+                "lv_hud_qual", "qual_pref_idx",
+            ],
         )
-        self.assertEqual(len(regs_only), 11)
+        self.assertEqual(len(regs_only), 18)
 
         used_combo, regs_combo = resolve_dynamic_hook_registrations(combo, slots=LOADER_HOOK_SLOTS)
-        self.assertEqual(len(regs_combo), 46 + 11)
+        self.assertEqual(len(regs_combo), 46 + 18)
         for sname in used_only:
             self.assertIn(sname, used_combo)
 
@@ -736,7 +988,7 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
                 self.assertEqual(img.read(hs.target_va, 4), struct.pack("<I", hs.orig_insn))
             else:
                 self.assertEqual(img.read(hs.target_va, 4), branch(hs.target_va, hs.orig_callee, link=hs.link))
-        self.assertEqual(len(checked_vas), 10)
+        self.assertEqual(len(checked_vas), 19)
         # C1.20 NEF preparation returns a byte count. Stock discards it and
         # dereferences the RAW descriptor again when assembling chunk 4.
         for va, insn in {
@@ -761,6 +1013,7 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
                     cc, "-O2", "-Wall", "-Wextra", "-Werror", "-DZ52_STILL_HOST_TEST",
                     f"-I{FW_DIR}", f"-I{RUNTIME_DIR}", f"-I{FEAT_DIR}",
                     str(RUNTIME_DIR / "z52_still.c"),
+                    str(RUNTIME_DIR / "z52_hud.c"),
                     str(FEAT_DIR / "raw_precapture.c"),
                     str(harness_c),
                     "-o", str(exe),
@@ -778,7 +1031,8 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             for src, allowed_prefixes in (
                 (RUNTIME_DIR / "z52_still.c", ("fw_",)),
-                (FEAT_DIR / "raw_precapture.c", ("z52_still_", "z52_feature_enabled")),
+                (RUNTIME_DIR / "z52_hud.c", ("fw_",)),
+                (FEAT_DIR / "raw_precapture.c", ("z52_still_", "z52_ui_", "z52_hud_", "z52_feature_enabled", "fw_prop_get_u32")),
             ):
                 with self.subTest(src=src.name):
                     obj = Path(td) / f"{src.stem}.o"

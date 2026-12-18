@@ -75,6 +75,8 @@ typedef struct z52_loader_ram {
     z52_loader_api_t   api;
     uint32_t           no_file_retries;  /* consecutive mounted-but-NO_FILE probes */
     uint32_t           read_err_retries; /* consecutive transient FS read errors */
+    uint32_t           load_in_progress; /* atomic re-entrancy guard for try_load() */
+    uint32_t           last_mounted;     /* previous mount state for hot-plug retry */
 } z52_loader_ram_t;
 
 #if defined(__aarch64__) || defined(__LP64__)

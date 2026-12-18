@@ -48,12 +48,12 @@ int z52_menu_register_dynamic(uint32_t target, const void *item) {
 __attribute__((used, aligned(4)))
 const volatile uint32_t z52_loader_id_const = Z52_LOADER_ID_VALUE;
 
-/* Probe timing (z52_gate_poll runs at ~140 Hz in LiveView) */
-#define Z52_LOADER_START_TICKS          70u   /* ~0.5 s after boot */
+/* Probe timing (z52_gate_poll runs at ~140 Hz in LiveView on 0x41013668 only) */
+#define Z52_LOADER_START_TICKS          210u  /* ~1.5 s after boot (let stock card-init & UI settle) */
 #define Z52_LOADER_RETRY_TICKS          70u   /* retry every ~0.5 s */
 #define Z52_LOADER_TIMEOUT_TICKS        4200u /* ~30 s timeout */
 #define Z52_LOADER_NO_FILE_MAX_RETRIES  10u   /* ~5 s grace after mount (VFS lag / dual-slot race) */
-#define Z52_LOADER_READ_ERR_MAX_RETRIES 3u    /* ~1.5 s grace for transient card-busy read errors */
+#define Z52_LOADER_READ_ERR_MAX_RETRIES 6u    /* ~3 s grace for transient card-busy read errors */
 
 static inline z52_loader_ram_t *loader_ram(void) {
     return (z52_loader_ram_t *)(uintptr_t)Z52_RAM_LOADER_VA;
@@ -333,9 +333,7 @@ static const char *loader_find_patch_path(void) {
     return NULL;
 }
 
-uint32_t z52_loader_try_load(void) {
-    z52_loader_ram_t *ram = loader_ram();
-    loader_init_ram_if_needed(ram);
+static uint32_t loader_try_load_locked(z52_loader_ram_t *ram) {
     if (ram->st.done != 0u) {
         return ram->st.last_status;
     }
@@ -496,22 +494,52 @@ uint32_t z52_loader_try_load(void) {
     return Z52_LOADER_ST_OK;
 }
 
+uint32_t z52_loader_try_load(void) {
+    z52_loader_ram_t *ram = loader_ram();
+    loader_init_ram_if_needed(ram);
+    if (ram->st.done != 0u) {
+        return ram->st.last_status;
+    }
+    if (__atomic_exchange_n(&ram->load_in_progress, 1u, __ATOMIC_ACQ_REL) != 0u) {
+        return ram->st.last_status;
+    }
+    uint32_t st = loader_try_load_locked(ram);
+    __atomic_store_n(&ram->load_in_progress, 0u, __ATOMIC_RELEASE);
+    return st;
+}
+
 void z52_loader_tick(void) {
     z52_loader_ram_t *ram = loader_ram();
     loader_init_ram_if_needed(ram);
     ram->st.probe_ticks++;
 
-    if (ram->st.done == 0u) {
-        uint32_t t = ram->st.probe_ticks;
-        if (t >= Z52_LOADER_START_TICKS && ((t - Z52_LOADER_START_TICKS) % Z52_LOADER_RETRY_TICKS) == 0u) {
-            if (z52_fs_is_mounted()) {
+    uint32_t t = ram->st.probe_ticks;
+    if (t >= Z52_LOADER_START_TICKS && ((t - Z52_LOADER_START_TICKS) % Z52_LOADER_RETRY_TICKS) == 0u) {
+        if (ram->st.done == 0u) {
+            int mounted = z52_fs_is_mounted();
+            ram->last_mounted = (uint32_t)(mounted != 0);
+            if (mounted) {
                 (void)z52_loader_try_load();
             }
-            if (ram->st.done == 0u && t >= Z52_LOADER_TIMEOUT_TICKS) {
-                if (ram->st.last_status == Z52_LOADER_ST_IDLE) {
-                    ram->st.last_status = Z52_LOADER_ST_NO_FILE;
-                }
+            if (ram->st.done == 0u &&
+                ram->st.last_status == Z52_LOADER_ST_IDLE &&
+                t >= Z52_LOADER_TIMEOUT_TICKS) {
+                ram->st.last_status = Z52_LOADER_ST_NO_FILE;
                 ram->st.done = 1u;
+            }
+        } else if (ram->st.loaded == 0u &&
+                   (ram->st.last_status == Z52_LOADER_ST_IDLE ||
+                    ram->st.last_status == Z52_LOADER_ST_NO_FILE ||
+                    ram->st.last_status == Z52_LOADER_ST_READ_ERR)) {
+            int mounted = z52_fs_is_mounted();
+            if (mounted == 0) {
+                ram->last_mounted = 0u;
+            } else if (ram->last_mounted == 0u) {
+                ram->last_mounted     = 1u;
+                ram->no_file_retries  = 0u;
+                ram->read_err_retries = 0u;
+                ram->st.done          = 0u;
+                (void)z52_loader_try_load();
             }
         }
     }
