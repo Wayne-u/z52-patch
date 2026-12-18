@@ -112,7 +112,7 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 
 `release-mode` 对应 GPIOF 矩阵 (0,4)，MCU 报告 `+0x10` 使 `0x0A03FB48CC` 出现 `ID_SW1_RELEASE_MODE=0x08000000`。旧 overlay 把它映射到 (1,4)，即报告 `+0x33` 的 `ss-center`；旧二进制可用 `ss-center` 发送释放模式键。无卡仿真下原厂与补丁按住该键都不弹出释放模式栏，UI 测试改用 f1 把释放模式绑定到 i 菜单（见下文速查）。
 
-以下为原版 TCG 环境的按键时长参考。主机负载会影响虚拟时间，完成条件以状态变化为准。
+以下为 TCG 环境的按键时长参考。主机负载会影响虚拟时间，完成条件以状态变化为准。
 
 | 操作类型 | `hold`（按下时长） | `delay`（释放间隔） | 备注 |
 | --- | ---: | ---: | --- |

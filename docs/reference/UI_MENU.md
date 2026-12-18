@@ -1,7 +1,5 @@
 # 原生菜单与动态文本
 
-[索引](../README.md) · [N-RAW 尺寸](SENSOR_VIDEO.md)
-
 ## 先选菜单接入方式
 
 普通选项通过 `MenuItemSpec` 注册，让同一菜单域的多个功能复用一个叶级子页。N-RAW 尺寸/帧率依赖原厂行、图标和 OK 状态转换，另有专用生成器。固件版本信息只借用现成控件，不新增可选行。`raw_precapture` 采用**零新增菜单**设计，直接联动原厂照片图像品质叶页 `0x02D`（`0x06000502`，在 C15/C30 下由原厂 Flag `0x1B` 锁定并保留原偏好显示）与 `d3`。
@@ -63,7 +61,7 @@ entry, refresh = image.u64(handler), image.u64(handler + 0x20)
 
 - 事件为四个 uint64，依次为事件码、处理函数、守卫函数、目标页。0x3F7 终止。自定义设定上下键要保留章节同步回调。
 - 叶页统一克隆 0x114 的 14 项事件表和视口（76, 58, 708, 480）。0x0BC 原视口为空且缺少实体 OK。验证右键 0x2B2、OK 0x2B7、触摸 0x2DA 都能选中并返回 0x6E3。
-- 照相机声音保留原厂隐藏行，克隆 0x39CD 追加快门音，静音时灰显。伪色重定位隐藏行 0x344E 至斑马纹下方，检查章节头和左侧徽章 0x4B1D。
+- 照相机声音保留原厂隐藏行，克隆 0x39CD 追加快门音，静音时灰显。自定义设定域可重定位隐藏行 0x344E（见下文），检查章节头和左侧徽章 0x4B1D。
 
 ### 行标志与事件地址
 
@@ -89,7 +87,7 @@ entry, refresh = image.u64(handler), image.u64(handler + 0x20)
 
 - 自定义设定 0x18A 的原厂行表为 0x4392F040，事件表为 0x43930010。入口按 item_id 查行，重定位后仍需验证分类反查。原厂 g 区相邻行如下。
   - `[83]` `0x3227` `View assist` (`色彩显示辅助`)
-  - `[84]` `0x32B8` `Zebra pattern` (`条纹图案`) ← **`False color` 插入此行正下方**
+  - `[84]` `0x32B8` `Zebra pattern` (`条纹图案`) ← 早期 `False color` 插在此行下方，现已移到视频拍摄菜单 `0x105`
   - `[85]` `0x32C4` `Limit zebra pattern tone range`
   - `[87]` `0x34B2` `Brightness information display` (`亮度信息显示`)
 
@@ -163,7 +161,7 @@ entry, refresh = image.u64(handler), image.u64(handler + 0x20)
 ### 自定义设定（`0x18A`）分类表与左侧徽章控件（`0x4B1D`）
 - `0x405240AC`（`get_category_for_cur_row`）用 `row[6]`（`item_id`）在 `.rodata` 的 90 项分类表 `0x429E400C`（步长 `20 B`：`{u32 id2, u32 item_id, u32 cat_1based, u32 badge_icon, u32 style}`）中反查章节归属。
 - 未知 `item_id` 会触发 `0x40523FA8` 回退到图标 `0`（沙漏 `⏳`）与字符串 `0`，导致顶部标题栏错乱。
-- **零 `.text` 补丁方案**：原厂第 `76` 行（`item_id = 0x344E`，原标签 `0x43D 'Disable'`）是 `0x429E400C` 中已注册为 `g` 类（`cat=7 -> g 视频`）但永久隐藏的占位行；将其重定位到 `after_stock_row=84`（`g12 条纹图案` 正下方），在 `z52_menu_custom_entry` 中取消隐藏 `0x344E`，并隐藏其左侧编号徽章控件 `0x4B1D`（`fw_widget_show(fw_row_value(w, 0x344E, 0x4B1D), 0)`），既保持原生 `g 视频` 顶栏又维持 `0x18A` 精确 92 行。
+- **零 `.text` 补丁方案**（早期伪色使用，现无功能占用，方法可复用）：原厂第 `76` 行（`item_id = 0x344E`，原标签 `0x43D 'Disable'`）是 `0x429E400C` 中已注册为 `g` 类（`cat=7 -> g 视频`）但永久隐藏的占位行；将其重定位到 `after_stock_row=84`（`g12 条纹图案` 正下方），在 `z52_menu_custom_entry` 中取消隐藏 `0x344E`，并隐藏其左侧编号徽章控件 `0x4B1D`（`fw_widget_show(fw_row_value(w, 0x344E, 0x4B1D), 0)`），既保持原生 `g 视频` 顶栏又维持 `0x18A` 精确 92 行。
 
 ### 原厂独立控件与列表行控件的动态文本绑定
 - 行内子控件 ID（`0x403B1BA8..0x403BF680`）：`0x4B19`（`FW_MENU_VALUE_WIDGET`）= 右列值 / 左侧分辨率帧频图标（`r[5]`）、`0x4B1A`（`FW_MENU_CHEVRON_WIDGET`）= 右侧 `>` 箭头、`0x4B1D`（`FW_MENU_BADGE_WIDGET`）= `0x18A` 左侧编号徽章。
@@ -268,7 +266,7 @@ LiveView HUD 的白色图标与 2px 黑色外描边分别由一对 `ct=0`（`fla
 - **HUD 图标槽与显隐机制**：
   - `N·LOG` 位于 HUD 槽 `0x23`（`0x4042A458 -> 0x4042EF14(0x23, 3, 2, 2681, 2682)`）。
   - `(ASSIST)` 位于 HUD 槽 `0x45`（`0x4042D658 -> 0x4042EF14(0x45, 1, 0, 2724, 2725)`），其显隐由 `0x0A03435E28`（状态槽 `0x15`）经 `fw_hud_set_slot_vis`（`0x4041B1DC`）与 `fw_hud_get_slot_vis`（`0x404197F4`）同步至 LCD（`0x40433C2C`）、EVF（`0x404347D8`）及 `0x404485A4/620/6E8`。
-- **Loader v2 规范槽（47/64 逻辑槽，91 物理挂点）**：
+- **使用的 Loader 槽**：
   - **Slot 43 (`png_asset_get`)**：共享 `0x4033626C` / `0x40336404`，按需将 `2681`/`2682` 替换为 `.rodata` 的 `S·LOG3` / `LOG3G10`，将 `2724`/`2725` 按优先级替换为 `(FC)` / `(LUT)`（并回写 `*idx_ptr = -1` 绕过 `0x402fa424` 解码缓存）。
   - **Slot 44 (`hud_assist_vis_set`)** & **Slot 63 (`hud_assist_slot45_commit` @ `0x40448F10`)**：按 **`伪色 (FC)` > `Video Log LUT (LUT)` > `原厂 g11 (ASSIST)`** 优先级控制槽 `0x45` 显隐与脏标志；两者均关闭时完全透传原厂 `g11` 行为。
 

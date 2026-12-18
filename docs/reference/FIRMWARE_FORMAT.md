@@ -1,7 +1,5 @@
 # C1.20 包格式与地址参考
 
-[索引](../README.md) · [状态分区](../ARCHITECTURE.md) · [原生菜单](UI_MENU.md)
-
 ## 包与校验
 
 以 `firmware/z52_c120/package.json` 和 `z52patch/package.py` 为准。以下文件切片右端不含。
@@ -113,9 +111,9 @@
 
 ### 启动挂点与动态加载
 
-- 早期重置 `0x40D6C3A0`，启动回调 `0x40E86A04 → 0x40C8F574`，稳态周期 `0x41013668 → 0x40F11720`。原版在取景时观察到约 140 Hz，轮询次数不能直接当帧数。
+- 早期重置 `0x40D6C3A0`，启动回调 `0x40E86A04 → 0x40C8F574`，稳态周期 `0x41013668 → 0x40F11720`。取景时约 140 Hz，轮询次数不能直接当帧数。
 - **`WL52` v2 文件头（64 B）**：小端 `<4sIIIIIQIIIII12s`，依次为 `magic("WL52")`、`abi_version(2)`、`loader_id`（必须非零且与常驻 Loader 精确相等）、`flags`、`load_va(0x40900000)`、`entry_va`、64 位 `data_va(0x0A16580000)`、`code_size`、`data_size`、`bss_size`、`crc32`、`feature_mask`（`+0x30`）、12 B `build_tag`。IEEE CRC32 覆盖补齐后的 `code || data`。
-- **v2 严格配对与加载**：Loader v2（`schema_version=2`、`abi_version=2`）与旧版 v1 严格互拒，所有 v1 兼容分支已从构建器与工具中移除；配套 `loader_manifest.json` 记录 `pre_backfill_sha256`、38 个稀疏逻辑槽与 73 处物理点映射、`slot_valid_mask`、`before_only_mask` 及导出符号表。Loader 经 RW 别名读文件，校验后将代码前移 64 B，清理数据缓存并通知各核失效指令缓存；若 RX 与 RW 首指令仍不一致，等待 NOR 到 DRAM 的映射完成再试。内存分区和调度见[架构说明](../ARCHITECTURE.md)。
+- **配对与加载**：配套 `loader_manifest.json`（`schema_version=2`、`abi_version=2`）记录 `pre_backfill_sha256`、逻辑槽与物理调用点映射、`slot_valid_mask`、`before_only_mask` 及导出符号表。Loader 经 RW 别名读文件，校验后将代码前移 64 B，清理数据缓存并通知各核失效指令缓存；若 RX 与 RW 首指令仍不一致，等待 NOR 到 DRAM 的映射完成再试。内存分区和调度见[架构说明](../ARCHITECTURE.md)。
 
 ## QEMU 合成 SNOR
 

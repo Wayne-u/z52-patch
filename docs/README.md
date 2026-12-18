@@ -1,41 +1,46 @@
-# Z5 II C1.20 文档索引
+# 文档索引
 
-[项目首页与构建](../README.md) · [功能清单与路线图](FEATURE_STATUS.md) · [代理开发规范](../AGENTS.md)
+| 文档 | 内容 |
+| --- | --- |
+| [项目首页](../README.md) | 简介、快速开始、构建、SD 卡布局、回退、机身菜单速查、LUT 与快门音制备 |
+| [开发规范](../AGENTS.md) | 常驻 Loader 边界、依赖方向、纯只读检查、实机与仿真边界 |
+| [功能清单](FEATURE_STATUS.md) | 各模块在宿主、QEMU、实机的状态，待开发方向，硬件边界，资源预算 |
+| [架构](ARCHITECTURE.md) | 三层代码、模块入口、构建流程、Loader v2 槽模型与跳板、状态 RAM、SNOR 持久化、功能联动 |
+| [测试指南](TESTING.md) | selftest、QEMU 启动与注入、`z52_ctl`、按键与菜单坐标、RAM 轮询、QMP/GDB 规范、ROM 调用点复核 |
+| [故障根因](PITFALLS.md) | 按现象排查，按子系统分组的根因条目（`P-XXX-NN`） |
+| [变更记录](CHANGELOG.md) | 各版本的提交、`loader_id` 和结论，含 v1 时代 |
 
-## 1. 总览与路线图
+**参考专题**（原厂逆向结果）
 
-| 文档 | 内容 | 核对依据 |
-| --- | --- | --- |
-| [项目首页与构建](../README.md) | 仓库目录、快速开始、静态与 Loader v2 构建、SD 卡布局、机身菜单速查与资源制备 | `patch.py`、`features/__init__.py`、`tools/cube2zlut.py` |
-| [功能清单与路线图](FEATURE_STATUS.md) | **单一事实源**：已实现 / 开发中 / 待开发 / 硬件边界总表、Host/QEMU/实机三端矩阵与全仓库资源预算 | `features/__init__.py`、`firmware/z52_c120/loader_slots.py` |
-| [代理开发规范](../AGENTS.md) | 交接红线、Loader 功能边界、依赖方向、Pure-RO 检查、实现与实机/仿真边界 | 全仓库开发约束 |
+| 文档 | 内容 |
+| --- | --- |
+| [包格式与地址](reference/FIRMWARE_FORMAT.md) | 原厂包与 5 个成员、代码洞与冷启动拷贝、MMU 与 WB/NC 别名、调试地址、`WL52` 头、QEMU 合成 SNOR 与硬件差异 |
+| [原生菜单与 HUD](reference/UI_MENU.md) | 菜单声明与事件表、页号、动态文本槽、版本页、N-RAW 行表、视口与字库、LiveView HUD 与 PNG 图标 |
+| [ISP 与色彩](reference/ISP_COLOR.md) | `.ZLUT` 格式、`MIPU_LV` 照片预览、Multi-Log 曲线与 ΔE00 校准、DISP Mode-0/1、伪色与 JPEG 插值 |
+| [传感器与视频](reference/SENSOR_VIDEO.md) | 菜单到传感器的切换阶段、预览与 NEV、MP4 代理、Area 与几何表、帧率码率与内存池、Z6 III 移植边界 |
+| [静照与 RAW 预拍](reference/STILL_CAPTURE.md) | 交互与文件结果、IMB 内存池与带宽、前后端交接、文件预约、HE 长度、写入与回收、实现要点 |
 
-## 2. 架构与测试排障
+[archive/raw_precapture/](archive/raw_precapture/D0.md) 是 RAW 预拍实现前的离线研究原文（R1–R5、D0），已冻结，结论以静照专题为准。
 
-| 文档 | 内容 | 核对依据 |
-| --- | --- | --- |
-| [架构、Loader v2 与状态分配](ARCHITECTURE.md) | 三层架构、9 个模块入口、静态/动态 v2 构建流程、73→38 稀疏逻辑槽与 4 种挂点原语（含 `b_cond_skip`）、64 KiB 状态 RAM 与双字 SNOR | `firmware/z52_c120/loader_slots.py`、`runtime/z52_ram.h`、`z52patch/wl_patch.py` |
-| [测试与排障](TESTING.md) | **唯一构建数字记录**：当前 v2 核验记录、QEMU 快速验证/菜单坐标与 QMP-GDB 自动化、ROM 调用点复核、27 条故障根因与历史归档回归 | 同版 manifest、`tools/selftest.py`、`tools/z52_ctl.py` |
+## 信息写在哪里
 
-## 3. 子系统深度参考
+每类信息只在一处维护，其他地方用链接引用。
 
-| 文档 | 内容 | 核对依据 |
-| --- | --- | --- |
-| [底层格式、代码洞、MMU 与 QEMU 适配](reference/FIRMWARE_FORMAT.md) | 原厂包与 5 成员、代码洞与冷启动拷贝、MMU 页表与 WB/NC 别名、RTOS/外设调试地址、`WL52` v2 头、合成 SNOR 与 QEMU 硬件差异 | `firmware/z52_c120/package.json`、`symbols.py`、`runtime/z52_mem.h` |
-| [原生菜单与动态文本](reference/UI_MENU.md) | 普通菜单声明与事件表、页号定位、动态文本槽、固件版本页（`0x2ED`）、N-RAW 原生行表、视口/字库/绑定排障 | `firmware/z52_c120/menu_catalog.py`、`z52patch/menu_gen.py`、`runtime/z52_menu_kit.c` |
-| [ISP、DISP 与色彩管线](reference/ISP_COLOR.md) | `.ZLUT v1/v2/v3`、`MIPU_LV` 照片预览拟合、Multi-Log 录制曲线与 ΔE00 实机校准、DISP View Assist Mode-0/1、伪色 NEON 与 JPEG 四面体插值 | `runtime/z52_isp_mipu.c`、`z52_disp_va.c`、`z52_lv_pipe.c`、`z52_lut_io.c` |
-| [IMX410 传感器、N-RAW 与 OpenGate](reference/SENSOR_VIDEO.md) | 菜单到传感器切换阶段、预览/NEV/兼容保存、MP4 代理限制与验收、Area/前端块/跳转表、帧率/码率/内存池与 Z6 III 移植边界 | `firmware/z52_c120/z52_og_addrs.h`、原厂 MAIN |
+| 信息 | 位置 |
+| --- | --- |
+| 功能完成度、三端验证状态、待开发方向 | FEATURE_STATUS |
+| `loader_id`、槽数、RAM 余量等随构建变化的数字 | CHANGELOG「当前版本」和 FEATURE_STATUS「资源预算」，其他文档写“以同版 manifest 为准” |
+| 某个版本做了什么 | CHANGELOG，每版一行 |
+| 故障现象、根因、修法 | PITFALLS，新条目按子系统追加 ID，已有 ID 不改 |
+| 测试步骤与工具用法 | TESTING |
+| 原厂地址、结构、调用关系 | reference/ 下对应专题 |
+| 开发约束与红线 | AGENTS.md，其他文档不重复 |
 
-## 4. 专项设计与研究档案
+## 维护约定
 
-| 文档 | 内容 | 核对依据 |
-| --- | --- | --- |
-| [RAW 预拍与 Loader v2 架构设计](reference/STILL_CAPTURE.md) | 原生画质联动交互、前后端/预拍环/HE 长度/描述符/生命周期证据、静照 P1–P6 槽与 `b_cond_skip` 设计论证、旧版卡死与修复复测 | `runtime/z52_still.{h,c}`、`features/photo/raw_precapture/`、Loader v2（按同版 manifest 配对） |
-| [RAW 预拍验收计划与实机交接](reference/STILL_CAPTURE.md) | 里程碑总览（B0→Q1+E2E 已完成，余 O1/T1/P1）、T1 六格实机取样矩阵、UI-1..UI-6 验收、三层对账、停止条件与回退流程 | [当前核验记录](CHANGELOG.md) |
-| [RAW 预拍离线研究档案](archive/raw_precapture/D0.md) | 历史离线逆向与静照闭环原始档案：[D0 架构决策](archive/raw_precapture/D0.md) · [D0 静态闭环](archive/raw_precapture/D0_STATIC_CLOSURE.md) · [R1](archive/raw_precapture/R1.md) · [R2](archive/raw_precapture/R2.md) · [R3](archive/raw_precapture/R3.md) · [R4](archive/raw_precapture/R4.md) · [R5](archive/raw_precapture/R5.md) | `tools/research/` 只读复核脚本 |
-
-## 阅读与维护约定
-
-- **新手路径**：先看[项目首页](../README.md#从哪里读起)与[功能清单](FEATURE_STATUS.md)，再读[从构建命令到相机启动](ARCHITECTURE.md#从构建命令到相机启动)。排查机身问题先查[按现象排查](PITFALLS.md#按现象排查)。
-- **单一数据源**：具体构建的 ID、体积与测试数字只在[测试与排障](TESTING.md)维护；功能完成度与待开发路线只在[功能清单](FEATURE_STATUS.md)汇总；专题页记录稳定结构、地址与推导依据。
-- **验证边界**：ROM 存在表项不代表机身支持该模式，QEMU 取景与菜单结果不能替代实机持续录制、真 RAW 解码、物理写卡带宽或散热确认。
+- 修改代码后同步更新受影响的文档：状态变化改 FEATURE_STATUS，新问题写 PITFALLS，发布版本写 CHANGELOG。
+- 已解决问题的多轮尝试不写流水账，在 PITFALLS 中写最终根因，失败的方案各写一句。
+- 不写外部通识（SD 速度等级、色彩学基础、厂商手册复述等），只写本项目的参数和结论。
+- 大段代码放进 `tools/`，文档只写用法。
+- 宿主、QEMU、实机结果分开写。ROM 中存在表项不代表机身支持，QEMU 结果不能替代实机录制、真实 RAW 解码、写卡带宽和散热。
+- 提交前运行 `python3 tools/check_docs.py`（`selftest.py` 已包含），检查死链、锚点，以及 FEATURE_STATUS 与 `build/loader/loader_manifest.json` 是否一致。

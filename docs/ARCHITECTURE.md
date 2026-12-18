@@ -1,6 +1,6 @@
 # 模块、挂点与状态分配
 
-本页描述稳定结构。具体槽数、RAM 占用和 `loader_id` 以同版 manifest 为准，汇总在[功能清单](FEATURE_STATUS.md#五全仓库资源预算总览)。
+本页描述稳定结构。具体槽数、RAM 占用和 `loader_id` 以同版 manifest 为准，汇总在[功能清单](FEATURE_STATUS.md#四资源预算)。
 
 ## 三层代码怎样配合
 

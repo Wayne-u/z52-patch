@@ -1,5 +1,8 @@
 # D0 离线静态闭环与 Loader v2 静照挂点审计（Z5 II C1.20）
 
+> [!NOTE]
+> 历史档案，写于 RAW 预拍实现之前，不再维护。结论以[静照管线与 RAW 预拍](../../reference/STILL_CAPTURE.md)为准，文中“待验证”“待实机”等状态均已过时。
+
 > **文档状态**：离线静态闭环与挂点指令审计，2026-12-18。闭合 [D0](D0.md) §4 第一栏遗留的三项离线静态项，并对 Loader v2 与 `raw_precapture`（F1–F3）所需的全部 P1–P6 候选挂点及固件辅助函数完成逐字反汇编与寄存器/ABI 审计。**严格只读分析，未改动原厂 MAIN、构建器、Loader、ABI、槽表或业务代码。**
 >
 > 复现脚本：[d0_static_closure.py](file:///home/wayne/Z52_CUSTOM_FIRMWARE/tools/research/d0_static_closure.py) · 关联文档：[D0](D0.md) · [R3](R3.md) · [R4](R4.md) · [R5](R5.md)

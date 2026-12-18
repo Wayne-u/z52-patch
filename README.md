@@ -1,13 +1,13 @@
 # Nikon Z5 II C1.20 自制固件工具链
 
-为 Nikon Z5 II C1.20 构建 AArch64 补丁，支持**一体化静态固件**和**常驻 Loader v2（ABI v2）加 SD 卡动态补丁**两种模式。提供原生菜单扩展、Multi-Log 录制曲线、8 槽拍照与视频 LUT（`.ZLUT v1/v2/v3`）、实时取景伪色、自定义电子快门音，以及实验性 N-RAW OpenGate 与零重压缩 C15/C30 RAW 预拍。
+为 Nikon Z5 II C1.20 构建 AArch64 补丁，支持**一体化静态固件**和**常驻 Loader v2（ABI v2）加 SD 卡动态补丁**两种模式。提供原生菜单扩展、Multi-Log 录制曲线、8 槽拍照与视频 LUT（`.ZLUT v1/v2/v3`）、实时取景伪色、自定义电子快门音、N-RAW OpenGate 与零重压缩 C15/C30 RAW 预拍。
 
 > [!WARNING]
-> **仅供研究。** 默认固件包保留 `.DO_NOT_FLASH` 后缀。`.bi` 为 EXPEED 7 MAIN 镜像，可直接用于无头/交互 QEMU 验证。打包校验通过仅表示文件结构与预期一致，不构成刷机安全保证。**当前主干已升级至 Loader v2（`abi_version=2`，`loader_id=0xf8804223`），与旧版 v1 及旧 ID 互拒，部署动态模式须重刷匹配的 `eg2270_loader.bi` 并同步替换 `SD:/Z52/WL.PATCH`。**
+> **仅供研究。** 默认固件包保留 `.DO_NOT_FLASH` 后缀。`.bi` 为 EXPEED 7 MAIN 镜像，可直接用于 QEMU。打包校验通过只说明文件结构与预期一致，不保证刷机安全。动态模式要求机身 Loader 与 `WL.PATCH` 的 `loader_id` 一致，Loader 的 ABI 或槽表变化后需要重刷匹配的 `eg2270_loader.bi`。
 
-[功能清单与路线图](docs/FEATURE_STATUS.md) · [文档索引](docs/README.md) · [架构说明](docs/ARCHITECTURE.md) · [测试与排障](docs/TESTING.md) · [开发规范](AGENTS.md)
+[功能清单](docs/FEATURE_STATUS.md) · [文档索引](docs/README.md) · [开发规范](AGENTS.md)
 
-## 从哪里读起
+## 仓库结构
 
 仓库分为电脑端与相机端两部分。电脑端 Python 解析只读原厂镜像、解析功能依赖、生成 C 代码与跳板并打包校验；相机端纯只读 AArch64 代码（`data=0 B, bss=0 B`）负责启动门控、菜单交互、硬件驱动与原厂调用点回调。
 
@@ -16,8 +16,8 @@ Z52_CUSTOM_FIRMWARE/
 ├── patch.py                       构建入口：静态固件、Loader v2、动态 WL.PATCH
 ├── firmware/z52_c120/             第一层：Z5 II C1.20 目标数据（纯目标常量/地址）
 │   ├── package.json               原包指纹、5 成员列表与段偏移
-│   ├── symbols.py / fw_api.h      Python 与 C 共用的原厂函数、数据与 73 处挂点
-│   ├── loader_slots.py            Loader v2 规范表（73 物理点 → 38 稀疏逻辑槽）
+│   ├── symbols.py / fw_api.h      Python 与 C 共用的原厂函数、数据与挂点
+│   ├── loader_slots.py            Loader v2 稀疏逻辑槽表
 │   ├── menu_catalog.py            原厂菜单页、行模板、事件回调与子页配置
 │   ├── z52_og_addrs.h / .py       N-RAW 计划、几何与码率表地址
 │   └── z52_*_addrs.h              MMU、DISP、MIPU_LV 与静照（z52_still_addrs.h）布局
@@ -42,13 +42,11 @@ Z52_CUSTOM_FIRMWARE/
 ├── tests/                         宿主单测、Unicorn 切片与 C 故障注入回归
 ├── tools/                         selftest、z52_ctl、色卡/色彩评估、音频与 ZLUT 工具
 ├── qemu/                          仿真器补丁、合成 SNOR、NAND 初始化与启动脚本
-├── docs/                          分类技术文档、功能清单（FEATURE_STATUS.md）与研究档案
+├── docs/                          文档，入口见 docs/README.md
 └── build/                         本地生成的镜像、补丁、manifest 与中间文件
 ```
 
-- **第一次新增或修改功能**：从[伪色声明](features/display/false_color/feature.py) → [回调](features/display/false_color/false_color.c) → [取景驱动](runtime/z52_lv_pipe.c)读起，再看[架构与状态分配](docs/ARCHITECTURE.md)。
-- **查看全部功能进度与待开发规划**：直接看[功能清单与路线图](docs/FEATURE_STATUS.md)。
-- **排查取景、菜单或预拍问题**：先按[现象排查](docs/PITFALLS.md#按现象排查)，再对照[IMX410 与 N-RAW](docs/reference/SENSOR_VIDEO.md)或[RAW 预拍设计](docs/reference/STILL_CAPTURE.md)。
+新增或修改功能前先读[开发规范](AGENTS.md)和[架构说明](docs/ARCHITECTURE.md)，可以从[伪色声明](features/display/false_color/feature.py) → [回调](features/display/false_color/false_color.c) → [取景驱动](runtime/z52_lv_pipe.c)这条最短的链路读起。遇到问题先查[按现象排查](docs/PITFALLS.md#按现象排查)。
 
 ## 快速开始
 
@@ -85,7 +83,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
 python3 patch.py --preset full --out-dir build/full
 ```
 
-**2. Loader v2 + 动态补丁**（构建前强制执行 H1 `verify_loader_manifest()`，先在临时目录验证再原子写入 `WL.PATCH`）：
+**2. Loader v2 + 动态补丁**（构建前校验 loader manifest，验证通过后才写出 `WL.PATCH`）：
 
 ```bash
 python3 patch.py --build-loader --out-dir build/loader
@@ -93,7 +91,7 @@ python3 patch.py --build-patch --preset full \
   --loader-manifest build/loader/loader_manifest.json --out-dir build/sd_card
 ```
 
-- **强配对与安全透传**：Loader v2（`abi_version=2`，`loader_id=0xf8804223`）严格拒收 ABI v1、零 ID、错 ID 或坏 CRC 补丁，并在无卡、缺文件、校验失败或存在 `Z52/WL.SKIP`（兼容 FAT32 8.3 短名 `WL~1.SKI` / `WL.SKI`、`WL~1.PAT` / `WL.PAT`）时完全透传原厂行为。
+- **配对与透传**：Loader 拒收 `loader_id` 不符或 CRC 错误的补丁。无卡、缺文件、校验失败或存在 `Z52/WL.SKIP` 时完全透传原厂行为。FAT32 卡上的 8.3 短名 `WL~1.PAT` / `WL.PAT`、`WL~1.SKI` / `WL.SKI` 同样识别。
 - **保留历史 manifest**：切勿覆盖已刷入机身版本的 `loader_manifest.json`，构建器只能校验指定清单，无法直接读取机身。
 
 ### SD 卡目录结构
@@ -107,23 +105,30 @@ Z52/
     └── VIDEO/LUT02.ZLUT    视频监看 LUT 槽 2–8（支持 .ZLUT v1/v2/v3，槽 2 回退 LOG_LUT.ZLUT）
 ```
 
+### 回退与停用
+
+1. 等写卡指示灯熄灭后正常关机，写入期间不要拔卡或断电。
+2. 在 SD 卡放入 `Z52/WL.SKIP`（或短名 `WL~1.SKI`）后开机，固件版本页显示 `Loader v2 (WL.SKIP)` 即表示已停用全部动态功能并透传原厂。也可以换成同 `loader_id`、不含某个模块的 `WL.PATCH`。
+3. 停用前若使用过 6K 或 OpenGate N-RAW，建议先切回普通 FX 4K 16:9 再关机，见[视频开机规则](docs/reference/SENSOR_VIDEO.md#视频开机窗口刷新和-mp4-代理)。
+4. 退回旧版常驻 Loader 或原厂固件需要重刷对应的包，只替换 `WL.PATCH` 不够。
+
 ## 机身菜单速查
 
 | 机身路径 | 选项与行为 |
 | --- | --- |
 | 照片拍摄 → `Photo 3D LUT` | `OFF` 或槽 `1–8`；槽 `1–3` 内置 `Cine Teal`、`Kodak Warm`、`B&W High`（外部文件可覆盖） |
-| 照片拍摄 → 图像品质 + 释放模式 `C15`/`C30` + `d3` | 启用 `raw_precapture` 模块时**无新增菜单**，直接联动原厂画质偏好（`RAW+JPEG` / `RAW` / `JPEG`）与 `d3` 预拍时长 |
-| 视频录制 → `Log settings` | `N-Log`、`S-Log3`、`Log3G10`（已含 Z5 II 实机 40 色 ΔE00 校准 `M1`） |
-| 视频录制 → `Video Log LUT` | `OFF`、槽 `1` 内置 `Rec.709`（自动联动 `g14`）或 SD 槽 `2–8`（支持 Log Mode-1 与 SDR Mode-0） |
+| 照片拍摄 → 图像品质 + 释放模式 `C15`/`C30` + `d3` | 无新增菜单。C15/C30 下图像品质可选 `RAW+NORMAL` / `RAW` / `NORMAL`，d3 设置预拍时长 |
+| 视频拍摄 → `Log settings` | `N-Log`、`S-Log3`、`Log3G10` |
+| 视频拍摄 → `Video Log LUT` | `OFF`、槽 `1` 内置 `Rec.709` 或 SD 槽 `2–8`，Log 与 SDR 模式都可用；开启伪色时暂停 |
+| 视频拍摄 → `False color` | `OFF`、`ARRI IRE`、`SmallHD IRE` |
 | 视频文件类型 → `N-RAW` → 画面尺寸/帧频 | FX `6K`/`4K` 的 `3:2` 与 `16:9`（`30p`/`25p`/`24p`） |
-| 视频录制 → `Video quality (N-RAW)` | `Normal`、`Basic`、`Low`、`Fine`，估算见[N-RAW 写入量](docs/reference/SENSOR_VIDEO.md#n-raw-四档写入量估算) |
-| 自定义设定 → `g 视频` → 条纹图案下方 | `False color`：`OFF`、`ARRI IRE`、`SmallHD IRE` |
+| 视频拍摄 → `Video quality (N-RAW)` | `Normal`、`Basic`、`Low`、`Fine`，估算见[N-RAW 写入量](docs/reference/SENSOR_VIDEO.md#n-raw-四档写入量估算) |
 | 设定 → 照相机声音 | `Shutter sound`：`Stock`、`Leica M`、`Mech DSLR`、`Film Click`（静音模式时自动灰显） |
 | 设定 → 固件版本 | 底部第 4 行显示 `WL`（`Loader v2 + Patch OK (<T>T/<H>H)` 等状态）或 `CF`（静态构建） |
 
 ## 准备 LUT 与快门音
 
-照片槽 `1–8` 使用 `17³` `.ZLUT v2`；视频槽 `2–8` 推荐使用 `--v3` 生成 `.ZLUT v3`（电脑端直接基于原始 33³/65³ `.cube` 做 CIEDE2000 预拟合，嵌入 448 B LCD+EVF 硬件包实现机内零延迟加载，并 100% 向后兼容 v1/v2）。以 SD 根目录作为 `-o` 参数，工具会自动创建对应子目录：
+照片槽 `1–8` 使用 `17³` `.ZLUT v2`；视频槽 `2–8` 推荐使用 `--v3` 生成 `.ZLUT v3`（电脑端预拟合，机内无需再算，兼容 v1/v2）。以 SD 根目录作为 `-o` 参数，工具会自动创建对应子目录：
 
 ```bash
 # 照片 3D LUT（槽 1–8）
