@@ -50,6 +50,9 @@ __attribute__((noinline)) void z52_menu_apply_font_slot(uint32_t slot) {
     const volatile uint64_t *from = (const volatile uint64_t *)(uintptr_t)(cache + 4u * 16u);
     uint64_t lo = from[0];
     uint64_t hi = from[1];
+    if (lo == 0ULL && hi == 0ULL) {
+        return;
+    }
     lo = (lo & ~0xFFFFFFull) | (uint64_t)face | ((uint64_t)size << 8) | ((uint64_t)horiz << 16);
     to[0] = lo;
     to[1] = hi;
@@ -171,7 +174,12 @@ static void bind_target_rows(void *window, uint32_t target) {
         }
         void *row_w = fw_widget_find(desc->parent_item_id, (uint8_t *)window + 0x18);
         if (row_w) {
+            fw_text_bind(row_w, 0u);
+            fw_text_bind(row_w, desc->label_slot);
             fw_row_enable(row_w, 0u);
+        }
+        if (desc->on_parent_refresh) {
+            desc->on_parent_refresh(window);
         }
     }
 }
@@ -193,6 +201,7 @@ static uint64_t z52_menu_parent_entry(
             }
         }
     }
+    bind_target_rows(window, target);
     return ret;
 }
 

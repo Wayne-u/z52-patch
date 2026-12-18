@@ -1,7 +1,9 @@
 #include "z52_log_lut.h"
 #include "z52_log_lut_tables.h"
+#include "z52_lut_hud_icons.h"
 #include "z52_disp_va.h"
 #include "z52_gate.h"
+#include "z52_hud_addrs.h"
 #include "z52_osd.h"
 #include "z52_persist.h"
 
@@ -314,6 +316,9 @@ void z52_log_lut_tick(void) {
         }
         st->menu_paused = fc_active;
         st->osd_painted = 0u;
+        uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
+        uint32_t show_fc = (fc_active != 0u && (shoot_mode == 1u || st->force_preview != 0u)) ? 1u : 0u;
+        z52_disp_va_set_lut_hud_state(show_fc ? Z52_LUT_HUD_SHOW_FC : Z52_LUT_HUD_STOCK);
         return;
     }
 
@@ -327,6 +332,7 @@ void z52_log_lut_tick(void) {
         !(target == Z52_LOG_LUT_HW_VA_M1_SLOT1 && curve_changed)) {
         st->menu_paused = 0u;
         st->osd_painted = 1u;
+        z52_disp_va_set_lut_hud_state(Z52_LUT_HUD_SHOW_LUT);
         return;
     }
 
@@ -340,6 +346,7 @@ void z52_log_lut_tick(void) {
         const z52_va_bundle_t *fit = log_lut_ensure_fitted(st, mode);
         if (!fit) {
             log_lut_hw_va_teardown(st);
+            z52_disp_va_set_lut_hud_state(Z52_LUT_HUD_STOCK);
             return;
         }
         /* Slots 2..8: apply fitted .ZLUT to BOTH Mode-1 (overrides stock View Assist when g14=ON)
@@ -355,6 +362,7 @@ void z52_log_lut_tick(void) {
     st->menu_paused = 0u;
     st->osd_painted = 1u;
     st->active_disp = 1u;
+    z52_disp_va_set_lut_hud_state(Z52_LUT_HUD_SHOW_LUT);
 }
 
 /* ---- Native Video Recording Menu callbacks (registered via MenuItemSpec) ---- */
@@ -424,4 +432,84 @@ const char *z52_log_lut_menu_short_label(uint32_t idx) {
         return (const char *)(uintptr_t)&st->slot_shorts[idx - 1u][0];
     }
     return "OFF";
+}
+
+/* ---- LiveView HUD (ASSIST) -> (LUT) Icon & Visibility Hooks (Slots 43, 44, 63) ---- */
+
+void z52_log_lut_png_asset_after(uint64_t *regs) {
+    (void)regs;
+    int32_t  idx    = -1;
+    uint64_t idx_va = 0ULL;
+    uint64_t out_va = 0ULL;
+    z52_disp_va_png_get_captured(&idx, &idx_va, &out_va);
+    if (!out_va || (idx != (int32_t)FW_ICON_ASSIST_SOLID && idx != (int32_t)FW_ICON_ASSIST_OUTLINE)) {
+        return;
+    }
+    /* Bypass Nikon's decoded-PNG cache for (ASSIST)/(LUT)/(FC) so toggling badges
+     * always renders the live icon immediately. */
+    if (idx_va) {
+        *(volatile int32_t *)(uintptr_t)idx_va = -1;
+    }
+    uint32_t hud_st = z52_disp_va_get_lut_hud_state();
+    if (hud_st == Z52_LUT_HUD_STOCK) {
+        return;
+    }
+    const uint8_t *png = NULL;
+    uint32_t       sz  = 0u;
+    if (hud_st == Z52_LUT_HUD_SHOW_FC) {
+        if (idx == (int32_t)FW_ICON_ASSIST_SOLID) {
+            png = k_z52_png_fc_solid;
+            sz  = (uint32_t)sizeof(k_z52_png_fc_solid);
+        } else {
+            png = k_z52_png_fc_outline;
+            sz  = (uint32_t)sizeof(k_z52_png_fc_outline);
+        }
+    } else if (hud_st == Z52_LUT_HUD_SHOW_LUT) {
+        if (idx == (int32_t)FW_ICON_ASSIST_SOLID) {
+            png = k_z52_png_lut_solid;
+            sz  = (uint32_t)sizeof(k_z52_png_lut_solid);
+        } else {
+            png = k_z52_png_lut_outline;
+            sz  = (uint32_t)sizeof(k_z52_png_lut_outline);
+        }
+    }
+    if (png && sz) {
+        *(volatile uint16_t *)(uintptr_t)(out_va + 0x00u) = FW_PNG_ASSET_FLAGS_GRAY8;
+        *(volatile uint32_t *)(uintptr_t)(out_va + 0x04u) = sz;
+        *(volatile uint64_t *)(uintptr_t)(out_va + 0x10u) = (uint64_t)(uintptr_t)png;
+    }
+}
+
+void z52_log_lut_assist_vis_set_before(uint64_t *regs) {
+    if (!regs) {
+        return;
+    }
+    uint32_t hud_st = z52_disp_va_get_lut_hud_state();
+    if (hud_st == Z52_LUT_HUD_STOCK) {
+        return;
+    }
+    regs[1] = 1ULL;
+    if ((uint32_t)regs[0] == FW_HUD_SLOT_VIEW_ASSIST_STATE) {
+        *(volatile uint8_t *)(uintptr_t)FW_HUD_STATE_ASSIST_VIS_VA = 1u;
+    }
+}
+
+/* Slot 63 @ 0x40448F10 (inside 0x40448D84, right after E0/E1.visible and right before
+ * 0x40448F14..50 propagates dirty=1 -> slot 0x45 dirty -> 0x4042D658 -> 0x4042EF14). */
+void z52_log_lut_slot45_commit_before(uint64_t *regs) {
+    (void)regs;
+    uint32_t hud_st  = z52_disp_va_get_lut_hud_state();
+    uint32_t changed = z52_disp_va_consume_lut_hud_dirty();
+    if (hud_st == Z52_LUT_HUD_SHOW_LUT || hud_st == Z52_LUT_HUD_SHOW_FC) {
+        if (changed != 0u || *(volatile uint8_t *)(uintptr_t)(FW_HUD_SLOT_45_E1_VA + 1u) == 0u) {
+            *(volatile uint16_t *)(uintptr_t)FW_HUD_SLOT_45_E0_VA = 0x0101u;
+            *(volatile uint16_t *)(uintptr_t)FW_HUD_SLOT_45_E1_VA = 0x0101u;
+        }
+        z52_disp_va_set_lut_hud_forced(1u);
+    } else if (z52_disp_va_get_lut_hud_forced() != 0u || changed != 0u) {
+        z52_disp_va_set_lut_hud_forced(0u);
+        *(volatile uint8_t *)(uintptr_t)FW_HUD_PREV_G11_VA   = 0xFFu;
+        *(volatile uint8_t *)(uintptr_t)FW_HUD_SLOT_45_E0_VA = 1u;
+        *(volatile uint8_t *)(uintptr_t)FW_HUD_SLOT_45_E1_VA = 1u;
+    }
 }

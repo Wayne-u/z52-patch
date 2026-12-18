@@ -33,16 +33,16 @@ STOCK_MAIN_BI = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
 class TestLoaderBoundary(unittest.TestCase):
     """Section 6A: Frozen Loader v2 boundary, ABI v2, 44 sparse logical / 82 physical sites, and FAT32 fallback."""
 
-    def test_canonical_v2_44_logical_82_physical_slots_and_semantics(self) -> None:
+    def test_canonical_v2_47_logical_91_physical_slots_and_semantics(self) -> None:
         self.assertEqual(LOADER_ABI_VERSION, 2)
         self.assertEqual(LOADER_MAX_SLOTS, 64)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 44)
-        self.assertEqual(len(LOADER_CALL_SITES), 82)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 47)
+        self.assertEqual(len(LOADER_CALL_SITES), 91)
 
         ids = [s.id for s in LOADER_HOOK_SLOTS]
         self.assertEqual(ids, sorted(ids))
-        self.assertEqual(len(set(ids)), 44)
-        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 44)
+        self.assertEqual(len(set(ids)), 47)
+        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 47)
 
         # Slot 19 must call stock og_plan_type_mov directly (no resident 6K fallback)
         slot19 = LOADER_SLOT_BY_ID[19]
@@ -53,16 +53,19 @@ class TestLoaderBoundary(unittest.TestCase):
         self.assertEqual(slot19.sites[0].orig_callee, 0x4103E540)
         self.assertEqual(slot19.sites[0].kind, "b_call")
 
-        # Slot 62 must be generic settings_save; slot 63 must remain an unassigned sparse hole
+        # Slot 62 must be generic settings_save; slot 63 is hud_assist_vis_get; slot 3 is a sparse hole
         slot62 = LOADER_SLOT_BY_ID[62]
         self.assertEqual(slot62.name, "settings_save")
         self.assertEqual(slot62.mode, "single")
         self.assertEqual(slot62.sites[0].call_va, 0x40FE6AB8)
         self.assertEqual(slot62.sites[0].orig_callee, 0x40D6F958)
         self.assertEqual(slot62.sites[0].kind, "bl")
-        self.assertNotIn(63, LOADER_SLOT_BY_ID)
-        self.assertEqual((LOADER_VALID_SLOT_MASK >> 63) & 1, 0)
+        self.assertIn(63, LOADER_SLOT_BY_ID)
+        self.assertEqual(LOADER_SLOT_BY_ID[63].name, "hud_assist_slot45_commit")
+        self.assertNotIn(3, LOADER_SLOT_BY_ID)
+        self.assertEqual((LOADER_VALID_SLOT_MASK >> 3) & 1, 0)
         self.assertEqual((LOADER_VALID_SLOT_MASK >> 62) & 1, 1)
+        self.assertEqual((LOADER_VALID_SLOT_MASK >> 63) & 1, 1)
 
         # Verify all 9 shared existing slots keep exact minimum v1 IDs
         for exp_id, exp_name, exp_sites in (
@@ -341,6 +344,8 @@ void z52_gate_arm_from_menu(void) {}
 static uint32_t g_saves = 0u, g_restores = 0u;
 void fw_save_settings(void) { g_saves++; }
 void fw_fsfr_ok(void *nav) { (void)nav; }
+uint32_t fw_prop_get(uint32_t prop_id) { (void)prop_id; return 0u; }
+void fw_prop_set(uint32_t prop_id, uint32_t val) { (void)prop_id; (void)val; }
 uint32_t fw_prop_set_batch(const uint32_t *keys, const uint32_t *vals, uint32_t n) {
     (void)keys; (void)n;
     g_restores++;

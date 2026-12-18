@@ -27,9 +27,9 @@ class FalseColorFeature(Feature):
                 short_options=("OFF", "ARRI", "SmHD"),
                 get_fn="z52_false_color_menu_get",
                 pick_fn="z52_false_color_menu_pick",
-                after_stock_row=84,
+                after_stock_row=9,
                 kind="choice",
                 category="display",
-                target="custom",
+                target="video",
             )
         ]

@@ -53,8 +53,8 @@ class TestFalseColorFeature(unittest.TestCase):
         spec = items[0]
         self.assertEqual(spec.id, "false_color")
         self.assertEqual(spec.title, "False color")
-        self.assertEqual(spec.target, "custom")
-        self.assertEqual(spec.after_stock_row, 84)
+        self.assertEqual(spec.target, "video")
+        self.assertEqual(spec.after_stock_row, 9)
         self.assertEqual(spec.options, ("OFF", "ARRI IRE", "SmallHD IRE"))
         self.assertEqual(spec.short_options, ("OFF", "ARRI", "SmHD"))
         self.assertEqual(spec.get_fn, "z52_false_color_menu_get")
@@ -65,7 +65,7 @@ class TestFalseColorFeature(unittest.TestCase):
         self.assertEqual(len(alloc), 1)
         self.assertEqual(alloc[0]["options"], ["OFF", "ARRI IRE", "SmallHD IRE"])
         self.assertEqual(alloc[0]["short_options"], ["OFF", "ARRI", "SmHD"])
-        self.assertEqual(alloc[0]["sub_domain"], "custom")
+        self.assertEqual(alloc[0]["sub_domain"], "video")
 
 
 class TestFalseColorLUTs(unittest.TestCase):

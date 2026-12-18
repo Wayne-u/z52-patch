@@ -42,7 +42,7 @@ from firmware.z52_c120.z52_og_addrs import (
 )
 from z52patch.builder import BuildContext, Feature, MenuItemSpec
 from z52patch.hooks import HookSpec
-from z52patch.image import Image, require
+from z52patch.image import ROOT, Image, require
 from z52patch.menu_gen import (
     emit_c_event_table,
     fmt_c_row,
@@ -137,21 +137,21 @@ def generate_vft_fsfr_header(img: Image, out_path: Path, fsfr_slot_base: int) ->
         "",
     ]
 
-    # Dynamic text slots:
-    #   fsfr_slot_base+0..2 -> rows 70..72 ([FX 3:2] 6048x4032; 30/25/24p) with twin 6K icons from 75..77
-    #   271..273            -> rows 75..77 ([FX]     6048x3402; 30/25/24p) with native 6K icons
-    #   fsfr_slot_base+3..5 -> rows 82..84 ([FX 3:2] 4032x2688; 30/25/24p) with twin 4K icons from 87..89
-    #   rows 87..89 keep native stock strings & icons ([FX] 4032x2268; 30/25/24p)
+    # Dynamic text slots & native 72x36 PNG icon IDs (0x4316BEB8):
+    #   fsfr_slot_base+0..2 -> rows 70..72 ([FX 3:2] 6048x4032; 30/25/24p) with 6.0K P* icons (6188/6190/6192)
+    #   271..273            -> rows 75..77 ([FX]     6048x3402; 30/25/24p) with 6.0K P  icons (6189/6191/6193)
+    #   fsfr_slot_base+3..5 -> rows 82..84 ([FX 3:2] 4032x2688; 30/25/24p) with 4.0K P* icons (6198/6200/6202)
+    #   rows 87..89 keep native stock strings & 4.0K P icons (6199/6201/6203) ([FX] 4032x2268; 30/25/24p)
     fsfr_slot_map = {
-        70: (fsfr_slot_base + 0, fsfr_rows[75][5]),
-        71: (fsfr_slot_base + 1, fsfr_rows[76][5]),
-        72: (fsfr_slot_base + 2, fsfr_rows[77][5]),
-        75: (271, fsfr_rows[75][5]),
-        76: (272, fsfr_rows[76][5]),
-        77: (273, fsfr_rows[77][5]),
-        82: (fsfr_slot_base + 3, fsfr_rows[87][5]),
-        83: (fsfr_slot_base + 4, fsfr_rows[88][5]),
-        84: (fsfr_slot_base + 5, fsfr_rows[89][5]),
+        70: (fsfr_slot_base + 0, 6188),
+        71: (fsfr_slot_base + 1, 6190),
+        72: (fsfr_slot_base + 2, 6192),
+        75: (271, 6189),
+        76: (272, 6191),
+        77: (273, 6193),
+        82: (fsfr_slot_base + 3, 6198),
+        83: (fsfr_slot_base + 4, 6200),
+        84: (fsfr_slot_base + 5, 6202),
     }
     lines.append(f"const uint32_t z52_fsfr_rows[{FW_DATA.STOCK_FSFR_COUNT}][11] = {{")
     for i, r in enumerate(fsfr_rows):
@@ -209,6 +209,7 @@ class NrawOpengateFeature(Feature):
                 after_stock_row=9,
                 category="video",
                 target="video",
+                on_parent_refresh_fn="z52_nraw_video_menu_refresh",
             ),
         ]
 

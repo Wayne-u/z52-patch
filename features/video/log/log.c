@@ -1,5 +1,7 @@
 #include "log.h"
 #include "z52_disp_va.h"
+#include "z52_hud_addrs.h"
+#include "z52_log_hud_icons.h"
 #include "z52_persist.h"
 #include "z52_log_tables.h"
 
@@ -152,6 +154,8 @@ void z52_log_tick(void) {
             }
             st->apply_count++;
         }
+        z52_disp_va_png_cache_evict(FW_ICON_NLOG_SOLID);
+        z52_disp_va_png_cache_evict(FW_ICON_NLOG_OUTLINE);
     }
 }
 
@@ -184,6 +188,8 @@ void z52_log_menu_pick(uint32_t mode) {
     }
     z52_persist_set_field(Z52_PERSIST_LOG_SHIFT, Z52_PERSIST_LOG_MASK, mode);
     st->persist_saves++;
+    z52_disp_va_png_cache_evict(FW_ICON_NLOG_SOLID);
+    z52_disp_va_png_cache_evict(FW_ICON_NLOG_OUTLINE);
     z52_log_tick();
 }
 
@@ -238,4 +244,56 @@ uint64_t z52_nctg_pc_name(
         }
     }
     return r;
+}
+
+/* ---- LiveView HUD N-LOG Icon Swap Hooks (Slot 43: fw_png_asset_get) ---- */
+
+void z52_log_png_asset_before(uint64_t *regs) {
+    if (!regs || !regs[0] || !regs[1]) {
+        z52_disp_va_png_capture(-1, 0ULL, 0ULL);
+        return;
+    }
+    int32_t idx = *(const volatile int32_t *)(uintptr_t)regs[0];
+    z52_disp_va_png_capture(idx, regs[0], regs[1]);
+}
+
+void z52_log_png_asset_after(uint64_t *regs) {
+    (void)regs;
+    int32_t  idx    = -1;
+    uint64_t idx_va = 0ULL;
+    uint64_t out_va = 0ULL;
+    z52_disp_va_png_get_captured(&idx, &idx_va, &out_va);
+    if (!out_va || (idx != (int32_t)FW_ICON_NLOG_SOLID && idx != (int32_t)FW_ICON_NLOG_OUTLINE)) {
+        return;
+    }
+    /* Force 0x402fa424 (cmn w23, #1) to bypass Nikon's decoded-PNG cache so
+     * switching N-Log <-> S-Log3 <-> Log3G10 always decodes the active PNG fresh. */
+    if (idx_va) {
+        *(volatile int32_t *)(uintptr_t)idx_va = -1;
+    }
+    uint32_t mode = z52_log_active_mode();
+    const uint8_t *png = NULL;
+    uint32_t       sz  = 0u;
+    if (mode == Z52_LOG_MODE_SLOG3) {
+        if (idx == (int32_t)FW_ICON_NLOG_SOLID) {
+            png = k_z52_png_slog3_solid;
+            sz  = (uint32_t)sizeof(k_z52_png_slog3_solid);
+        } else {
+            png = k_z52_png_slog3_outline;
+            sz  = (uint32_t)sizeof(k_z52_png_slog3_outline);
+        }
+    } else if (mode == Z52_LOG_MODE_LOG3G10) {
+        if (idx == (int32_t)FW_ICON_NLOG_SOLID) {
+            png = k_z52_png_log3g10_solid;
+            sz  = (uint32_t)sizeof(k_z52_png_log3g10_solid);
+        } else {
+            png = k_z52_png_log3g10_outline;
+            sz  = (uint32_t)sizeof(k_z52_png_log3g10_outline);
+        }
+    }
+    if (png && sz) {
+        *(volatile uint16_t *)(uintptr_t)(out_va + 0x00u) = FW_PNG_ASSET_FLAGS_GRAY8;
+        *(volatile uint32_t *)(uintptr_t)(out_va + 0x04u) = sz;
+        *(volatile uint64_t *)(uintptr_t)(out_va + 0x10u) = (uint64_t)(uintptr_t)png;
+    }
 }

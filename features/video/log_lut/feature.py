@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from z52patch.builder import Feature
+from firmware.z52_c120.symbols import FW_HOOKS
+from z52patch.builder import Feature, HookSpec
 from z52patch.image import ROOT
 from z52patch.menu_gen import MenuItemSpec
 
@@ -53,7 +54,7 @@ class VideoLogLutFeature(Feature):
                 short_options=LOG_LUT_SHORT_OPTIONS,
                 get_fn="z52_log_lut_menu_get",
                 pick_fn="z52_log_lut_menu_pick",
-                after_stock_row=16,
+                after_stock_row=7,
                 kind="choice",
                 category="video",
                 target="video",
@@ -62,3 +63,15 @@ class VideoLogLutFeature(Feature):
                 get_short_label_fn="z52_log_lut_menu_short_label",
             )
         ]
+
+    def hooks(self) -> list[HookSpec]:
+        specs: list[HookSpec] = []
+        for idx in (0, 1):
+            site, target = FW_HOOKS[f"png_asset_get_{idx}"]
+            specs.append(HookSpec(site, target, "z52_log_lut_png_asset_after", stage="after", priority=20))
+        for idx in range(6):
+            site, target = FW_HOOKS[f"hud_assist_vis_set_{idx}"]
+            specs.append(HookSpec(site, target, "z52_log_lut_assist_vis_set_before", stage="before", priority=10))
+        site, target = FW_HOOKS["hud_assist_slot45_commit_0"]
+        specs.append(HookSpec(site, target, "z52_log_lut_slot45_commit_before", stage="before", priority=10))
+        return specs

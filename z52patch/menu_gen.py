@@ -127,6 +127,7 @@ class MenuItemSpec:
     on_open_fn: str | None = None
     get_option_label_fn: str | None = None
     get_short_label_fn: str | None = None
+    on_parent_refresh_fn: str | None = None
 
     def __post_init__(self) -> None:
         require(bool(self.id), "MenuItemSpec.id must not be empty")
@@ -164,6 +165,11 @@ class MenuItemSpec:
             require(
                 self.get_short_label_fn.isidentifier(),
                 f"MenuItemSpec '{self.id}' invalid get_short_label_fn: {self.get_short_label_fn!r}",
+            )
+        if self.on_parent_refresh_fn is not None:
+            require(
+                self.on_parent_refresh_fn.isidentifier(),
+                f"MenuItemSpec '{self.id}' invalid on_parent_refresh_fn: {self.on_parent_refresh_fn!r}",
             )
 
 
@@ -237,6 +243,7 @@ def allocate_menu_items(
                 "on_open_fn": spec.on_open_fn,
                 "get_option_label_fn": spec.get_option_label_fn,
                 "get_short_label_fn": spec.get_short_label_fn,
+                "on_parent_refresh_fn": spec.on_parent_refresh_fn,
             }
         )
 
@@ -394,6 +401,9 @@ def generate_menu_tables_header(
         if item["get_short_label_fn"] and item["get_short_label_fn"] not in declared_cbs:
             declared_cbs.add(item["get_short_label_fn"])
             lines.append(f"extern const char *{item['get_short_label_fn']}(uint32_t idx);")
+        if item["on_parent_refresh_fn"] and item["on_parent_refresh_fn"] not in declared_cbs:
+            declared_cbs.add(item["on_parent_refresh_fn"])
+            lines.append(f"extern void        {item['on_parent_refresh_fn']}(void *window);")
 
     lines.extend(["", "/* Per-item open trampoline declarations */"])
     for item in allocated:
@@ -583,8 +593,9 @@ def generate_menu_tables_header(
             f"        .get_value        = {item['get_fn']},",
             f"        .on_pick          = {item['pick_fn']},",
             f"        .on_open          = {item['on_open_fn'] or 'NULL'},",
-            f"        .get_option_label = {item['get_option_label_fn'] or 'NULL'},",
-            f"        .get_short_label  = {item['get_short_label_fn'] or 'NULL'},",
+            f"        .get_option_label  = {item['get_option_label_fn'] or 'NULL'},",
+            f"        .get_short_label   = {item['get_short_label_fn'] or 'NULL'},",
+            f"        .on_parent_refresh = {item['on_parent_refresh_fn'] or 'NULL'},",
             "    },",
         ])
     lines.append("};")

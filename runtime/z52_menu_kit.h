@@ -72,6 +72,7 @@ typedef struct z52_menu_item_desc {
     void             (*on_open)(void);
     const char      *(*get_option_label)(uint32_t idx);
     const char      *(*get_short_label)(uint32_t idx);
+    void             (*on_parent_refresh)(void *window);
 } z52_menu_item_desc_t;
 
 /* Compact RW registry stored inside z52_core_ram()->_reserved (56 B <= 64 B) */

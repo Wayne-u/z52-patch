@@ -55,8 +55,8 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
         self.assertEqual(photo_spec.target, "photo")
         self.assertEqual(photo_spec.after_stock_row, 16)
 
-        # Video Recording Menu (0x105): Log settings after Video file type [7],
-        # Video quality (N-RAW) at [9], Video Log LUT after Manage Picture Control [16]
+        # Video Recording Menu (0x105): Log settings & Video Log LUT after Video file type [7],
+        # False color & Video quality (N-RAW) at [9] (all on first screen without scrolling)
         log_spec = LogFeature().menu_items()[0]
         self.assertEqual(log_spec.target, "video")
         self.assertEqual(log_spec.title, "Log settings")
@@ -69,12 +69,11 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
 
         lut_spec = VideoLogLutFeature().menu_items()[0]
         self.assertEqual(lut_spec.target, "video")
-        self.assertEqual(lut_spec.after_stock_row, 16)
+        self.assertEqual(lut_spec.after_stock_row, 7)
 
-        # Custom Settings a..g (0x18A): False color right after g Zebra pattern [84]
         fc_spec = FalseColorFeature().menu_items()[0]
-        self.assertEqual(fc_spec.target, "custom")
-        self.assertEqual(fc_spec.after_stock_row, 84)
+        self.assertEqual(fc_spec.target, "video")
+        self.assertEqual(fc_spec.after_stock_row, 9)
 
         # Setup -> Camera sounds (0x2D5): Shutter sound integrated directly into Camera sounds
         sh_spec = ShutterSoundFeature().menu_items()[0]
@@ -106,7 +105,7 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
         spec = items[0]
         self.assertEqual(spec.id, "log_lut")
         self.assertEqual(spec.target, "video")
-        self.assertEqual(spec.after_stock_row, 16)
+        self.assertEqual(spec.after_stock_row, 7)
         self.assertEqual(spec.options, LOG_LUT_OPTIONS)
         self.assertEqual(spec.short_options, LOG_LUT_SHORT_OPTIONS)
         self.assertEqual(len(spec.options), 9)
@@ -250,13 +249,11 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
             hdr = gen_h.read_text(encoding="utf-8")
             self.assertIn("#define Z52_MENU_HAS_PHOTO           1u", hdr)
             self.assertIn("#define Z52_MENU_HAS_VIDEO           1u", hdr)
-            self.assertIn("#define Z52_MENU_HAS_CUSTOM          1u", hdr)
+            self.assertIn("#define Z52_MENU_HAS_CUSTOM          0u", hdr)
             self.assertIn("#define Z52_MENU_HAS_CAM_SOUNDS      1u", hdr)
             self.assertIn("#define Z52_MENU_HAS_SETUP           0u", hdr)
             self.assertIn(f"const uint32_t z52_menu_photo_rows[{FW_DATA.STOCK_PHOTO_COUNT + 1}][11]", hdr)
-            self.assertIn(f"const uint32_t z52_menu_rows[{FW_DATA.STOCK_VIDEO_COUNT + 2}][11]", hdr)
-            # custom relocates unused stock hidden row 76 (0x344E), keeping exact stock row count (92)
-            self.assertIn(f"const uint32_t z52_menu_custom_rows[{FW_DATA.STOCK_CUSTOM_LIST_COUNT}][11]", hdr)
+            self.assertIn(f"const uint32_t z52_menu_rows[{FW_DATA.STOCK_VIDEO_COUNT + 3}][11]", hdr)
             self.assertIn(f"const uint32_t z52_menu_cam_sounds_rows[{FW_DATA.STOCK_CAMERA_SOUNDS_COUNT + 1}][11]", hdr)
 
             # 9-option dynamic menu codegen for log_lut (text slots 271..279 == 0x10f..0x117)
@@ -319,10 +316,10 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
             self.assertEqual(report["ram_slots"]["log_lut"]["size"], 512)
 
             targets_present = {m["target"] for m in report["menu_items"]}
-            self.assertEqual(targets_present, {"photo", "video", "custom", "camera_sounds"})
+            self.assertEqual(targets_present, {"photo", "video", "camera_sounds"})
 
             edit_offsets = {e["offset"] for e in pb.img.edits}
-            for target in ("photo", "video", "custom", "camera_sounds"):
+            for target in ("photo", "video", "camera_sounds"):
                 meta = MENU_TARGET_META[target]
                 self.assertIn(va_to_offset(meta["rows_ptr_va"]), edit_offsets)
                 self.assertIn(va_to_offset(meta["events_ptr_va"]), edit_offsets)
@@ -330,11 +327,10 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
                     self.assertIn(va_to_offset(meta["count_va"]), edit_offsets)
                 self.assertIn(va_to_offset(meta["entry_ptr_va"]), edit_offsets)
                 self.assertIn(va_to_offset(meta["refresh_ptr_va"]), edit_offsets)
-            # All 4 domain-isolated leaf sub-page entry handlers must be hooked
+            # Active domain-isolated leaf sub-page entry handlers must be hooked
             for sub_va in (
                 FW_DATA.SUB_PHOTO_ENTRY_PTR_VA,
                 FW_DATA.SUB_ENTRY_PTR_VA,
-                FW_DATA.SUB_CUSTOM_ENTRY_PTR_VA,
                 FW_DATA.SUB_SETUP_ENTRY_PTR_VA,
             ):
                 self.assertIn(va_to_offset(sub_va), edit_offsets)

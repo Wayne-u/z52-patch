@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS
-from z52patch.builder import BuildContext, Feature, MenuItemSpec
+from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS, FW_HOOKS
+from z52patch.builder import BuildContext, Feature, HookSpec, MenuItemSpec
 from z52patch.image import ROOT
 
 from .tables import generate_log_tables_header
@@ -59,3 +59,11 @@ class LogFeature(Feature):
             "NCTG desc[56] 0x2000023 picture-control name writer -> z52_nctg_pc_name",
             expected=FW_FUNCS["fw_nctg_pc_name"],
         )
+
+    def hooks(self) -> list[HookSpec]:
+        specs: list[HookSpec] = []
+        for idx in (0, 1):
+            site, target = FW_HOOKS[f"png_asset_get_{idx}"]
+            specs.append(HookSpec(site, target, "z52_log_png_asset_before", stage="before", priority=10))
+            specs.append(HookSpec(site, target, "z52_log_png_asset_after", stage="after", priority=10))
+        return specs

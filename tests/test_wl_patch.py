@@ -138,22 +138,24 @@ class TestWlPatchFormat(unittest.TestCase):
 
 
 class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
-    def test_canonical_44_logical_82_physical_slots_sparse_ids_and_holes(self) -> None:
+    def test_canonical_47_logical_91_physical_slots_sparse_ids_and_holes(self) -> None:
         self.assertEqual(LOADER_MAX_SLOTS, 64)
         self.assertEqual(LOADER_MAX_SUBS, 3)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 44)
-        self.assertEqual(len(LOADER_CALL_SITES), 82)
-        self.assertEqual(len(LOADER_SLOT_BY_VA), 82)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 47)
+        self.assertEqual(len(LOADER_CALL_SITES), 91)
+        self.assertEqual(len(LOADER_SLOT_BY_VA), 91)
 
-        # 20 unassigned sparse holes (64 - 44), including slot 63!
+        # 17 unassigned sparse holes (64 - 47), e.g. slot 3, 4!
         holes = [i for i in range(LOADER_MAX_SLOTS) if i not in LOADER_SLOT_BY_ID]
-        self.assertEqual(len(holes), 20)
-        self.assertIn(63, holes)
+        self.assertEqual(len(holes), 17)
+        self.assertIn(3, holes)
         self.assertNotIn(62, holes)
+        self.assertNotIn(63, holes)
         self.assertNotIn(19, holes)
         self.assertEqual((LOADER_VALID_SLOT_MASK >> 62) & 1, 1)
-        self.assertEqual((LOADER_VALID_SLOT_MASK >> 63) & 1, 0)
-        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 44)
+        self.assertEqual((LOADER_VALID_SLOT_MASK >> 63) & 1, 1)
+        self.assertEqual((LOADER_VALID_SLOT_MASK >> 3) & 1, 0)
+        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 47)
 
         # Existing single slots keep exact v1 IDs; slot 19 & 62 preserved
         self.assertEqual(LOADER_SLOT_BY_ID[19].name, "og_plan_type_mov")
@@ -278,12 +280,12 @@ class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
             verify_loader_slots_against_image(img, (bad_cs,))
 
     def test_group_subscription_resolution_invariants(self) -> None:
-        # 1. Full preset resolves 136 physical HookSpecs -> exactly 65 logical registrations
+        # 1. Full preset resolves 149 physical HookSpecs -> exactly 70 logical registrations
         full_feats = resolve_features(list(PRESETS["full"]))
         phys_count = sum(len(f.hooks()) for f in full_feats)
-        self.assertEqual(phys_count, 136)
+        self.assertEqual(phys_count, 149)
         used_slots, hook_regs = resolve_dynamic_hook_registrations(full_feats, slots=LOADER_HOOK_SLOTS)
-        self.assertEqual(len(hook_regs), 65)
+        self.assertEqual(len(hook_regs), 70)
         self.assertIn("og_cls", used_slots)
         self.assertIn("og_plan", used_slots)
         self.assertIn("og_plan_type_mov", used_slots)
@@ -651,7 +653,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             res = verify_loader_manifest(p_v2, required_slots=["jpeg_kick_0", "og_cls", "tdec_e_rel", "settings_save"])
             self.assertEqual(
                 (res.schema_version, res.abi_version, res.api_size, res.slot_count, res.slot_valid_mask, res.baseline_source),
-                (2, 2, LOADER_API_STRUCT_SIZE, 44, LOADER_VALID_SLOT_MASK, "manifest_only"),
+                (2, 2, LOADER_API_STRUCT_SIZE, 47, LOADER_VALID_SLOT_MASK, "manifest_only"),
             )
             ctl_meta = z52_ctl._read_loader_manifest_meta(p_v2)
             self.assertIsNotNone(ctl_meta)
@@ -660,7 +662,13 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
 
             # Non-v2 (abi_version=1 / stale 54-slot) manifest MUST be cleanly rejected by both wl_patch and z52_ctl
             stale_v1 = ROOT / "build" / "loader" / "loader_manifest.json"
-            v1_target = stale_v1 if stale_v1.is_file() else self._write_doc(
+            use_stale = False
+            if stale_v1.is_file():
+                try:
+                    use_stale = json.loads(stale_v1.read_text(encoding="utf-8")).get("abi_version") == 1
+                except Exception:
+                    use_stale = False
+            v1_target = stale_v1 if use_stale else self._write_doc(
                 td, {"abi_version": 1, "loader_id": "0x2bad793d", "hook_slots": ["jpeg_kick_0"] * 54}, "v1.json"
             )
             with self.assertRaisesRegex(ValueError, "ABI version mismatch"):
@@ -691,7 +699,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
 
             cases: list[tuple[str, object, str]] = [
                 ("call_va", _mut_call_va, "call_va mismatch"),
-                ("slot_valid_mask", lambda d: d.__setitem__("slot_valid_mask", hex(LOADER_VALID_SLOT_MASK | (1 << 63))), "slot_valid_mask mismatch"),
+                ("slot_valid_mask", lambda d: d.__setitem__("slot_valid_mask", hex(LOADER_VALID_SLOT_MASK | (1 << 3))), "slot_valid_mask mismatch"),
                 ("api_size", lambda d: d.__setitem__("api_size", 128), "api_size mismatch"),
                 ("cond_skip_orig_insn", _mut_cond_insn, "orig_insn mismatch"),
                 ("flat_v1_slots", lambda d: d.__setitem__("slots", [s["name"] for s in d["slots"]]), "flat string list rejected"),
@@ -766,8 +774,8 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(built_doc["abi_version"], 2)
             self.assertEqual(built_doc["api_size"], LOADER_API_STRUCT_SIZE)
             self.assertEqual(built_doc["target"], LOADER_TARGET)
-            self.assertEqual(built_doc["slot_count"], 44)
-            self.assertEqual(built_doc["physical_site_count"], 82)
+            self.assertEqual(built_doc["slot_count"], 47)
+            self.assertEqual(built_doc["physical_site_count"], 91)
             self.assertEqual(int(built_doc["slot_valid_mask"], 16), LOADER_VALID_SLOT_MASK)
             self.assertNotEqual(int(built_doc["loader_id"], 16), 0)
             for sym in built_doc["symbols"]:
@@ -812,7 +820,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(pm_a["header"]["loader_id"], built_doc["loader_id"])
             self.assertEqual(pm_a["header"]["data_size"], 0)
             self.assertEqual(pm_a["header"]["bss_size"], 0)
-            self.assertEqual(len(pm_a["hooks"]), 65)
+            self.assertEqual(len(pm_a["hooks"]), 70)
             self.assertTrue(pm_a["pairing"]["verified_against_loader_main"])
             entry = (sd_a / "gen" / "z52_wl_entry.c").read_text(encoding="utf-8")
             self.assertIn("z52_menu_photo_entry", entry)

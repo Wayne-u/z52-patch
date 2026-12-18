@@ -31,6 +31,12 @@
 #define Z52_DISP_VA_M0_OWNER_VIDEO_SDR 1u
 #define Z52_DISP_VA_M0_OWNER_PHOTO_LV  2u
 
+/* LiveView HUD ASSIST/LUT/FC badge state (shared between Layer-3 policy & HUD hooks).
+ * Priority: False Color (FC) > Video Log LUT (LUT) > Stock g11 (ASSIST). */
+#define Z52_LUT_HUD_STOCK              0u /* FC OFF & LUT OFF -> stock g11 / (ASSIST) */
+#define Z52_LUT_HUD_SHOW_LUT           1u /* FC OFF & Video Log LUT ON -> show (LUT) */
+#define Z52_LUT_HUD_SHOW_FC            2u /* False Color ON (highest priority) -> show (FC) */
+
 /* Dedicated Layer-2 state RAM slot (1,024 B <= 4,096 B at Z52_STATE_RAM_VA + 0xE000;
  * disjoint from PatchBuilder feature arena, ISP MIPU @ +0xD000, and Loader @ +0xF000). */
 #ifndef Z52_RAM_DISP_VA_VA
@@ -87,6 +93,15 @@ typedef struct z52_disp_va_state {
     uint8_t  _m0_pad[3];
     uint8_t  stock_m0_mat[8][24];
     uint8_t  stock_m0_curb[8][128];
+    /* LiveView HUD state & PNG asset capture (fits cleanly within 4 KiB DISP VA page) */
+    uint32_t lut_hud_state;
+    uint32_t lut_hud_forced;
+    uint32_t lut_hud_gen;
+    uint32_t lut_hud_applied_gen;
+    int32_t  png_cap_idx;
+    uint32_t _png_cap_pad;
+    uint64_t png_cap_idx_va;
+    uint64_t png_cap_out_va;
 } z52_disp_va_state_t;
 
 _Static_assert(sizeof(z52_disp_va_state_t) <= Z52_RAM_DISP_VA_SIZE,
@@ -140,5 +155,19 @@ void     z52_disp_va_set_m0_from_m1_baseline(uint32_t owner);
 
 /* Release Mode-0 custom override for `owner` and restore exact stock Z5 II Mode-0 tables. */
 void     z52_disp_va_clear_m0_custom(uint32_t owner);
+
+/* Update/query LiveView HUD ASSIST/LUT badge state (Z52_LUT_HUD_*). */
+void     z52_disp_va_set_lut_hud_state(uint32_t hud_state);
+uint32_t z52_disp_va_get_lut_hud_state(void);
+void     z52_disp_va_set_lut_hud_forced(uint32_t forced);
+uint32_t z52_disp_va_get_lut_hud_forced(void);
+uint32_t z52_disp_va_consume_lut_hud_dirty(void);
+
+/* Evict a decoded PNG bitmap entry from Nikon's secondary PNG cache (0x0A02FBA6C8). */
+void     z52_disp_va_png_cache_evict(uint32_t icon_id);
+
+/* Capture/read PNG asset lookup arguments across before/after hooks on fw_png_asset_get. */
+void     z52_disp_va_png_capture(int32_t idx, uint64_t idx_va, uint64_t out_va);
+void     z52_disp_va_png_get_captured(int32_t *idx_out, uint64_t *idx_va_out, uint64_t *out_va_out);
 
 #endif /* Z52_DISP_VA_H */

@@ -1,4 +1,6 @@
 #include "z52_disp_va.h"
+#include "fw_api.h"
+#include "z52_hud_addrs.h"
 
 /*
  * Layer 2 — Reusable EXPEED 7 DISP Direct Input View Assist Driver (Pure-RO).
@@ -373,4 +375,88 @@ void z52_disp_va_clear_m0_custom(uint32_t owner) {
     st->m0_owner = Z52_DISP_VA_M0_OWNER_NONE;
     st->upload_count++;
     z52_disp_va_invalidate_cb();
+}
+
+void z52_disp_va_png_cache_evict(uint32_t icon_id) {
+    void *list = (void *)(uintptr_t)FW_PNG_CACHE_LIST_VA;
+    if (fw_list_is_empty(list) != 0u) {
+        return;
+    }
+    int32_t count = fw_list_count(list);
+    if (count < 1 || count > 512) {
+        return;
+    }
+    void *iter = fw_list_begin(list);
+    for (int32_t i = 0; i < count; i++) {
+        uint32_t *node = (uint32_t *)fw_list_next(list, &iter);
+        if (!node) {
+            break;
+        }
+        if (*node == icon_id) {
+            *node = 0xFFFFFFFFu;
+        }
+    }
+}
+
+void z52_disp_va_set_lut_hud_state(uint32_t hud_state) {
+    volatile z52_disp_va_state_t *st = disp_va_init_if_needed();
+    if (st->lut_hud_state != hud_state) {
+        st->lut_hud_state = hud_state;
+        st->lut_hud_gen++;
+        z52_disp_va_png_cache_evict(FW_ICON_ASSIST_SOLID);
+        z52_disp_va_png_cache_evict(FW_ICON_ASSIST_OUTLINE);
+    }
+}
+
+uint32_t z52_disp_va_get_lut_hud_state(void) {
+    volatile z52_disp_va_state_t *st = z52_disp_va_state();
+    if (st->magic != Z52_DISP_VA_MAGIC || st->version != Z52_DISP_VA_VERSION) {
+        return Z52_LUT_HUD_STOCK;
+    }
+    return st->lut_hud_state;
+}
+
+void z52_disp_va_set_lut_hud_forced(uint32_t forced) {
+    volatile z52_disp_va_state_t *st = disp_va_init_if_needed();
+    st->lut_hud_forced = forced;
+}
+
+uint32_t z52_disp_va_get_lut_hud_forced(void) {
+    volatile z52_disp_va_state_t *st = z52_disp_va_state();
+    if (st->magic != Z52_DISP_VA_MAGIC || st->version != Z52_DISP_VA_VERSION) {
+        return 0u;
+    }
+    return st->lut_hud_forced;
+}
+
+uint32_t z52_disp_va_consume_lut_hud_dirty(void) {
+    volatile z52_disp_va_state_t *st = z52_disp_va_state();
+    if (st->magic != Z52_DISP_VA_MAGIC || st->version != Z52_DISP_VA_VERSION) {
+        return 0u;
+    }
+    if (st->lut_hud_gen != st->lut_hud_applied_gen) {
+        st->lut_hud_applied_gen = st->lut_hud_gen;
+        return 1u;
+    }
+    return 0u;
+}
+
+void z52_disp_va_png_capture(int32_t idx, uint64_t idx_va, uint64_t out_va) {
+    volatile z52_disp_va_state_t *st = disp_va_init_if_needed();
+    st->png_cap_idx    = idx;
+    st->png_cap_idx_va = idx_va;
+    st->png_cap_out_va = out_va;
+}
+
+void z52_disp_va_png_get_captured(int32_t *idx_out, uint64_t *idx_va_out, uint64_t *out_va_out) {
+    volatile z52_disp_va_state_t *st = z52_disp_va_state();
+    if (st->magic != Z52_DISP_VA_MAGIC || st->version != Z52_DISP_VA_VERSION) {
+        if (idx_out)    *idx_out = -1;
+        if (idx_va_out) *idx_va_out = 0ULL;
+        if (out_va_out) *out_va_out = 0ULL;
+        return;
+    }
+    if (idx_out)    *idx_out = st->png_cap_idx;
+    if (idx_va_out) *idx_va_out = st->png_cap_idx_va;
+    if (out_va_out) *out_va_out = st->png_cap_out_va;
 }

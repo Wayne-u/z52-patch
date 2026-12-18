@@ -2,6 +2,20 @@
 
 [构建步骤](../README.md) · [功能清单](FEATURE_STATUS.md) · [状态分区](FEATURES_AND_ARCH.md) · [专题索引](README.md)
 
+## 视频菜单与 LiveView HUD 显示优化（6K 图标、Log 曲线名、LUT 徽标、伪色迁移）
+
+- **改动概要（2026-12-19）**：
+  1. **菜单迁移**：`False color` 从 `g 视频` (`0x18A`) 移入 `视频拍摄菜单 (0x105)` 首屏；`Video Log LUT` 同步上移至首屏（`after_stock_row=7`/`9`）。
+  2. **6K/4K OpenGate 图标同步**：`0x113` 子页、`0x105` 外层行 `0x2D41` 与 LiveView HUD（`prop 0x243E`）统一使用原生 `6.0K`/`4.0K` 图标，以 `P★` 区分 3:2 OpenGate、`P` 区分 16:9（原 `3024` 替换为原生 `6188..6193` / `6198..6203`）。
+  3. **LiveView HUD `N·LOG` 实时曲线名与 `(ASSIST)`→`(LUT)`/`(FC)` 徽标**：新增 3 个 Loader v2 规范槽（Slot 43 `png_asset_get` @ `0x4033626C/0x40336404`、Slot 44 `hud_assist_vis_set` @ `0x40434ED4/3C2C/47D8/4485A4/620/6E8`、Slot 63 `hud_assist_slot45_commit` @ `0x40448F10`）。`N·LOG`（`2681`/`2682`）随 `Log settings` 动态切换为 `.rodata` 的 `S·LOG3` / `LOG3G10`（通过回写 `*idx_ptr = -1` 绕过 `0x402fa424` PNG 位图缓存，确保反复切曲线实时刷新）；`A` 下方槽 `0x45` 严格按 **`伪色 (FC)` > `Video Log LUT (LUT)` > `原厂 g11 (ASSIST)`** 优先级显示（开启伪色显示 `(FC)` 并暂停 LUT；关闭伪色且开启 709/自定义 LUT 显示 `(LUT)`，不受 `g11` 开关限制；两者均关闭时透传原厂 `g11`）。
+  4. **首次进菜单左侧标题空白修复**：在 `runtime/z52_menu_kit.c` 的 `bind_target_rows()` 中对 `row_w` 先绑 `0` 再绑 `desc->label_slot` 并在 `z52_menu_parent_entry()` 末尾调用，已由用户在 GUI QEMU 确认修复。
+- **Loader v2 变更提醒**：规范槽增至 `47/64`（`91` 个物理挂点），`loader_id` 变更为 **`0x4aef27e1`**（ABI v2，功能区 State RAM 不变仍为 `52928 / 65536 B`，`WL.PATCH` `data=0 B, bss=0 B`）。实机升级须**重刷匹配的 `eg2270_loader.bi`** 并同步更新 `SD:/Z52/WL.PATCH`。
+- **宿主测试**：`PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py` 全部通过（含 Loader v2 47 槽/91 挂点、菜单代码生成与纯只读 ELF 检查）。
+- **QEMU 验证**：
+  - 菜单首屏迁移与 6K/4K OpenGate 菜单+HUD 图标已由用户在 GUI QEMU 实测确认正常。
+  - 新版 `build/full/eg2270_full.bi`（含 `S·LOG3`/`LOG3G10`/`(LUT)` 挂点）已通过无头 QEMU 启动与视频模式 LiveView 截屏冒烟（无崩溃、关闭态原厂图标正常）；GUI 交互验证 `S·LOG3`/`LOG3G10`/`(LUT)` 切换与伪色联动待用户复核。
+- **实机状态**：尚未实机验证（含 LCD/EVF 切换、休眠唤醒与持久化复测）。
+
 ## RAW 预拍卡死与释放模式键
 
 **实机反馈（2026-12-18）**　旧版 C15、C30 在 RAW 和 RAW+JPEG 下拍完卡死，偶尔短暂可回看，卡上无文件，原厂 JPEG 正常。首次刷写并加载后只有释放模式键不弹连拍栏，MENU 和 i 正常，重新插卡后恢复。机身加载的具体 CRC、卡槽配置及卡死现场栈未知。**新版尚未在机身验证，旧版停止 RAW 预拍测试。**

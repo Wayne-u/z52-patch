@@ -206,4 +206,6 @@ void     z52_og_budget_before(uint64_t *regs);
 void     z52_og_nraw_header_before(uint64_t *regs);
 void     z52_og_nraw_header_after(uint64_t *regs);
 
+void     z52_nraw_video_menu_refresh(void *window);
+
 #endif /* Z52_FEAT_NRAW_OPENGATE_H */

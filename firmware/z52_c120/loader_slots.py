@@ -284,7 +284,30 @@ LOADER_SLOT_DEFS: tuple[dict[str, object], ...] = (
         "orig_sym": "fw_qual_pref_idx",
         "hooks": ("qual_pref_idx_0", "qual_pref_idx_1"),
     },
-    # Sparse holes: 43..44 (unassigned)
+    # ---- LiveView HUD PNG Asset & ASSIST Visibility Slots (43, 44) ----
+    {
+        "id": 43,
+        "name": "png_asset_get",
+        "mode": "shared",
+        "tramp_kind": "call",
+        "orig_sym": "fw_png_asset_get",
+        "hooks": ("png_asset_get_0", "png_asset_get_1"),
+    },
+    {
+        "id": 44,
+        "name": "hud_assist_vis_set",
+        "mode": "shared",
+        "tramp_kind": "call",
+        "orig_sym": "fw_hud_set_slot_vis",
+        "hooks": (
+            "hud_assist_vis_set_0",
+            "hud_assist_vis_set_1",
+            "hud_assist_vis_set_2",
+            "hud_assist_vis_set_3",
+            "hud_assist_vis_set_4",
+            "hud_assist_vis_set_5",
+        ),
+    },
 
     # ---- Remaining Existing Slots (45..62; 63 unassigned hole) ----
     {
@@ -417,5 +440,12 @@ LOADER_SLOT_DEFS: tuple[dict[str, object], ...] = (
         "orig_sym": "fw_settings_save",
         "hooks": ("settings_save",),
     },
-    # Sparse hole: 63 (unassigned; 64 is OOB)
+    {
+        "id": 63,
+        "name": "hud_assist_slot45_commit",
+        "mode": "single",
+        "tramp_kind": "call",
+        "orig_sym": "fw_hud_slot_commit",
+        "hooks": ("hud_assist_slot45_commit_0",),
+    },
 )

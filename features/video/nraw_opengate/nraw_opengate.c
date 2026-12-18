@@ -1,5 +1,6 @@
 #include "nraw_opengate.h"
 #include "nraw_plan.h"
+#include "z52_hud_addrs.h"
 #include "z52_mem.h"
 #include "z52_menu_kit.h"
 #include "z52_nraw_vft_fsfr_gen.h"
@@ -695,6 +696,71 @@ void z52_og_ui_restore_before(uint64_t *regs) {
     og_restore_once(st);
 }
 
+static void nraw_sync_hud_vid_fmt(volatile z52_nraw_opengate_state_t *st) {
+    if (!og_in_movie_nraw(st) || !z52_feature_enabled(Z52_FEAT_OPENGATE_NRAW)) {
+        return;
+    }
+    uint32_t sz   = rd32(FW_OG_NRAW_SIZE_VA);
+    uint32_t rate = rd32(FW_OG_NRAW_RATE_VA);
+    if (rate < 6u || rate > 8u) {
+        return;
+    }
+    uint32_t fmt = (st->format_mode <= Z52_NRAW_FMT_6K_3_2_OG)
+        ? st->format_mode : Z52_NRAW_FMT_4K_16_9;
+    uint32_t ridx = rate - 6u; /* 0=30p, 1=25p, 2=24p */
+    uint32_t desired = 0u;
+    if (sz == 6u) {
+        desired = (fmt == Z52_NRAW_FMT_6K_3_2_OG)
+            ? (FW_LV_HUD_VID_FMT_6K_30_STAR + ridx * 2u)
+            : (FW_LV_HUD_VID_FMT_6K_30      + ridx * 2u);
+    } else if (sz == 4u) {
+        desired = (fmt == Z52_NRAW_FMT_4K_3_2_OG)
+            ? (FW_LV_HUD_VID_FMT_4K_30_STAR + ridx * 2u)
+            : (FW_LV_HUD_VID_FMT_4K_30      + ridx * 2u);
+    } else {
+        return;
+    }
+    if (fw_prop_get(FW_PROP_ID_LV_HUD_VID_FMT) != desired) {
+        fw_prop_set(FW_PROP_ID_LV_HUD_VID_FMT, desired);
+    }
+}
+
+void z52_nraw_video_menu_refresh(void *window) {
+    if (!window) {
+        return;
+    }
+    volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
+    nraw_og_init_if_needed(st);
+    nraw_og_sync_from_persist(st);
+    if (fw_prop_get(FW_PROP_VIDEO_FILE_TYPE) != Z52_VIDEO_FILE_TYPE_NRAW) {
+        return;
+    }
+    uint32_t sz   = fw_prop_get(FW_PROP_NRAW_SIZE);
+    uint32_t rate = fw_prop_get(FW_PROP_NRAW_RATE);
+    if (rate < 6u || rate > 8u) {
+        return;
+    }
+    uint32_t fmt  = z52_nraw_format_menu_get();
+    uint32_t ridx = rate - 6u;
+    uint32_t icon = 0u;
+    if (sz == 6u) {
+        icon = (fmt == Z52_NRAW_FMT_6K_3_2_OG)
+            ? (FW_ICON_6K_30_STAR + ridx * 2u)
+            : (FW_ICON_6K_30      + ridx * 2u);
+    } else if (sz == 4u) {
+        icon = (fmt == Z52_NRAW_FMT_4K_3_2_OG)
+            ? (FW_ICON_4K_30_STAR + ridx * 2u)
+            : (FW_ICON_4K_30      + ridx * 2u);
+    } else {
+        return;
+    }
+    void *fsfr_w = fw_row_value(window, FW_VIDEO_MENU_ITEM_FSFR, FW_MENU_VALUE_WIDGET);
+    if (fsfr_w) {
+        fw_text_bind(fsfr_w, icon);
+    }
+    nraw_sync_hud_vid_fmt(st);
+}
+
 void z52_nraw_opengate_tick(void) {
     volatile z52_nraw_opengate_state_t *st = z52_nraw_og_state();
     nraw_og_init_if_needed(st);
@@ -719,6 +785,7 @@ void z52_nraw_opengate_tick(void) {
     if (w != st->active_w || h != st->active_h || factor != prev_factor) {
         update_bitrate_estimate(st, w, h, factor);
     }
+    nraw_sync_hud_vid_fmt(st);
 }
 
 /* Only the second comparison decides the rebuild. Capture the decision

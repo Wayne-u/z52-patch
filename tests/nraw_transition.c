@@ -14,6 +14,8 @@ static void ui_restore_ticks(unsigned n) {
     }
 }
 static unsigned restore_calls;
+uint32_t fw_prop_get(uint32_t prop_id) { (void)prop_id; return 0u; }
+void fw_prop_set(uint32_t prop_id, uint32_t val) { (void)prop_id; (void)val; }
 uint32_t fw_prop_set_batch(const uint32_t *keys, const uint32_t *vals, uint32_t n) {
     assert(n == 2 && keys[0] == FW_PROP_NRAW_SIZE && keys[1] == FW_PROP_NRAW_RATE);
     assert(vals[0] == 6 && vals[1] == rd32(FW_OG_NRAW_RATE_VA));

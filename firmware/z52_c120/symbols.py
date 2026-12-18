@@ -190,6 +190,15 @@ FW_FUNCS: dict[str, int] = {
     "fw_imenu_qual_lcd_skip":         0x40460824,  # Slot 39 b_cond_skip skip target (ret)
     "fw_imenu_qual_evf_fallthrough":  0x4049A0F0,  # Slot 40 b_cond_skip fallthrough (b.hi 0x4049A110)
     "fw_imenu_qual_evf_skip":         0x4049A114,  # Slot 40 b_cond_skip skip target (ret)
+
+    # Verified LiveView HUD PNG asset lookup & ASSIST slot visibility helpers (Slots 43, 44, 63)
+    "fw_png_asset_get":               0x40339094,  # void (int32_t *idx_ptr, z52_png_asset_t *out)
+    "fw_hud_set_slot_vis":            0x4041B1DC,  # void (uint32_t slot, uint32_t vis)
+    "fw_hud_slot_commit":             0x40439A28,  # void (uint32_t slot) called at end of slot vis update
+    "fw_list_is_empty":               0x40C7A680,  # uint32_t (void *list)
+    "fw_list_count":                  0x40C7A768,  # int32_t (void *list)
+    "fw_list_begin":                  0x40C7AB18,  # void *(void *list)
+    "fw_list_next":                   0x40C7A8D4,  # void *(void *list, void **iter)
 }
 FW_FUNCS.update(OG_FW_FUNCS)
 
@@ -259,6 +268,16 @@ FW_HOOKS: dict[
     "lv_hud_qual_2":     (0x404E9530, FW_FUNCS["fw_prop_get"]),
     "qual_pref_idx_0":   (0x405EDD30, FW_FUNCS["fw_qual_pref_idx"]),
     "qual_pref_idx_1":   (0x405EEF34, FW_FUNCS["fw_qual_pref_idx"]),
+    # Verified LiveView HUD PNG asset lookup & ASSIST visibility physical sites (Slots 43, 44, 63)
+    "png_asset_get_0":      (0x4033626C, FW_FUNCS["fw_png_asset_get"]),
+    "png_asset_get_1":      (0x40336404, FW_FUNCS["fw_png_asset_get"]),
+    "hud_assist_vis_set_0": (0x40434ED4, FW_FUNCS["fw_hud_set_slot_vis"]),
+    "hud_assist_vis_set_1": (0x40433C2C, FW_FUNCS["fw_hud_set_slot_vis"]),
+    "hud_assist_vis_set_2": (0x404347D8, FW_FUNCS["fw_hud_set_slot_vis"]),
+    "hud_assist_vis_set_3": (0x404485A4, FW_FUNCS["fw_hud_set_slot_vis"]),
+    "hud_assist_vis_set_4": (0x40448620, FW_FUNCS["fw_hud_set_slot_vis"]),
+    "hud_assist_vis_set_5": (0x404486E8, FW_FUNCS["fw_hud_set_slot_vis"]),
+    "hud_assist_slot45_commit_0": (0x40448F10, FW_FUNCS["fw_hud_slot_commit"]),
 }
 FW_HOOKS.update(OG_FW_HOOKS)
 

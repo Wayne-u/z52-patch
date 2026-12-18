@@ -102,4 +102,67 @@
 #define FW_UI_QUAL_PREF_IDX_0_VA      0x405EDD30ULL /* 0x01A Photo Shooting Menu refresh */
 #define FW_UI_QUAL_PREF_IDX_1_VA      0x405EEF34ULL /* 0x02D Image Quality leaf page entry */
 
+/* ---- LiveView HUD Video Frame Size / Frame Rate Property 0x243E (computed by 0x406B2F68 -> [0x0A02980778]) ---- */
+#define FW_PROP_ID_LV_HUD_VID_FMT       0x243Eu /* LiveView HUD video resolution/fps icon index */
+#define FW_LV_HUD_VID_FMT_CACHE_VA      0x0A02980778ULL
+#define FW_LV_HUD_VID_FMT_6K_30_STAR    96u     /* 6.0K P* 30 (OpenGate 3:2) */
+#define FW_LV_HUD_VID_FMT_6K_30         97u     /* 6.0K P  30 (16:9) */
+#define FW_LV_HUD_VID_FMT_6K_25_STAR    98u     /* 6.0K P* 25 (OpenGate 3:2) */
+#define FW_LV_HUD_VID_FMT_6K_25         99u     /* 6.0K P  25 (16:9) */
+#define FW_LV_HUD_VID_FMT_6K_24_STAR    100u    /* 6.0K P* 24 (OpenGate 3:2) */
+#define FW_LV_HUD_VID_FMT_6K_24         101u    /* 6.0K P  24 (16:9) */
+#define FW_LV_HUD_VID_FMT_4K_30_STAR    106u    /* 4.0K P* 30 (OpenGate 3:2) */
+#define FW_LV_HUD_VID_FMT_4K_30         107u    /* 4.0K P  30 (16:9) */
+#define FW_LV_HUD_VID_FMT_4K_25_STAR    108u    /* 4.0K P* 25 (OpenGate 3:2) */
+#define FW_LV_HUD_VID_FMT_4K_25         109u    /* 4.0K P  25 (16:9) */
+#define FW_LV_HUD_VID_FMT_4K_24_STAR    110u    /* 4.0K P* 24 (OpenGate 3:2) */
+#define FW_LV_HUD_VID_FMT_4K_24         111u    /* 4.0K P  24 (16:9) */
+
+/* ---- Stock Z5 II C1.20 PNG Icon Resource Table & Lookup Engine (verified against stock MAIN) ---- */
+#define FW_PNG_ASSET_TABLE_VA           0x4316BEB8ULL /* 6640 x 24 B descriptors: {u16 flags, u32 size, ..., u64 png_ptr} */
+#define FW_PNG_ASSET_COUNT_VA           0x0A02822518ULL
+#define FW_PNG_ASSET_TABLE_PTR_VA       0x0A03058E38ULL /* RAM ptr -> 0x4316BEB8 (registered by 0x40339064) */
+#define FW_PNG_ASSET_MAP_PTR_VA         0x0A03058E40ULL /* RAM ptr -> icon_id->idx map (registered by 0x4033907C) */
+#define FW_PNG_ASSET_GET_VA             0x40339094ULL /* void (int *idx_ptr, asset_out_t *out) */
+#define FW_PNG_ASSET_GET_MAPPED_VA      0x403390FCULL /* void (u32 icon_id, u32 *sz_out, u64 *ptr_out) */
+#define FW_HUD_VID_FMT_COMPUTE_VA       0x406B2F68ULL /* prop 0x243E compute fn (5 ptrs at 0x0A0296C6A8..C848) */
+
+/* ---- Stock Z5 II C1.20 Native 72x36 PNG Icon IDs (0x4316BEB8) & Video Menu 0x105 Item IDs ---- */
+#define FW_VIDEO_MENU_ITEM_FSFR         0x2D41u /* 0x105 Frame size/frame rate row */
+#define FW_ICON_6K_30_STAR              6188u   /* 6.0K P* 30 */
+#define FW_ICON_6K_30                   6189u   /* 6.0K P  30 */
+#define FW_ICON_6K_25_STAR              6190u   /* 6.0K P* 25 */
+#define FW_ICON_6K_25                   6191u   /* 6.0K P  25 */
+#define FW_ICON_6K_24_STAR              6192u   /* 6.0K P* 24 */
+#define FW_ICON_6K_24                   6193u   /* 6.0K P  24 */
+#define FW_ICON_4K_30_STAR              6198u   /* 4.0K P* 30 */
+#define FW_ICON_4K_30                   6199u   /* 4.0K P  30 */
+#define FW_ICON_4K_25_STAR              6200u   /* 4.0K P* 25 */
+#define FW_ICON_4K_25                   6201u   /* 4.0K P  25 */
+#define FW_ICON_4K_24_STAR              6202u   /* 4.0K P* 24 */
+#define FW_ICON_4K_24                   6203u   /* 4.0K P  24 */
+
+/* ---- Stock Z5 II C1.20 LiveView HUD N-LOG & ASSIST Icon IDs (0x4316BEB8, flags=0x0100) ---- */
+#define FW_PNG_ASSET_FLAGS_GRAY8        0x0100u /* 8-bit grayscale PNG descriptor flags */
+#define FW_ICON_NLOG_SOLID              2681u   /* 0x0A79: 64x32 N-LOG solid (white fg) */
+#define FW_ICON_NLOG_OUTLINE            2682u   /* 0x0A7A: 68x36 N-LOG outline (black 2px halo) */
+#define FW_ICON_ASSIST_SOLID            2724u   /* 0x0AA4: 64x32 (ASSIST) solid (white fg) */
+#define FW_ICON_ASSIST_OUTLINE          2725u   /* 0x0AA5: 68x36 (ASSIST) outline (black 2px halo) */
+#define FW_ICON_ASSIST_IMENU            5955u   /* 0x1743: 72x36 (ASSIST) i-menu icon */
+
+/* ---- Stock Z5 II C1.20 LiveView HUD ASSIST Slot Visibility (Slots 43, 44, 63) ---- */
+#define FW_HUD_SLOT_VIEW_ASSIST_STATE   0x15u   /* HUD state slot: View Assist active boolean */
+#define FW_HUD_SLOT_ASSIST              0x45u   /* HUD icon slot: (ASSIST) badge below A */
+#define FW_HUD_STATE_ASSIST_VIS_VA      0x0A03435E28ULL /* [0x0A03435E08 + 0x20]: cached View Assist vis */
+#define FW_HUD_STATE_G11_VA             0x0A03435F49ULL /* [0x0A03435E08 + 0x141]: cached g11 flag */
+#define FW_HUD_PREV_G11_VA              0x0A03436605ULL /* [0x0A034364C4 + 0x141]: prev g11 dirty compare */
+#define FW_HUD_SLOT_45_DIRTY_VA         0x0A02835BD8ULL /* slot 0x45 dirty flag (checked by 0x40431c24) */
+#define FW_HUD_SLOT_45_E0_VA            0x0A0283FD80ULL /* slot 0x45 outline entry: +0=dirty, +1=visible */
+#define FW_HUD_SLOT_45_E1_VA            0x0A0283FDD0ULL /* slot 0x45 solid entry:   +0=dirty, +1=visible */
+#define FW_HUD_SET_SLOT_VIS_VA          0x4041B1DCULL   /* void (u32 slot, u32 vis) */
+#define FW_HUD_GET_SLOT_VIS_VA          0x404197F4ULL   /* u32 (u32 slot) */
+
+/* ---- Stock Z5 II C1.20 Decoded PNG Bitmap Cache (0x402fbbcc -> 0x0A02FBA6B8 + 0x10) ---- */
+#define FW_PNG_CACHE_LIST_VA            0x0A02FBA6C8ULL /* Linked list of {u32 icon_id, ...} */
+
 #endif /* Z52_HUD_ADDRS_H */
