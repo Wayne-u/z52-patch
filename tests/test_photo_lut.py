@@ -567,10 +567,11 @@ static inline void z52_mem_dcache_clean_inv(const void *addr, uint64_t len) {
 #define Z52_ZLUT_GRID_SIZE     17u
 #define Z52_ZLUT_CS_YCBCR      1u
 #define Z52_ZLUT_TABLE_BYTES   14739u
-#define Z52_ZLUT_V1_HDR_SIZE   16u
-#define Z52_ZLUT_V1_FILE_SIZE  14755u
-#define Z52_ZLUT_V2_HDR_SIZE   64u
-#define Z52_ZLUT_V2_FILE_SIZE  14803u
+#define Z52_ZLUT_VA_BUNDLE_SIZE  448u
+#define Z52_ZLUT_VA_BUNDLE_MAGIC 0x56414654u
+#define Z52_ZLUT_V3_HDR_SIZE     64u
+#define Z52_ZLUT_V3_FILE_SIZE    15251u
+#define Z52_ZLUT_FLAG_VA_PREFIT  (1u << 2)
 #define Z52_ZLUT_NAME_MAX      32u
 #define Z52_ZLUT_SHORT_MAX     8u
 #define Z52_LUT_KIND_PHOTO     0u
@@ -800,8 +801,8 @@ uint32_t       g_osd_flush_calls = 0u;
 uint64_t       g_mock_disp_osd_color_va[2] = {0, 0};
 uint64_t       g_mock_disp_osd_alpha_va[2] = {0, 0};
 
-/* Mock VFS slot files (raw .ZLUT v1/v2 blobs per slot 1..8) */
-static uint8_t  g_vfs_slot_raw[8][Z52_ZLUT_V2_FILE_SIZE];
+/* Mock VFS slot files (raw .ZLUT v3 blobs per slot 1..8) */
+static uint8_t  g_vfs_slot_raw[8][Z52_ZLUT_V3_FILE_SIZE];
 static uint32_t g_vfs_slot_len[8];
 static uint8_t  g_vfs_slot_src[8];
 
@@ -845,27 +846,20 @@ static uint32_t san_ascii(const uint8_t *src, uint32_t slen, char *dst, uint32_t
 }
 
 int32_t z52_lut_parse_zlut(const uint8_t *raw, uint32_t raw_len, const uint8_t **out_table, z52_lut_meta_t *out_meta) {
-    if (!raw || !out_table || raw_len < Z52_ZLUT_V1_FILE_SIZE) return Z52_LUT_ERR_BAD_HDR;
+    if (!raw || !out_table || raw_len != Z52_ZLUT_V3_FILE_SIZE) return Z52_LUT_ERR_BAD_HDR;
     uint32_t magic = rd32(raw), hdr_crc = rd32(raw + 12);
     uint16_t ver = rd16(raw + 4), grid = rd16(raw + 6), cs = rd16(raw + 8), hsz = rd16(raw + 10);
-    if (magic != Z52_ZLUT_MAGIC || grid != Z52_ZLUT_GRID_SIZE || cs != Z52_ZLUT_CS_YCBCR) return Z52_LUT_ERR_BAD_HDR;
-    z52_lut_meta_t m; memset(&m, 0, sizeof(m)); m.version = ver;
-    const uint8_t *pl = NULL;
-    if (ver == 1u) {
-        if (raw_len != Z52_ZLUT_V1_FILE_SIZE || (hsz != 0u && hsz != 16u)) return Z52_LUT_ERR_BAD_HDR;
-        pl = raw + 16u;
-        uint32_t c = z52_lut_crc32(pl, Z52_ZLUT_TABLE_BYTES);
-        if (hdr_crc != 0u && c != hdr_crc) return Z52_LUT_ERR_BAD_CRC;
-        m.crc32 = c;
-    } else if (ver == 2u) {
-        if (raw_len != Z52_ZLUT_V2_FILE_SIZE || hsz != 64u) return Z52_LUT_ERR_BAD_HDR;
-        pl = raw + 64u;
-        uint32_t c = z52_lut_crc32(pl, Z52_ZLUT_TABLE_BYTES);
-        if (c != hdr_crc) return Z52_LUT_ERR_BAD_CRC;
-        m.crc32 = c; m.flags = rd32(raw + 0x38u);
-        if (san_ascii(raw + 0x10u, 32u, m.name, 31u) > 0u) m.has_name = 1u;
-        san_ascii(raw + 0x30u, 8u, m.short_name, 6u);
-    } else return Z52_LUT_ERR_BAD_HDR;
+    if (magic != Z52_ZLUT_MAGIC || ver != 3u || grid != Z52_ZLUT_GRID_SIZE ||
+        cs != Z52_ZLUT_CS_YCBCR || hsz != Z52_ZLUT_V3_HDR_SIZE) return Z52_LUT_ERR_BAD_HDR;
+    const uint8_t *pl = raw + Z52_ZLUT_V3_HDR_SIZE;
+    uint32_t c = z52_lut_crc32(pl, Z52_ZLUT_TABLE_BYTES);
+    if (c != hdr_crc) return Z52_LUT_ERR_BAD_CRC;
+    const uint8_t *va = pl + Z52_ZLUT_TABLE_BYTES;
+    if (rd32(va + 0u) != Z52_ZLUT_VA_BUNDLE_MAGIC || rd32(va + 4u) != c) return Z52_LUT_ERR_BAD_HDR;
+    z52_lut_meta_t m; memset(&m, 0, sizeof(m));
+    m.version = 3u; m.crc32 = c; m.flags = rd32(raw + 0x38u) | Z52_ZLUT_FLAG_VA_PREFIT;
+    if (san_ascii(raw + 0x10u, 32u, m.name, 31u) > 0u) m.has_name = 1u;
+    san_ascii(raw + 0x30u, 8u, m.short_name, 6u);
     *out_table = pl;
     if (out_meta) *out_meta = m;
     return Z52_LUT_OK;
@@ -898,29 +892,29 @@ void z52_lut_format_slot_label(uint32_t slot, const char *raw_name, const char *
     }
 }
 
-/* Helper: build a constant-output .ZLUT v2 or v1 blob */
-static void make_const_zlut(uint8_t *dst, uint32_t *out_len, int v2,
+/* Helper: build a constant-output .ZLUT v3 blob */
+static void make_const_zlut(uint8_t *dst, uint32_t *out_len,
                             uint8_t cy, uint8_t ccb, uint8_t ccr,
                             const char *name, const char *short_name) {
-    uint32_t hsz = v2 ? 64u : 16u;
-    memset(dst, 0, hsz + Z52_ZLUT_TABLE_BYTES);
-    uint8_t *pl = dst + hsz;
+    memset(dst, 0, Z52_ZLUT_V3_FILE_SIZE);
+    uint8_t *pl = dst + Z52_ZLUT_V3_HDR_SIZE;
     for (uint32_t i = 0u; i < Z52_ZLUT_TABLE_BYTES; i += 3u) {
         pl[i] = cy; pl[i + 1u] = ccb; pl[i + 2u] = ccr;
     }
     uint32_t crc = z52_lut_crc32(pl, Z52_ZLUT_TABLE_BYTES);
     wr32(dst + 0, Z52_ZLUT_MAGIC);
-    wr16(dst + 4, v2 ? 2u : 1u);
+    wr16(dst + 4, 3u);
     wr16(dst + 6, 17u);
     wr16(dst + 8, 1u);
-    wr16(dst + 10, v2 ? 64u : 0u);
+    wr16(dst + 10, Z52_ZLUT_V3_HDR_SIZE);
     wr32(dst + 12, crc);
-    if (v2) {
-        if (name) snprintf((char *)(dst + 0x10), 32u, "%s", name);
-        if (short_name) snprintf((char *)(dst + 0x30), 8u, "%s", short_name);
-        wr32(dst + 0x38, 1u);
-    }
-    *out_len = hsz + Z52_ZLUT_TABLE_BYTES;
+    if (name) snprintf((char *)(dst + 0x10), 32u, "%s", name);
+    if (short_name) snprintf((char *)(dst + 0x30), 8u, "%s", short_name);
+    wr32(dst + 0x38, 1u | Z52_ZLUT_FLAG_VA_PREFIT);
+    uint8_t *va = pl + Z52_ZLUT_TABLE_BYTES;
+    wr32(va + 0u, Z52_ZLUT_VA_BUNDLE_MAGIC);
+    wr32(va + 4u, crc);
+    *out_len = Z52_ZLUT_V3_FILE_SIZE;
 }
 
 static void mmio_wr(uint8_t *base, uint32_t off, uint32_t val) {
@@ -979,12 +973,12 @@ int main(void) {
     assert(st->slot_crc[0] != 0u && st->slot_crc[1] != 0u && st->slot_crc[2] != 0u);
     assert(st->slot_crc[3] == 0u);
 
-    /* 2. Stage .ZLUT v2 override on Slot 1 ("SwapRB"), .ZLUT v2 on Slot 4 ("GreenTint"), .ZLUT v1 on Slot 5 */
-    make_const_zlut(g_vfs_slot_raw[0], &g_vfs_slot_len[0], 1, 111u, 120u, 130u, "SwapRB", "SwapRB");
+    /* 2. Stage .ZLUT v3 override on Slot 1 ("SwapRB"), named Slot 4 ("GreenTint"), unnamed Slot 5 */
+    make_const_zlut(g_vfs_slot_raw[0], &g_vfs_slot_len[0], 111u, 120u, 130u, "SwapRB", "SwapRB");
     g_vfs_slot_src[0] = Z52_LUT_SRC_QEMU_VFS;
-    make_const_zlut(g_vfs_slot_raw[3], &g_vfs_slot_len[3], 1, 200u, 90u, 160u, "GreenTint", "Green");
+    make_const_zlut(g_vfs_slot_raw[3], &g_vfs_slot_len[3], 200u, 90u, 160u, "GreenTint", "Green");
     g_vfs_slot_src[3] = Z52_LUT_SRC_SD_A;
-    make_const_zlut(g_vfs_slot_raw[4], &g_vfs_slot_len[4], 0, 50u, 128u, 128u, NULL, NULL);
+    make_const_zlut(g_vfs_slot_raw[4], &g_vfs_slot_len[4], 50u, 128u, 128u, NULL, NULL);
     g_vfs_slot_src[4] = Z52_LUT_SRC_SD_B;
 
     /* Bump VFS generation -> tick auto-rescans! */
@@ -1007,7 +1001,7 @@ int main(void) {
 
     /* 3. Corrupt Slot 1 CRC -> load_errors increments AND live SwapRB table + label stay intact! */
     uint32_t prev_s1_crc = st->slot_crc[0];
-    g_vfs_slot_raw[0][Z52_ZLUT_V2_FILE_SIZE - 1u] ^= 0xFFu;
+    g_vfs_slot_raw[0][Z52_ZLUT_V3_HDR_SIZE + Z52_ZLUT_TABLE_BYTES - 1u] ^= 0xFFu;
     st->rescan_req = 1u;
     z52_photo_lut_tick();
     assert(st->rescan_req == 0u);
@@ -1046,14 +1040,14 @@ int main(void) {
     assert(st->persist_loaded == 1u);
     assert(g_mock_armed == 1);
 
-    /* Simulate legacy Word 1 migration when Word 2 is factory-empty */
+    /* Word 2 factory-empty defaults to OFF regardless of Word 1 reserved bits 4..5 */
     memset(g_mock_photo_state, 0, sizeof(g_mock_photo_state));
     g_mock_persist_word2 = 0x00000077u; /* factory empty */
-    g_mock_persist_word1 = z52_persist_encode_word(0x5Au, (uint16_t)(2u << Z52_PERSIST_LUT_SHIFT));
+    g_mock_persist_word1 = z52_persist_encode_word(0x5Au, (uint16_t)(2u << 4));
     g_mock_armed = 0;
-    assert(z52_photo_lut_menu_get() == 2u);
-    assert(st->persist_loaded == 1u);
-    assert(g_mock_armed == 1);
+    assert(z52_photo_lut_menu_get() == 0u);
+    assert(st->persist_loaded == 0u);
+    assert(g_mock_armed == 0);
 
     /* 6. Empty slot 6 pass-through: clears lv.photo_lut_va cleanly (zero crash, zero tint) */
     z52_photo_lut_menu_on_open(); /* rescan so Slot 4=GreenTint, Slot 6=Empty */

@@ -185,20 +185,6 @@ static void photo_lut_sync_from_persist(void) {
         if (m != Z52_PHOTO_LUT_MODE_OFF) {
             z52_gate_arm_from_menu();
         }
-        return;
-    }
-
-    /* Legacy migration: if Word 2 is factory-empty, adopt non-zero 0..3 from Word 1 (0x0F0B) */
-    uint16_t raw1 = 0u;
-    if (z52_persist_read_raw(&raw1) && st->mode == Z52_PHOTO_LUT_MODE_OFF) {
-        uint32_t m = ((uint32_t)raw1 >> Z52_PERSIST_LUT_SHIFT) & Z52_PERSIST_LUT_MASK;
-        if (m >= 1u && m <= Z52_PHOTO_LUT_BUILTIN_COUNT) {
-            st->persist_loaded = 1u;
-            st->mode           = m;
-            st->tick_div       = 0u;
-            photo_lut_dmb_ishst();
-            z52_gate_arm_from_menu();
-        }
     }
 }
 

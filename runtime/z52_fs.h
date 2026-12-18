@@ -77,7 +77,7 @@ static inline volatile z52_qemu_sd_mailbox_t *z52_qemu_sd_mailbox(void) {
  * Companion QEMU Multi-File Virtual FS ("QSD2") at the top 4 KB of the staging page
  * (0x0A165EF000..0x0A165EFFFF), keeping "QSD1" at 0x0A165E0000 100% unchanged.
  *
- * Host tools stage up to 32 files (e.g., 8 Photo + 7 Video .ZLUT v2 files) in DRAM
+ * Host tools stage up to 32 files (e.g., 8 Photo + 7 Video .ZLUT v3 files) in DRAM
  * (0x0A18200000+) and populate this 2,112-byte directory, bumping `generation` on update.
  */
 #define Z52_QEMU_VFS_VA             0x0A165EF000ULL

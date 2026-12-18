@@ -2,11 +2,10 @@
 """Convert Adobe .cube 3D LUT files (17^3, 33^3, 65^3) into compact 17^3 YCbCr->YCbCr tables.
 
 Supports:
-  - Converting a .cube file to a .ZLUT v2 binary (default, 64 B header + 14,739 B = 14,803 B),
-    legacy .ZLUT v1 binary (--v1, 16 B header + 14,739 B = 14,755 B), or C header (.h)
+  - Converting a .cube file to a .ZLUT v3 binary (15,251 B: 64 B header + 14,739 B table + 448 B DISP VA bundle) or C header (.h)
   - Generating the 3 built-in Z5 II Photo 3D LUTs into features/photo/photo_lut/photo_lut_tables.h
     via `--gen-builtin`
-  - Generating an automated QA test pack (8 Photo + 7 Video .ZLUT v2 files) via
+  - Generating an automated QA test pack (8 Photo + 7 Video .ZLUT v3 files) via
     `--gen-test-pack <dir>`
 
 Grid convention (matches fixed-point C trilinear lookup in runtime/z52_lut_io.c):
@@ -64,7 +63,7 @@ class CubeLut:
 
 @dataclass(frozen=True)
 class ZlutFile:
-    """Parsed .ZLUT v1, v2, or v3 binary container."""
+    """Parsed .ZLUT v3 binary container."""
 
     version: int
     grid: int
@@ -361,74 +360,6 @@ def derive_short_name(title: str, max_chars: int = ZLUT_SHORT_MAX_CHARS) -> str:
 def _encode_fixed_ascii(text: str, field_len: int, max_chars: int) -> bytes:
     encoded = _sanitize_ascii_str(text, max_chars).encode("ascii")
     return encoded + bytes(field_len - len(encoded))
-
-
-def pack_zlut(table: bytes) -> bytes:
-    """Pack a 17^3 YCbCr table into the legacy .ZLUT v1 binary container (14,755 bytes)."""
-    if len(table) != TABLE_BYTES:
-        raise ValueError(f"Expected {TABLE_BYTES} bytes, got {len(table)}")
-    crc = zlib.crc32(table) & 0xFFFFFFFF
-    header = struct.pack(
-        "<4sHHHHI",
-        ZLUT_MAGIC,
-        ZLUT_VERSION_V1,
-        GRID_SIZE,
-        ZLUT_CS_YCBCR_BT601_FULL,
-        0,
-        crc,
-    )
-    return header + table
-
-
-pack_zlut_v1 = pack_zlut
-
-
-def pack_zlut_v2(
-    table: bytes,
-    name: str = "",
-    short_name: str = "",
-    flags: int = ZLUT_FLAG_PHOTO | ZLUT_FLAG_VIDEO,
-) -> bytes:
-    """Pack a 17^3 YCbCr table into the .ZLUT v2 binary container (64 B header + 14,739 B = 14,803 B).
-
-    Header layout (little-endian, 64 bytes):
-      +0x00 u32  magic       = 0x54554C5A ("ZLUT")
-      +0x04 u16  version     = 2
-      +0x06 u16  grid        = 17
-      +0x08 u16  cs          = 1 (BT.601 full-range YCbCr)
-      +0x0A u16  hdr_size    = 64
-      +0x0C u32  crc32       = IEEE 802.3 CRC-32 over 14,739 B payload
-      +0x10 char name[32]    = NUL-terminated ASCII display title
-      +0x30 char short_name[8] = <=6 char NUL-terminated ASCII parent label
-      +0x38 u32  flags       = bit0=photo, bit1=video
-      +0x3C u32  reserved    = 0
-    """
-    if len(table) != TABLE_BYTES:
-        raise ValueError(f"Expected {TABLE_BYTES} bytes, got {len(table)}")
-    crc = zlib.crc32(table) & 0xFFFFFFFF
-    clean_name = _sanitize_ascii_str(name, ZLUT_NAME_MAX_CHARS)
-    clean_short = (
-        _sanitize_ascii_str(short_name, ZLUT_SHORT_MAX_CHARS)
-        if short_name
-        else derive_short_name(clean_name, ZLUT_SHORT_MAX_CHARS)
-    )
-    name_field = _encode_fixed_ascii(clean_name, ZLUT_NAME_FIELD_LEN, ZLUT_NAME_MAX_CHARS)
-    short_field = _encode_fixed_ascii(clean_short, ZLUT_SHORT_FIELD_LEN, ZLUT_SHORT_MAX_CHARS)
-    header = struct.pack(
-        "<4sHHHHI32s8sII",
-        ZLUT_MAGIC,
-        ZLUT_VERSION_V2,
-        GRID_SIZE,
-        ZLUT_CS_YCBCR_BT601_FULL,
-        ZLUT_HDR_SIZE_V2,
-        crc,
-        name_field,
-        short_field,
-        flags & 0xFFFFFFFF,
-        0,
-    )
-    assert len(header) == ZLUT_HDR_SIZE_V2
-    return header + table
 
 
 def pack_zlut_v3(
@@ -1323,7 +1254,7 @@ TEST_PACK_VIDEO_PRESETS: tuple[
 
 
 def generate_test_pack(out_dir: Path) -> list[dict[str, object]]:
-    """Generate 8 Photo + 7 Video distinct .ZLUT v2 files under <out_dir>/Z52/LUTS/{PHOTO,VIDEO}/."""
+    """Generate 8 Photo + 7 Video distinct .ZLUT v3 files under <out_dir>/Z52/LUTS/{PHOTO,VIDEO}/."""
     root = Path(out_dir)
     results: list[dict[str, object]] = []
 
@@ -1419,7 +1350,7 @@ def _resolve_slot_output_path(output: Path | None, slot: int, kind: str) -> Path
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Convert Adobe .cube 3D LUTs to Z5 II 17^3 YCbCr .ZLUT v2 (or v1 / C headers)."
+        description="Convert Adobe .cube 3D LUTs to Z5 II 17^3 YCbCr .ZLUT v3 (or C headers)."
     )
     parser.add_argument("input", nargs="?", type=Path, help="Input .cube 3D LUT file")
     parser.add_argument(
@@ -1441,13 +1372,13 @@ def main(argv: list[str] | None = None) -> int:
         "--name",
         dest="title",
         default=None,
-        help="Display title stored in .ZLUT v2 header (up to 31 ASCII chars; defaults to .cube TITLE)",
+        help="Display title stored in .ZLUT v3 header (up to 31 ASCII chars; defaults to .cube TITLE)",
     )
     parser.add_argument(
         "--short-name",
         dest="short_name",
         default=None,
-        help="Short parent-menu label stored in .ZLUT v2 header (<=6 ASCII chars; auto-derived if omitted)",
+        help="Short parent-menu label stored in .ZLUT v3 header (<=6 ASCII chars; auto-derived if omitted)",
     )
     parser.add_argument(
         "--slot",
@@ -1461,7 +1392,7 @@ def main(argv: list[str] | None = None) -> int:
         "--kind",
         choices=("photo", "video"),
         default=None,
-        help="Target LUT kind (sets v2 flags bit0=photo / bit1=video and directory for --slot)",
+        help="Target LUT kind (sets flags bit0=photo / bit1=video and directory for --slot)",
     )
     parser.add_argument("--symbol", default="k_z52_custom_lut", help="C array symbol name when writing .h")
     parser.add_argument(
@@ -1474,14 +1405,14 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         metavar="DIR",
         default=None,
-        help="Generate 8 Photo + 7 Video visually distinct .ZLUT v2 QA files under DIR/Z52/LUTS/{PHOTO,VIDEO}/",
+        help="Generate 8 Photo + 7 Video visually distinct .ZLUT v3 QA files under DIR/Z52/LUTS/{PHOTO,VIDEO}/",
     )
     parser.add_argument(
         "--inspect",
         type=Path,
         metavar="ZLUT",
         default=None,
-        help="Inspect and verify CRC32 of an existing .ZLUT v1/v2 file",
+        help="Inspect and verify CRC32 and VA pre-fit bundle of an existing .ZLUT v3 file",
     )
     args = parser.parse_args(argv)
 
@@ -1510,7 +1441,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"  [{item['kind']:5s} S{item['slot']}] {item['rel_path']} "
                 f"({item['size']} B, crc={item['crc32']}, name={item['name']!r}, short={item['short_name']!r})"
             )
-        print(f"Generated {len(items)} .ZLUT v2 files under {args.gen_test_pack}")
+        print(f"Generated {len(items)} .ZLUT v3 files under {args.gen_test_pack}")
         return 0
 
     if not args.input:

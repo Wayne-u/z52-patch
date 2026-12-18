@@ -250,12 +250,6 @@ int32_t z52_lut_load_slot(uint32_t kind, uint32_t slot, z52_lut_meta_t *out_meta
     uint8_t  src_code = Z52_LUT_SRC_NONE;
     int32_t  read_err = Z52_LUT_ERR_NOT_FOUND;
 
-    static const char *const k_legacy_video_slot2[3] = {
-        "Z52\\LUTS\\LOG_LUT.ZLUT",
-        "Z52\\LUTS\\LOG_LUT.ZLT",
-        "Z52\\LUTS\\LOG_LU~1.ZLU",
-    };
-
     char path_buf[40];
 
     /* 1. Probe QSD2 multi-file VFS directly first */
@@ -270,20 +264,6 @@ int32_t z52_lut_load_slot(uint32_t kind, uint32_t slot, z52_lut_meta_t *out_meta
         if (qrc != Z52_LUT_ERR_NOT_FOUND) {
             read_err = qrc;
             break;
-        }
-    }
-    if (read_err == Z52_LUT_ERR_NOT_FOUND && kind == Z52_LUT_KIND_VIDEO && slot == 2u) {
-        for (uint32_t v = 0u; v < 3u; v++) {
-            int32_t qrc = lut_qsd2_read(k_legacy_video_slot2[v], scratch, Z52_LUT_SCRATCH_SIZE, &got_len);
-            if (qrc == Z52_LUT_OK) {
-                src_code = Z52_LUT_SRC_QEMU_VFS;
-                read_err = Z52_LUT_OK;
-                break;
-            }
-            if (qrc != Z52_LUT_ERR_NOT_FOUND) {
-                read_err = qrc;
-                break;
-            }
         }
     }
 
@@ -307,28 +287,6 @@ int32_t z52_lut_load_slot(uint32_t kind, uint32_t slot, z52_lut_meta_t *out_meta
             if (frc == Z52_FS_ERR_READ) {
                 read_err = Z52_LUT_ERR_READ;
                 break;
-            }
-        }
-        if (read_err == Z52_LUT_ERR_NOT_FOUND && kind == Z52_LUT_KIND_VIDEO && slot == 2u) {
-            for (uint32_t v = 0u; v < 3u; v++) {
-                char drive = 0;
-                int32_t frc = z52_fs_read_file(
-                    k_legacy_video_slot2[v], scratch, Z52_LUT_SCRATCH_SIZE, &got_len, &drive);
-                if (frc == Z52_FS_OK) {
-                    src_code = (drive == 'A') ? Z52_LUT_SRC_SD_A
-                             : (drive == 'B') ? Z52_LUT_SRC_SD_B
-                             : Z52_LUT_SRC_QEMU_VFS;
-                    read_err = Z52_LUT_OK;
-                    break;
-                }
-                if (frc == Z52_FS_ERR_TOO_LARGE) {
-                    read_err = Z52_LUT_ERR_BAD_HDR;
-                    break;
-                }
-                if (frc == Z52_FS_ERR_READ) {
-                    read_err = Z52_LUT_ERR_READ;
-                    break;
-                }
             }
         }
     }

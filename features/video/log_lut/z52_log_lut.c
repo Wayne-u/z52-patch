@@ -18,7 +18,7 @@
  *   - NEVER sets lv->log_lut_va (no CPU pixel loop in z52_lv_pipe).
  *   - Slot 1 (Rec.709): engages EXPEED 7 Mode-1 View Assist using the active baseline
  *     registered with runtime/z52_disp_va (Stock N-Log / Multi-Log S-Log3 / Log3G10).
- *   - Slots 2..8 (Custom .ZLUT): fitted ONCE per load/select via z52_disp_va_fit_zlut()
+ *   - Slots 2..8 (Custom .ZLUT v3): host pre-fitted 448 B DISP VA bundle copied directly
  *     into slot tail cache (+0x3C00), applied to Mode-1 in Video Log or Mode-0 in Video SDR.
  */
 

@@ -33,7 +33,7 @@
 #define Z52_LUT_VIDEO_SLOT_MAX    8u
 
 #define Z52_LUT_SCRATCH_VA        0x0A165DC000ULL
-#define Z52_LUT_SCRATCH_SIZE      0x00003FFCu  /* 16,380 B (>= 14,803 B .ZLUT v2) */
+#define Z52_LUT_SCRATCH_SIZE      0x00003FFCu  /* 16,380 B (>= 15,251 B .ZLUT v3) */
 /* Placed in zeroed-on-boot/resume core state RAM (z52_core_ram_t.lut_scratch_lock at +0x98),
  * because Loader-mode cold boot only copies ROM up to 0x40900000 and leaves 0x0A165A0000..0x0A165DFFFF
  * uninitialized on real LPDDR4 hardware. */
@@ -76,9 +76,9 @@
 typedef struct z52_lut_meta {
     uint32_t crc32;
     uint32_t flags;
-    uint16_t version;                     /* 1 or 2 */
+    uint16_t version;                     /* 3 */
     uint8_t  source;                      /* Z52_LUT_SRC_* */
-    uint8_t  has_name;                    /* 1 if v2 header supplied a non-empty name */
+    uint8_t  has_name;                    /* 1 if header supplied a non-empty name */
     char     name[Z52_ZLUT_NAME_MAX];     /* Sanitized NUL-terminated ASCII */
     char     short_name[Z52_ZLUT_SHORT_MAX]; /* Sanitized <=6 char NUL-terminated ASCII */
 } z52_lut_meta_t;
@@ -232,7 +232,7 @@ static inline void z52_lut_trilinear_17(
 /* Compute IEEE 802.3 CRC32 over `len` bytes. */
 uint32_t z52_lut_crc32(const uint8_t *buf, uint32_t len);
 
-/* Validate an in-memory .ZLUT v1 (14,755 B) or v2 (14,803 B) buffer and verify CRC32.
+/* Validate an in-memory .ZLUT v3 (15,251 B) buffer and verify CRC32 and VA bundle bounds.
  * On Z52_LUT_OK, sets `*out_table` to the 14,739B payload inside `raw` and fills `*out_meta`. */
 int32_t  z52_lut_parse_zlut(
     const uint8_t  *raw,

@@ -20,7 +20,7 @@
  * Word 1 (0x0F0B) 13-bit payload allocation:
  *   bits  0.. 1 : False color mode     (Z52_PERSIST_FC_*)
  *   bits  2.. 3 : Shutter sound preset (Z52_PERSIST_SHUTTER_*)
- *   bits  4.. 5 : Legacy 2-bit LUT     (Z52_PERSIST_LUT_*, retained for migration)
+ *   bits  4.. 5 : Reserved (unused)
  *   bits  6.. 7 : N-RAW bitrate tier   (Z52_PERSIST_NRAW_TIER_*)
  *   bits  8.. 9 : Multi-Log mode       (Z52_PERSIST_LOG_*)
  *   bits 10..11 : N-RAW OpenGate mode  (Z52_PERSIST_OPENGATE_*)
@@ -40,8 +40,6 @@
 #define Z52_PERSIST_FC_MASK         0x3u
 #define Z52_PERSIST_SHUTTER_SHIFT   2u
 #define Z52_PERSIST_SHUTTER_MASK    0x3u
-#define Z52_PERSIST_LUT_SHIFT       4u
-#define Z52_PERSIST_LUT_MASK        0x3u
 #define Z52_PERSIST_NRAW_TIER_SHIFT 6u
 #define Z52_PERSIST_NRAW_TIER_MASK  0x3u
 #define Z52_PERSIST_LOG_SHIFT       8u
@@ -154,31 +152,19 @@ static inline int z52_persist_classify_word(uint32_t word, uint16_t *out_payload
     return Z52_PERSIST_WORD_VALID;
 }
 
-/* Seed a newly initialized Word 2 payload from Word 1's legacy 2-bit Photo LUT
- * (bits 4..5, values 1..3) ONLY when Word 2 is not yet valid (factory-empty or
- * corrupt). Once Word 2 is valid (including explicit Photo LUT == 0 / OFF),
- * Word 1 is never consulted again. */
-static inline uint16_t z52_persist2_seed_payload(uint32_t word2, uint32_t word1) {
+/* Return the existing valid Word 2 payload, or a fresh magic-only base payload. */
+static inline uint16_t z52_persist2_seed_payload(uint32_t word2) {
     uint16_t payload2 = Z52_PERSIST_MAGIC_VAL;
     if (z52_persist_classify_word(word2, &payload2) == Z52_PERSIST_WORD_VALID) {
         return payload2;
     }
-    uint16_t payload1 = 0u;
-    if (z52_persist_classify_word(word1, &payload1) == Z52_PERSIST_WORD_VALID) {
-        uint32_t legacy_lut = ((uint32_t)payload1 >> Z52_PERSIST_LUT_SHIFT) & Z52_PERSIST_LUT_MASK;
-        if (legacy_lut >= 1u && legacy_lut <= 3u) {
-            payload2 = (uint16_t)(payload2 |
-                ((legacy_lut & Z52_PERSIST2_PHOTO_LUT_MASK) << Z52_PERSIST2_PHOTO_LUT_SHIFT));
-        }
-    }
-    return payload2;
+    return Z52_PERSIST_MAGIC_VAL;
 }
 
-/* Compute an updated Word 2 preserving stock low 8 bits, other fields, magic,
- * CRC-8, and any unmigrated legacy Photo LUT from the paired Word 1. */
+/* Compute an updated Word 2 preserving stock low 8 bits, other fields, magic, and CRC-8. */
 static inline uint32_t z52_persist2_update_word(
-    uint32_t old_word2, uint32_t word1, uint32_t shift, uint32_t mask, uint32_t val) {
-    uint16_t base_payload = z52_persist2_seed_payload(old_word2, word1);
+    uint32_t old_word2, uint32_t shift, uint32_t mask, uint32_t val) {
+    uint16_t base_payload = z52_persist2_seed_payload(old_word2);
     uint32_t updated = ((uint32_t)base_payload & ~(mask << shift)) | ((val & mask) << shift);
     uint16_t final_payload = (uint16_t)((updated & ~Z52_PERSIST_MAGIC_MASK) | Z52_PERSIST_MAGIC_VAL);
     return z52_persist_encode_word(old_word2, final_payload);
@@ -209,10 +195,9 @@ static inline int z52_persist2_try_stage_field(
     uint32_t old = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     *dirty = 0;
     for (unsigned i = 0; i < 8; ++i) {
-        uint32_t first = *(volatile const uint32_t *)(uintptr_t)FW_PERSIST_WORD_VA;
-        uint16_t payload = z52_persist2_seed_payload(old, first);
+        uint16_t payload = z52_persist2_seed_payload(old);
         if (((payload >> shift) & mask) == (val & mask)) return 1;
-        uint32_t next = z52_persist2_update_word(old, first, shift, mask, val);
+        uint32_t next = z52_persist2_update_word(old, shift, mask, val);
         if (__atomic_compare_exchange_n(slot, &old, next, 1, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             *dirty = 1;
             return 1;
@@ -221,15 +206,14 @@ static inline int z52_persist2_try_stage_field(
     return 0;
 }
 
-/* Atomically update a bit-field in Word 2 (preserving stock bits 0..7, other fields,
- * and unmigrated legacy Photo LUT from Word 1 on first init) and flush SNOR. */
+/* Atomically update a bit-field in Word 2 (preserving stock bits 0..7 and other fields)
+ * and flush SNOR. */
 static inline void z52_persist2_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
     uint32_t *slot = (uint32_t *)(uintptr_t)FW_PERSIST_WORD2_VA;
     uint32_t old_w = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 
     for (uint32_t tries = 0u; tries < 8u; tries++) {
-        uint32_t word1 = *(volatile const uint32_t *)(uintptr_t)FW_PERSIST_WORD_VA;
-        uint32_t new_w = z52_persist2_update_word(old_w, word1, shift, mask, val);
+        uint32_t new_w = z52_persist2_update_word(old_w, shift, mask, val);
         if (new_w == old_w) {
             break;
         }

@@ -524,7 +524,7 @@ def normalize_vfs_rel_path(rel_path: str) -> str:
 
 
 def collect_vfs_dir_files(sd_root: Path) -> list[tuple[str, Path]]:
-    """Discover Z52/LUTS/{PHOTO,VIDEO}/*.ZLUT (and .ZLT / legacy LOG_LUT.ZLUT) under sd_root."""
+    """Discover Z52/LUTS/{PHOTO,VIDEO}/*.ZLUT (and .ZLT) under sd_root."""
     root = Path(sd_root)
     if not root.is_dir():
         raise FileNotFoundError(f"SD root directory not found: {root}")
@@ -548,16 +548,6 @@ def collect_vfs_dir_files(sd_root: Path) -> list[tuple[str, Path]]:
                     if rel.upper() not in seen:
                         seen.add(rel.upper())
                         found.append((rel, f))
-
-    # Optional legacy Video LUT path Z52/LUTS/LOG_LUT.ZLUT
-    luts_dir = root / "Z52" / "LUTS"
-    if luts_dir.is_dir():
-        for f in sorted(luts_dir.iterdir(), key=lambda x: x.name.upper()):
-            if f.is_file() and f.name.upper() in ("LOG_LUT.ZLUT", "LOG_LUT.ZLT"):
-                rel = f"Z52\\LUTS\\{f.name.upper()}"
-                if rel.upper() not in seen:
-                    seen.add(rel.upper())
-                    found.append((rel, f))
 
     return found
 
@@ -844,7 +834,6 @@ def main(argv: list[str] | None = None) -> None:
             "payload": d1["payload"],
             "fc": (p1 >> 0) & 0x3 if d1["valid"] else 0,
             "shutter": (p1 >> 2) & 0x3 if d1["valid"] else 0,
-            "legacy_lut": (p1 >> 4) & 0x3 if d1["valid"] else 0,
             "nraw_tier": (p1 >> 6) & 0x3 if d1["valid"] else 0,
             "log": (p1 >> 8) & 0x3 if d1["valid"] else 0,
             "opengate": (p1 >> 10) & 0x3 if d1["valid"] else 0,

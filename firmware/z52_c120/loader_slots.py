@@ -7,8 +7,6 @@ slot 62 = settings_save, slot 63 = unassigned hole).
 
 Rules:
   - Explicit stable sparse IDs sorted in ascending order (never renumbered by list index).
-  - Existing single slots preserve their exact v1 IDs (including 19 and 62).
-  - Existing shared slots take the minimum v1 ID of their merged call-site group.
   - Still/precapture logical slots occupy unused sparse IDs 30..36.
   - Pure target metadata only; validation and code generation live in Layer 2 (z52patch/wl_patch.py).
 """

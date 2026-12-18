@@ -568,7 +568,7 @@ static void og_shadow_bank_apply(
     if (size == 6u && (rate < 6u || rate > 8u)) dst[OG_RATE] = 6u;
     if (prev != tag) {
         dst[OG_RESTORE] = z52_persist2_update_word(
-            src[OG_RESTORE], src[OG_FORMAT],
+            src[OG_RESTORE],
             Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, tag);
     }
 }
@@ -579,7 +579,7 @@ static void og_live_bank_normalize(
     if (size == 6u && (rate < 6u || rate > 8u)) bank[OG_RATE] = 6u;
     if (prev != tag) {
         bank[OG_RESTORE] = z52_persist2_update_word(
-            bank[OG_RESTORE], bank[OG_FORMAT],
+            bank[OG_RESTORE],
             Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, tag);
     }
 }
