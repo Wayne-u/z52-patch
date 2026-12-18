@@ -4,6 +4,15 @@ keys_backup/
 unpacked_z52/
 dumps/
 qemu/snor_user_z52.bin
+tools/archive/
+
+# Secrets / keys
+*.key
+*.pem
+*.der
+*.p12
+.env
+.env.*
 
 # Build & runtime outputs
 build/
@@ -18,3 +27,27 @@ __pycache__/
 *.DO_NOT_FLASH
 *.bi
 *.bin
+
+# Reverse engineering / intermediate artifacts
+*.elf
+*.o
+*.a
+*.map
+*.dis
+*.raw
+*.i64
+*.idb
+*.PATCH
+*.SKIP
+
+# Media / LUT test files
+*.wav
+*.cube
+*.zlut
+
+# Editor / OS
+.vscode/
+.DS_Store
+Thumbs.db
+*.swp
+*.bak
