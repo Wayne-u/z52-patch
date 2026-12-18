@@ -5,7 +5,7 @@
 > [!WARNING]
 > **仅供研究。** 默认固件包保留 `.DO_NOT_FLASH` 后缀。`.bi` 为 EXPEED 7 MAIN 镜像，可直接用于无头/交互 QEMU 验证。打包校验通过仅表示文件结构与预期一致，不构成刷机安全保证。**当前主干已升级至 Loader v2（`abi_version=2`，`loader_id=0xf8804223`），与旧版 v1 及旧 ID 互拒，部署动态模式须重刷匹配的 `eg2270_loader.bi` 并同步替换 `SD:/Z52/WL.PATCH`。**
 
-[功能清单与路线图](docs/FEATURE_STATUS.md) · [文档索引](docs/README.md) · [架构说明](docs/ARCHITECTURE.md) · [测试与排障](docs/DEV_TESTING_AND_PITFALLS.md) · [开发规范](AGENTS.md)
+[功能清单与路线图](docs/FEATURE_STATUS.md) · [文档索引](docs/README.md) · [架构说明](docs/ARCHITECTURE.md) · [测试与排障](docs/TESTING.md) · [开发规范](AGENTS.md)
 
 ## 从哪里读起
 
@@ -48,7 +48,7 @@ Z52_CUSTOM_FIRMWARE/
 
 - **第一次新增或修改功能**：从[伪色声明](features/display/false_color/feature.py) → [回调](features/display/false_color/false_color.c) → [取景驱动](runtime/z52_lv_pipe.c)读起，再看[架构与状态分配](docs/ARCHITECTURE.md)。
 - **查看全部功能进度与待开发规划**：直接看[功能清单与路线图](docs/FEATURE_STATUS.md)。
-- **排查取景、菜单或预拍问题**：先按[现象排查](docs/DEV_TESTING_AND_PITFALLS.md#按现象排查)，再对照[IMX410 与 N-RAW](docs/reference/SENSOR_VIDEO.md)或[RAW 预拍设计](docs/RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md)。
+- **排查取景、菜单或预拍问题**：先按[现象排查](docs/PITFALLS.md#按现象排查)，再对照[IMX410 与 N-RAW](docs/reference/SENSOR_VIDEO.md)或[RAW 预拍设计](docs/reference/STILL_CAPTURE.md)。
 
 ## 快速开始
 

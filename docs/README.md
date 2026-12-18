@@ -15,7 +15,7 @@
 | 文档 | 内容 | 核对依据 |
 | --- | --- | --- |
 | [架构、Loader v2 与状态分配](ARCHITECTURE.md) | 三层架构、9 个模块入口、静态/动态 v2 构建流程、73→38 稀疏逻辑槽与 4 种挂点原语（含 `b_cond_skip`）、64 KiB 状态 RAM 与双字 SNOR | `firmware/z52_c120/loader_slots.py`、`runtime/z52_ram.h`、`z52patch/wl_patch.py` |
-| [测试与排障](DEV_TESTING_AND_PITFALLS.md) | **唯一构建数字记录**：当前 v2 核验记录、QEMU 快速验证/菜单坐标与 QMP-GDB 自动化、ROM 调用点复核、27 条故障根因与历史归档回归 | 同版 manifest、`tools/selftest.py`、`tools/z52_ctl.py` |
+| [测试与排障](TESTING.md) | **唯一构建数字记录**：当前 v2 核验记录、QEMU 快速验证/菜单坐标与 QMP-GDB 自动化、ROM 调用点复核、27 条故障根因与历史归档回归 | 同版 manifest、`tools/selftest.py`、`tools/z52_ctl.py` |
 
 ## 3. 子系统深度参考
 
@@ -30,12 +30,12 @@
 
 | 文档 | 内容 | 核对依据 |
 | --- | --- | --- |
-| [RAW 预拍与 Loader v2 架构设计](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md) | 原生画质联动交互、前后端/预拍环/HE 长度/描述符/生命周期证据、静照 P1–P6 槽与 `b_cond_skip` 设计论证、旧版卡死与修复复测 | `runtime/z52_still.{h,c}`、`features/photo/raw_precapture/`、Loader v2（按同版 manifest 配对） |
-| [RAW 预拍验收计划与实机交接](RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md) | 里程碑总览（B0→Q1+E2E 已完成，余 O1/T1/P1）、T1 六格实机取样矩阵、UI-1..UI-6 验收、三层对账、停止条件与回退流程 | [当前核验记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) |
+| [RAW 预拍与 Loader v2 架构设计](reference/STILL_CAPTURE.md) | 原生画质联动交互、前后端/预拍环/HE 长度/描述符/生命周期证据、静照 P1–P6 槽与 `b_cond_skip` 设计论证、旧版卡死与修复复测 | `runtime/z52_still.{h,c}`、`features/photo/raw_precapture/`、Loader v2（按同版 manifest 配对） |
+| [RAW 预拍验收计划与实机交接](reference/STILL_CAPTURE.md) | 里程碑总览（B0→Q1+E2E 已完成，余 O1/T1/P1）、T1 六格实机取样矩阵、UI-1..UI-6 验收、三层对账、停止条件与回退流程 | [当前核验记录](CHANGELOG.md) |
 | [RAW 预拍离线研究档案](archive/raw_precapture/D0.md) | 历史离线逆向与静照闭环原始档案：[D0 架构决策](archive/raw_precapture/D0.md) · [D0 静态闭环](archive/raw_precapture/D0_STATIC_CLOSURE.md) · [R1](archive/raw_precapture/R1.md) · [R2](archive/raw_precapture/R2.md) · [R3](archive/raw_precapture/R3.md) · [R4](archive/raw_precapture/R4.md) · [R5](archive/raw_precapture/R5.md) | `tools/research/` 只读复核脚本 |
 
 ## 阅读与维护约定
 
-- **新手路径**：先看[项目首页](../README.md#从哪里读起)与[功能清单](FEATURE_STATUS.md)，再读[从构建命令到相机启动](ARCHITECTURE.md#从构建命令到相机启动)。排查机身问题先查[按现象排查](DEV_TESTING_AND_PITFALLS.md#按现象排查)。
-- **单一数据源**：具体构建的 ID、体积与测试数字只在[测试与排障](DEV_TESTING_AND_PITFALLS.md)维护；功能完成度与待开发路线只在[功能清单](FEATURE_STATUS.md)汇总；专题页记录稳定结构、地址与推导依据。
+- **新手路径**：先看[项目首页](../README.md#从哪里读起)与[功能清单](FEATURE_STATUS.md)，再读[从构建命令到相机启动](ARCHITECTURE.md#从构建命令到相机启动)。排查机身问题先查[按现象排查](PITFALLS.md#按现象排查)。
+- **单一数据源**：具体构建的 ID、体积与测试数字只在[测试与排障](TESTING.md)维护；功能完成度与待开发路线只在[功能清单](FEATURE_STATUS.md)汇总；专题页记录稳定结构、地址与推导依据。
 - **验证边界**：ROM 存在表项不代表机身支持该模式，QEMU 取景与菜单结果不能替代实机持续录制、真 RAW 解码、物理写卡带宽或散热确认。
