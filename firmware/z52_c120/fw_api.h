@@ -280,7 +280,7 @@ extern void     fw_mipu_lv_s1_dual(void);
 extern void     fw_mipu_lv_s2_single(void);
 extern void     fw_mipu_lv_s2_dual(void);
 
-/* Verified Still / Pre-Release Capture / IMB helpers (D0_STATIC_CLOSURE.md §4) */
+/* Verified Still / Pre-Release Capture / IMB helpers (docs/archive/raw_precapture/D0_STATIC_CLOSURE.md §4) */
 extern uint32_t fw_prop_get_u32(uint32_t prop_id);
 extern uint32_t fw_he_strip_free(void *e_obj);
 extern uint32_t fw_imb_pool_free_query(uint32_t pid, uint32_t req_sz);

@@ -1,6 +1,6 @@
 # 原生菜单与动态文本
 
-[索引](README.md) · [N-RAW 尺寸](Z52_IMX410_SENSOR_MODES.md)
+[索引](../README.md) · [N-RAW 尺寸](SENSOR_VIDEO.md)
 
 ## 先选菜单接入方式
 
@@ -8,7 +8,7 @@
 
 ### 普通菜单从声明到回调
 
-以[伪色菜单声明](../features/display/false_color/feature.py)为例。下面是 `menu_items()` 返回列表中的一项。
+以[伪色菜单声明](../../features/display/false_color/feature.py)为例。下面是 `menu_items()` 返回列表中的一项。
 
 ```python
 MenuItemSpec(
@@ -24,16 +24,16 @@ MenuItemSpec(
 
 `target` 决定插入的菜单，`category` 表示所属功能类别。`options` 用于叶页，`short_options` 用于父页右侧。索引必须一一对应。`get_fn` 返回当前索引，`pick_fn` 接收新索引。需要按 SD 卡内容更新名称的模块还可提供 `on_open_fn`、`get_option_label_fn` 和 `get_short_label_fn`。
 
-1. [menu_catalog.py](../firmware/z52_c120/menu_catalog.py) 提供原厂页布局。构建时 [menu_gen.py](../z52patch/menu_gen.py) 读取行和事件，分配文本槽，输出 `z52_menu_gen.h`。`apply_menu_hooks()` 将页面接到生成的表。
-2. [z52_menu_kit.c](../runtime/z52_menu_kit.c) 的父页入口绑定行和右值。打开选项时，`z52_menu_open_custom()` 记录当前项，叶页入口按菜单域选择相应的标题、选项和勾选位置。
-3. `z52_menu_pick_custom()` 根据活动项调用选中回调。再次进入父页时，确认右值和重新打开后的勾选一致。若选择看似成功但重启丢失，再查[持久化字段](FEATURES_AND_ARCH.md)。
+1. [menu_catalog.py](../../firmware/z52_c120/menu_catalog.py) 提供原厂页布局。构建时 [menu_gen.py](../../z52patch/menu_gen.py) 读取行和事件，分配文本槽，输出 `z52_menu_gen.h`。`apply_menu_hooks()` 将页面接到生成的表。
+2. [z52_menu_kit.c](../../runtime/z52_menu_kit.c) 的父页入口绑定行和右值。打开选项时，`z52_menu_open_custom()` 记录当前项，叶页入口按菜单域选择相应的标题、选项和勾选位置。
+3. `z52_menu_pick_custom()` 根据活动项调用选中回调。再次进入父页时，确认右值和重新打开后的勾选一致。若选择看似成功但重启丢失，再查[持久化字段](../ARCHITECTURE.md)。
 
 ### 修改后怎样检查
 
 - 父页检查位置和滚动。自定义设定还要检查分类反查表 0x429E400C、章节头以及上下相邻的斑马纹选项。
 - 叶页分别用实体 OK、右键、触摸确认，再用返回键取消。来回打开两个共用子页的选项，确认标题和回调都更新。
 - 切换简体中文和英文查看短标签。ASCII 小写 q 显示成图标时检查字体槽，以及 `z52_menu_apply_font_slot` 覆盖的范围。
-- 动态构建额外检查没有 WL.PATCH 或存在 WL.SKIP 时的原厂页面。相关宿主回归见 [test_multi_menu.py](../tests/test_multi_menu.py)。
+- 动态构建额外检查没有 WL.PATCH 或存在 WL.SKIP 时的原厂页面。相关宿主回归见 [test_multi_menu.py](../../tests/test_multi_menu.py)。
 
 ## 按页号定位
 
@@ -272,4 +272,4 @@ LiveView HUD 的白色图标与 2px 黑色外描边分别由一对 `ct=0`（`fla
   - **Slot 43 (`png_asset_get`)**：共享 `0x4033626C` / `0x40336404`，按需将 `2681`/`2682` 替换为 `.rodata` 的 `S·LOG3` / `LOG3G10`，将 `2724`/`2725` 按优先级替换为 `(FC)` / `(LUT)`（并回写 `*idx_ptr = -1` 绕过 `0x402fa424` 解码缓存）。
   - **Slot 44 (`hud_assist_vis_set`)** & **Slot 63 (`hud_assist_slot45_commit` @ `0x40448F10`)**：按 **`伪色 (FC)` > `Video Log LUT (LUT)` > `原厂 g11 (ASSIST)`** 优先级控制槽 `0x45` 显隐与脏标志；两者均关闭时完全透传原厂 `g11` 行为。
 
-> 全部 `6,640` 张原生 PNG 图标已导出至本地 `build/extracted_icons/all/`（附完整地址/尺寸索引 `build/extracted_icons/catalog.json`，自定义生成的 `S·LOG3` / `LOG3G10` / `(LUT)` 预览位于 `build/extracted_icons/custom/`），Layer 1 常量已同步写入 [z52_hud_addrs.h](../firmware/z52_c120/z52_hud_addrs.h)。
+> 全部 `6,640` 张原生 PNG 图标已导出至本地 `build/extracted_icons/all/`（附完整地址/尺寸索引 `build/extracted_icons/catalog.json`，自定义生成的 `S·LOG3` / `LOG3G10` / `(LUT)` 预览位于 `build/extracted_icons/custom/`），Layer 1 常量已同步写入 [z52_hud_addrs.h](../../firmware/z52_c120/z52_hud_addrs.h)。

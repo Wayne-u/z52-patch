@@ -1,6 +1,6 @@
 # C1.20 包格式与地址参考
 
-[索引](README.md) · [状态分区](FEATURES_AND_ARCH.md) · [原生菜单](Z52_UI_AND_MENU_RE.md)
+[索引](../README.md) · [状态分区](../ARCHITECTURE.md) · [原生菜单](UI_MENU.md)
 
 ## 包与校验
 
@@ -43,7 +43,7 @@
   movk x8, #0x408d, lsl #16  ; a8 11 a8 f2  -> 0x408D3458
   ```
 
-静态构建使用 `CAVE_COPY_END`，Loader 使用 `0x40900000`。检查 `PatchBuilder.ensure_loader_boundary()` 与 [patch.py](../patch.py) 的 Loader 分支。前者还覆盖 LUT 池对应的零区，后者为动态加载保留空间。拷贝终点保留状态页，启动时另由 `z52_gate_early_reset_trampoline` 清空旧状态。
+静态构建使用 `CAVE_COPY_END`，Loader 使用 `0x40900000`。检查 `PatchBuilder.ensure_loader_boundary()` 与 [patch.py](../../patch.py) 的 Loader 分支。前者还覆盖 LUT 池对应的零区，后者为动态加载保留空间。拷贝终点保留状态页，启动时另由 `z52_gate_early_reset_trampoline` 清空旧状态。
 
 ## MMU 与 DMA
 
@@ -72,7 +72,7 @@
 
 - **尼康原厂转换函数**：`0x41156444`（若 `(addr >> 34) == 2` 则 `+0x400000000` 转总线/可缓存 VA）与 `0x4115645C`（若 `(addr >> 34) > 2` 则 `-0x400000000` 还原 PA）。
 
-勿对任意指针直接加偏移。用 `runtime/z52_mem.h` 校验整段缓冲，按[像素访问流程](Z52_ISP_DISP_COLOR_RE.md)维护缓存。QEMU 无法复现实机 NC 访问代价。
+勿对任意指针直接加偏移。用 `runtime/z52_mem.h` 校验整段缓冲，按[像素访问流程](ISP_COLOR.md)维护缓存。QEMU 无法复现实机 NC 访问代价。
 
 ## 调试地址
 
@@ -115,7 +115,7 @@
 
 - 早期重置 `0x40D6C3A0`，启动回调 `0x40E86A04 → 0x40C8F574`，稳态周期 `0x41013668 → 0x40F11720`。原版在取景时观察到约 140 Hz，轮询次数不能直接当帧数。
 - **`WL52` v2 文件头（64 B）**：小端 `<4sIIIIIQIIIII12s`，依次为 `magic("WL52")`、`abi_version(2)`、`loader_id`（必须非零且与常驻 Loader 精确相等）、`flags`、`load_va(0x40900000)`、`entry_va`、64 位 `data_va(0x0A16580000)`、`code_size`、`data_size`、`bss_size`、`crc32`、`feature_mask`（`+0x30`）、12 B `build_tag`。IEEE CRC32 覆盖补齐后的 `code || data`。
-- **v2 严格配对与加载**：Loader v2（`schema_version=2`、`abi_version=2`）与旧版 v1 严格互拒，所有 v1 兼容分支已从构建器与工具中移除；配套 `loader_manifest.json` 记录 `pre_backfill_sha256`、38 个稀疏逻辑槽与 73 处物理点映射、`slot_valid_mask`、`before_only_mask` 及导出符号表。Loader 经 RW 别名读文件，校验后将代码前移 64 B，清理数据缓存并通知各核失效指令缓存；若 RX 与 RW 首指令仍不一致，等待 NOR 到 DRAM 的映射完成再试。内存分区和调度见[架构说明](FEATURES_AND_ARCH.md)。
+- **v2 严格配对与加载**：Loader v2（`schema_version=2`、`abi_version=2`）与旧版 v1 严格互拒，所有 v1 兼容分支已从构建器与工具中移除；配套 `loader_manifest.json` 记录 `pre_backfill_sha256`、38 个稀疏逻辑槽与 73 处物理点映射、`slot_valid_mask`、`before_only_mask` 及导出符号表。Loader 经 RW 别名读文件，校验后将代码前移 64 B，清理数据缓存并通知各核失效指令缓存；若 RX 与 RW 首指令仍不一致，等待 NOR 到 DRAM 的映射完成再试。内存分区和调度见[架构说明](../ARCHITECTURE.md)。
 
 ## QEMU 合成 SNOR
 
@@ -130,7 +130,7 @@
 
 ## QEMU 机型适配与硬件差异
 
-原版移植记录对应 [z52_qemu_overlay.patch](../qemu/z52_qemu_overlay.patch)，启动参数以 [run_z52.sh](../qemu/run_z52.sh) 为准。以下是仿真模型和历史排障依据，不能用它推算实机温度、吞吐或时序。
+原版移植记录对应 [z52_qemu_overlay.patch](../../qemu/z52_qemu_overlay.patch)，启动参数以 [run_z52.sh](../../qemu/run_z52.sh) 为准。以下是仿真模型和历史排障依据，不能用它推算实机温度、吞吐或时序。
 
 1. **EXPEED 初始页表 DRAM 映射 (`nikon-z63.c`)**：Z5 II 固件启动前要求在物理地址预置三段映射：`0x40200000+0xa00000 -> 0xa15c00000`、`0x40c00000+0xa00000 -> 0xa16600000`、`0x40168000+0x26000 -> 0xa17000000`。物理内存挂载 `dram`（`0x0A00000000`, 1 GiB）与 `buffer_ext`（`0x0840000000`, 3 GiB），客体 MMU 走实机相同页表翻译 `0x0C40..`/`0x0E00..` 别名。
 2. **双 SD 卡槽 (`nikon-z63.c`)**：Z5 II 两个卡槽均为 SD（无 CFexpress），额外映射 `z52_sd2_region` / `z52_sd2_phy`，`Z63_TOP_SIZE = 0x400`。

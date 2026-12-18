@@ -1,6 +1,6 @@
 # 测试与排障
 
-[构建步骤](../README.md) · [功能清单](FEATURE_STATUS.md) · [状态分区](FEATURES_AND_ARCH.md) · [专题索引](README.md)
+[构建步骤](../README.md) · [功能清单](FEATURE_STATUS.md) · [状态分区](ARCHITECTURE.md) · [专题索引](README.md)
 
 ## 视频菜单与 LiveView HUD 显示优化（6K 图标、Log 曲线名、LUT 徽标、伪色迁移）
 
@@ -50,7 +50,7 @@ python3 tools/research/d0_static_closure.py --emulate
 - **无头 QEMU**　修正 overlay 的 `release-mode` 为 GPIOF 矩阵 (0,4)，MCU 报告 `+0x10` 使 `0x0A03FB48CC` 出现 `ID_SW1_RELEASE_MODE=0x08000000`。旧映射 (1,4) 的报告 `+0x33` 属于 `ss-center`。既有模拟器需更新该映射并重编，旧二进制可用 `ss-center` 发送释放模式键。此改动不涉及机身。原厂和补丁在无卡仿真下按住均未弹栏，既有 UI 测试借助 f1 绑定 i 菜单。SD 邮箱、JPEG 桩和 TCG 不能复现物理卡挂载或证明文件已落盘。
 - **实机隔离**　先在普通单拍下只测按钮。等待写入结束并正常关机后换卡或替换补丁，依次比较 `Z52/WL.SKIP`、`rp_control` 和 `rp_fix`。记录首次启动与正常重启、版本页状态、当次 `Z52/WL.LOG` 中的 `S` 与 `CRC`、按住释放键和 i 菜单入口有无差异。若跳过补丁仍复现，优先检查原厂卡状态与常驻路径。若仅加载后复现，再排查加载阶段。无需为复现重刷或带电拔卡。
 - **2026-12-18 常驻 Loader 与 HUD 复现修复（`loader_id=0x04154f3f`）**　① `z52_raw_precap_tick()` 退出 `C15/C30` 时改由 `z52_hud_map_eff_qual_prop(prop[0x201A], prop[0x2019])` 同步回原厂有效画质，消除切回 `CH/CL/CH+`（`0x2100` 仍为 `1`）时 HUD 被误写回 `NORM` 的问题；② 常驻 Loader 移除 `z52_gate_boot_trampoline`（`0x40E86A04`）中的周期/SD 轮询并增加原子 `load_in_progress` 守卫，`z52_fs.c` 访问 SD 前先非阻塞核验原厂卡初始化完成标志 `FW_SD_SLOT_INIT_DONE_VA`（`0x0A04A7F980[slot]`，来自 `0x40878E60 / 0x4087D914`）且绝不盲探未就绪槽位，首次探测延后至 `210 ticks`（~1.5 s），`READ_ERR` 重试扩至 6 次并在版本页区分显示 `(ERR: READ)`，支持未加载成功时拔插卡 `0->1` 热插拔重试。宿主 `tools/selftest.py`（90 项）与 Pure-RO ELF 检查通过；无头 QEMU 注入 `build/loader_latest/eg2270_loader.bi` + `build/sd_precap_latest/Z52/WL.PATCH`（`crc32=0x9124f7f8`）验证 `loaded=true`、`last_status=OK`、`7 ticks / 64 hooks`。实机冷启与释放模式键稳定性待重刷 `eg2270_loader.bi` 后确认。
-- **快速关开机复测（2026-12-18）**　实机反馈上一版在关机数秒后再开可弹栏，立即重开则不弹，自动息屏后唤醒恢复。未确认机身 CRC 或是否经过早期复位。候选版仅去掉动态入口对 `z52_menu_refresh_all_texts()` 的提前调用，见[文本与版本页](Z52_UI_AND_MENU_RE.md#文本与版本页)。不改变 Loader、槽表、SD 探测或画质逻辑。原厂 `0x410135C4` 在从 MAIN 基址起 0x1300000 字节内找到 20 处直接分支引用，`0x41013668` 位于其中的日志路径，仿真 `probe_ticks` 曾停在 97，退出菜单回到取景后继续增长。不能将 210 次调用当成固定的 1.5 秒或 UI 就绪信号。
+- **快速关开机复测（2026-12-18）**　实机反馈上一版在关机数秒后再开可弹栏，立即重开则不弹，自动息屏后唤醒恢复。未确认机身 CRC 或是否经过早期复位。候选版仅去掉动态入口对 `z52_menu_refresh_all_texts()` 的提前调用，见[文本与版本页](reference/UI_MENU.md#文本与版本页)。不改变 Loader、槽表、SD 探测或画质逻辑。原厂 `0x410135C4` 在从 MAIN 基址起 0x1300000 字节内找到 20 处直接分支引用，`0x41013668` 位于其中的日志路径，仿真 `probe_ticks` 曾停在 97，退出菜单回到取景后继续增长。不能将 210 次调用当成固定的 1.5 秒或 UI 就绪信号。
 - **宿主**　启用 Unicorn 2.1.4 后运行 `python3 tools/selftest.py`，90 项通过。修正旧测试仍把槽 37 当空洞的问题，覆盖 37/39/40 仅允许 before。R4 以未启用门控的桩执行首次 tick，按槽 37 注册区分旧版与 HUD 版帧表偏移（504/512，Clang 核对当前布局）。两版补丁均为 `data=0 B, bss=0 B`。
 - **无头 QEMU**　沿用 `build/loader_latest/loader_manifest.json`（`0x04154f3f`），按下文动态注入步骤分别加载 `build/release_key_full`（CRC `0xf3363989`，6T/46H）与 `build/release_key_rp`（CRC `0x41f45698`，7T/64H），均为 OK。通过 QMP 读 `0x0A03423738 + 24 × slot`，观察到槽 280/281 长度从 0/0 在进入照片菜单时变为 12/5，退出回到取景。旧模拟器用 `ss-center` 观察到 SW1 位，原厂和候选版无卡环境下均未见横栏。SD 邮箱和 TCG 无法验证机身快速关开、息屏唤醒或物理卡时序，本轮未验证设置持久化。
 - **实机对照**　使用同一张卡、同一档位和普通单拍，等写入结束后分别测试快速关开与间隔数秒重开。开机后先按住释放键并转主拨轮，再试 MENU 或 i 菜单，记录是否切换模式、是否显示横栏。分别比较一直亮屏等待与自动息屏后唤醒，另用同卡 `Z52/WL.SKIP` 重复。若跳过时也复现，则本次动态入口改动无法覆盖该路径。无需进行 RAW 预拍拍摄。
@@ -113,7 +113,7 @@ python3 tools/research/d0_static_closure.py --emulate
 | 提交 | 里程碑 | 关键核验结论 |
 | --- | --- | --- |
 | `5753bc8` | **H1 构建配对与原子发布** | `patch.py` / `z52patch/wl_patch.py` 构建前强制校验结构化 manifest（拒缺清单/零 ID/槽错配），先临时目录校验再原子写入 `WL.PATCH` |
-| `6c99f81` | **D0 静态闭环** | 见 [D0_STATIC_CLOSURE.md](research/raw_precapture/D0_STATIC_CLOSURE.md) 与 `tools/research/d0_static_closure.py --emulate`（Unicorn 4/4 PASS）：闭合 SDHC `[vol+0x28]=0x402E99EC` 全 4 路同步 DMA、DAG 执行器 `0x40D1A038` 对 `PID 0x35/0x36` 超时 `rc=1` 自动重试不析构、DX（`4000×2672`）CropArea `(8,8,3984,2656)` 与 `PID 0x3E=4,128,256 B (1u)`，及全部 10 处 `P1..P6b` ROM 原指令与寄存器审计 |
+| `6c99f81` | **D0 静态闭环** | 见 [D0_STATIC_CLOSURE.md](archive/raw_precapture/D0_STATIC_CLOSURE.md) 与 `tools/research/d0_static_closure.py --emulate`（Unicorn 4/4 PASS）：闭合 SDHC `[vol+0x28]=0x402E99EC` 全 4 路同步 DMA、DAG 执行器 `0x40D1A038` 对 `PID 0x35/0x36` 超时 `rc=1` 自动重试不析构、DX（`4000×2672`）CropArea `(8,8,3984,2656)` 与 `PID 0x3E=4,128,256 B (1u)`，及全部 10 处 `P1..P6b` ROM 原指令与寄存器审计 |
 | `6f59a03` | **Loader v2（L1–L3）** | ABI v2（`loader_id=0x325d8374`）、73 物理点 → 38 活跃稀疏逻辑槽（31 现有 + 7 静照 `30..36`，保留 19/62，零常驻策略）、通用 `b_cond_skip` 原语（P1 `0x40E765DC` / P5 `0x40E719F0` 零 clobber 快路径）、v1/v2 互拒、结构化 manifest、FAT32 8.3 回退；全宿主 + Unicorn + 无头 QEMU L3 通过 |
 | `7b2a05c` | **`raw_precapture`（F1–F3 + Q1）** | Layer 2 `runtime/z52_still.{h,c}` + Layer 3 `features/photo/raw_precapture/`（`ram_bytes=5,888` 位于 `+0xB7C0..+0xCEC0 <= 0xD000`，默认不进 `full`，0 新增菜单/SNOR 位，保持 `M+0x294==3` 与 `Y` 只读），13/13 实编译 C 故障注入 + 无头 QEMU Q1 通过 |
 | `999e772` | **精简重构** | 10 文件净删 `-513` 行，重建 `eg2270_loader.bi` 逐字节一致（SHA-256 `754e0b37...93bf`） |
@@ -493,8 +493,8 @@ with tempfile.NamedTemporaryFile() as f:
 | 按键无效、截图不变 | `qom-set` 写 `/machine` 的 `mcu-keys`，如 `menu` 保持 360–450 ms 后写空串释放。轮询 `menu-status` 和 `gate` 状态，切换拨杆用 `lever=video` 或 `lever=photo`，连续截图用 `screendump`。 |
 | 实机找不到补丁或报 `BAD_ABI` / `BAD_ID` | 检查 `Z52` 目录、`WL.SKIP` 和 8.3 短名 `WL~1.PAT`/`WL.PAT`、`WL~1.SKI`/`WL.SKI`。Loader v2（`abi_version=2`, `0x325d8374`）与旧 v1 严格互拒，须先核对机身 Loader 与 manifest 配对。 |
 | 实机 Loader 模式下 LUT 槽位全显示 Empty | 除检查路径 `Z52/LUTS/{VIDEO,PHOTO}/LUT02..08.ZLUT`（无下划线）外，旧版将 `Z52_LUT_SCRATCH_LOCK_VA` 放在 `0x0A165DFFFC`，Loader 冷启动仅拷贝到 `0x40900000` 未清零该段 LPDDR4，实机随机非零值会导致 `z52_lut_load_slot()` 永久返回 `Z52_LUT_ERR_BUSY`。已移至 `z52_core_ram_t.lut_scratch_lock` (`0x0A165F0098`)，随 `z52_gate_early_reset_trampoline` 在冷启动与唤醒时自动清零。 |
-| 子页黑屏、OK 无效、标题不更新 | 查[视口、事件与文本绑定](Z52_UI_AND_MENU_RE.md)。中文界面 ASCII 异常时检查英文字库。快门音灰显先查静音模式。 |
-| 伪色闪烁、实机掉帧、JPEG 重复套色 | 查[格式、裁剪、防重复处理与缓存维护](Z52_ISP_DISP_COLOR_RE.md)。QEMU 无法复现实机 NC 访存代价，JPEG 寄存器桩无法验证成片。 |
+| 子页黑屏、OK 无效、标题不更新 | 查[视口、事件与文本绑定](reference/UI_MENU.md)。中文界面 ASCII 异常时检查英文字库。快门音灰显先查静音模式。 |
+| 伪色闪烁、实机掉帧、JPEG 重复套色 | 查[格式、裁剪、防重复处理与缓存维护](reference/ISP_COLOR.md)。QEMU 无法复现实机 NC 访存代价，JPEG 寄存器桩无法验证成片。 |
 | 返回取景卡死 | 以 4K 16:9 为对照，记录画幅、帧率、切换顺序及停机阶段。查下方历史回归记录。 |
 
 ## 按原编号查故障根因
@@ -542,7 +542,7 @@ with tempfile.NamedTemporaryFile() as f:
   1. 自动化脚本从 `固件版本` 直接 `up 13` 跳过 `静音模式`，并每次启动从干净 `qemu/snor_user_z52.bin` 复制 `snor_run.bin`；
   2. 实机或交互测试中如见 `照相机声音` 灰显，先关闭设定菜单中的「静音模式」。
 
-对应表、回调和修正方法见[原生菜单](Z52_UI_AND_MENU_RE.md)。
+对应表、回调和修正方法见[原生菜单](reference/UI_MENU.md)。
 
 ### 11–12 分层和 Loader 绑定
 
@@ -584,7 +584,7 @@ with tempfile.NamedTemporaryFile() as f:
 - **根因**：直接改写加载器导出 ABI 会迫使所有用户重刷 `eg2270_loader.bi`。
 - **已验证修复**：定位到第 2 个结构完全一致的 1-byte-in-4-byte SNOR 设置项 **`0x0F20`（`FW_PERSIST_WORD2_VA = 0x0A03EA23C8`）**，在 `runtime/z52_persist.h` 中全部以 **`static inline`** 实现 `z52_persist2_*`（同样保留原厂低 8 位 + `0xA000` 魔数 + CRC-8），`WL.PATCH` 直接内联使用（`[历史 v1]` 引入时无需改常驻 ABI，现行 Loader v2 沿用该双字方案）。
 
-字段、迁移关系和取值见[持久化布局](FEATURES_AND_ARCH.md#断电持久化)。
+字段、迁移关系和取值见[持久化布局](ARCHITECTURE.md#断电持久化)。
 
 ### 17 轮询 OSD 与帧提交
 
@@ -627,7 +627,7 @@ with tempfile.NamedTemporaryFile() as f:
 - **现象**：在固件版本页（`Page 0x2ED`，`.data` 入口指针 `0x0A028F1F50 -> 0x405B07A8`）底部显示自定义状态标识时，误调用 `fw_prop_get(0x111u)`（`0x403F8D44`）判断是否为升级确认界面，导致恒返回非零并直接提前退出、文字不显示。
 - **根因**：`0x405B07A8` 调用的是 16 位 UI 标志查询函数 **`0x403F8D2C(0x111)`**（普通版本查看页返回 `0`，SD 卡更新确认页返回非零），而非 32 位属性表函数 `0x403F8D44`。此外 `normal_slots` 最多仅循环 7 项（`0..6`），因此底部第 4 行控件 **`0x0CFE`**（`(143,254)-(183,290)`，与 `[C]` 左对齐）与 **`0x105C`**（`(236,262)-(652,290)`，416 px 宽，位于黄色「完成」按钮正上方）在正常查看页永久空闲，完全不占右上镜头 `[LF]`（`0x1039/0x103A`）及中间配件行空间。
 
-升级确认页必须调用 `fw_fwver_is_update(0x111u)`，原厂更新前应先停用动态补丁。版本页槽号和控件见[菜单专题](Z52_UI_AND_MENU_RE.md)。
+升级确认页必须调用 `fw_fwver_is_update(0x111u)`，原厂更新前应先停用动态补丁。版本页槽号和控件见[菜单专题](reference/UI_MENU.md)。
 
 ### 24 非缓存 `0x08..`/`0x0A194..` DRAM（`AttrIndx=4`）导致实机暴跌至 3 FPS，而 QEMU 无法复现
 
@@ -655,8 +655,8 @@ with tempfile.NamedTemporaryFile() as f:
 
 ### 26–27 跨机型移植与色彩管线
 
-- **26**：对照[Z5 II 与 Z6 III 移植边界](Z52_IMX410_SENSOR_MODES.md#z5-ii-与-z6-iii-移植边界)，重点核对分类器、尺寸分支、尾跳、6K 回退和环形池预算。
-- **27**：对照[色彩管线](Z52_ISP_DISP_COLOR_RE.md)，检查 `MIPU_LV` 与 Still 调用点隔离、DISP 的 12-bit Q10 溢出和 EVF 独立校准。
+- **26**：对照[Z5 II 与 Z6 III 移植边界](reference/SENSOR_VIDEO.md#z5-ii-与-z6-iii-移植边界)，重点核对分类器、尺寸分支、尾跳、6K 回退和环形池预算。
+- **27**：对照[色彩管线](reference/ISP_COLOR.md)，检查 `MIPU_LV` 与 Still 调用点隔离、DISP 的 12-bit Q10 溢出和 EVF 独立校准。
 
 ---
 
@@ -666,7 +666,7 @@ with tempfile.NamedTemporaryFile() as f:
 
 ### [离线研究归档] B0 + R1–R5 + D0 离线研究与评审复核（2026-12-18）
 
-基线：Git `HEAD = 1a60de7`（父提交 `558d22e`），原厂 `unpacked_z52/eg2270_0120i0.bi` 只读未改（整文件 SHA-256 `b00b635f2d62d025545aec7dcaa2e9ef3a2ba866a6b937188ce67c8a535027d8`）。综合结论见 [D0.md](research/raw_precapture/D0.md)，分报告见 [R1](research/raw_precapture/R1.md)–[R5](research/raw_precapture/R5.md)。
+基线：Git `HEAD = 1a60de7`（父提交 `558d22e`），原厂 `unpacked_z52/eg2270_0120i0.bi` 只读未改（整文件 SHA-256 `b00b635f2d62d025545aec7dcaa2e9ef3a2ba866a6b937188ce67c8a535027d8`）。综合结论见 [D0.md](archive/raw_precapture/D0.md)，分报告见 [R1](archive/raw_precapture/R1.md)–[R5](archive/raw_precapture/R5.md)。
 
 - **宿主（静态 + Unicorn 2.1.4 切片 + 宿主模型）—— 全部通过**：
   - **B0**：`verify_raw_precapture.py --emulate` 通过（常规/TDEC/共用 `76/48/45`、Loader v1 63 物理点 / 31 候选逻辑槽 / 97 去重组合 / `full` `109 → 46`）；`selftest.py` 77/77 通过。当时本地遗留的 `build/loader/loader_manifest.json` 为 54 槽旧文件 `0x019df2e6`（`slot 5 = nraw_rate_3`），`build/nraw-safe/loader/loader_manifest.json` 为 63 槽 `0x2bad793d`（`slot 5 = lv_window_0`）。
@@ -684,7 +684,7 @@ with tempfile.NamedTemporaryFile() as f:
 
 基于 `[历史 v1]` 常驻 Loader（`loader_id = 0x2bad793d`，ABI v1，63/64 槽）：
 - **LUT 临时锁修复**：将 `Z52_LUT_SCRATCH_LOCK_VA` 从未初始化的 `0x0A165DFFFC` 迁至 `z52_core_ram_t.lut_scratch_lock`（`0x0A165F0098`），解决实机 Loader 模式下冷启动/唤醒后 LUT 槽全显示 `Empty`（`Z52_LUT_ERR_BUSY`）问题。
-- **Multi-Log 实机 `M1` 校准**：以实机直出原厂 N-Log H.265（`DSC_5396.MOV`）为基准，对比同参数直出 S-Log3（`DSC_5395.MOV`）与 Log3G10（`DSC_5394.MOV`）（6250K / ISO 800 / f/4 / 1/50，40 色色卡，见[校准流程](Z52_ISP_DISP_COLOR_RE.md#新增曲线实机-δe00-校准流程可复用于后续-log-曲线)）：
+- **Multi-Log 实机 `M1` 校准**：以实机直出原厂 N-Log H.265（`DSC_5396.MOV`）为基准，对比同参数直出 S-Log3（`DSC_5395.MOV`）与 Log3G10（`DSC_5394.MOV`）（6250K / ISO 800 / f/4 / 1/50，40 色色卡，见[校准流程](reference/ISP_COLOR.md#新增曲线实机-δe00-校准流程可复用于后续-log-曲线)）：
   - S-Log3：40 色均值 ΔE00 `3.42 → 1.66`，4 档肤色 `1.35 → 1.03`，8 阶中性灰 `1.16 → 0.63`，最大偏差 `12.47 → 4.24`；
   - Log3G10：40 色均值 ΔE00 `3.34 → 1.53`，4 档肤色 `1.79 → 1.15`，8 阶中性灰 `0.94 → 0.61`，最大偏差 `13.44 → 4.35`。
 - **`.ZLUT v3` 电脑端预拟合**：`tools/cube2zlut.py` 新增 `--v3` / `--input-log`，将 448 B LCD+EVF 硬件 `z52_va_bundle_t` 打包进 `.ZLUT v3`（`15,251 B <= 16,380 B`），`runtime/z52_lut_io.c` 校验后零延迟直写 `+0x3C00` 并兼容 v1/v2。

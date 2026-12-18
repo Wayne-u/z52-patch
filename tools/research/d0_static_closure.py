@@ -1,6 +1,6 @@
 """Read-only C1.20 MAIN static closure & Loader v2 still hook audit.
 
-Closes the remaining offline static items from docs/research/raw_precapture/D0.md:
+Closes the remaining offline static items from docs/archive/raw_precapture/D0.md:
   1. SDHC [vol+0x28] DMA synchronization closure (slots 0/1, UHS-II & UHS-I).
   2. Upper DAG scheduler (0x40D1A038) handling of PID 0x35 / PID 0x36 1000 ms
      timeout returning rc=1 (0x40E7E9B0 / 0x40E7EFC8).

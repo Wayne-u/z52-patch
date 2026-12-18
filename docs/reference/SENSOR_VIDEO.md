@@ -1,6 +1,6 @@
 # IMX410 读出与 N-RAW
 
-[索引](README.md) · [菜单行号](Z52_UI_AND_MENU_RE.md) · [取景回归记录](DEV_TESTING_AND_PITFALLS.md)
+[索引](../README.md) · [菜单行号](UI_MENU.md) · [取景回归记录](../DEV_TESTING_AND_PITFALLS.md)
 
 ## 从原生菜单跟到传感器
 
@@ -8,12 +8,12 @@
 
 | 文件 | 负责的部分 |
 | --- | --- |
-| [z52_og_addrs.py](../firmware/z52_c120/z52_og_addrs.py) | 构建器使用的调用点、原始目标和分支类型，由 symbols.py 汇总 |
-| [z52_og_addrs.h](../firmware/z52_c120/z52_og_addrs.h) | 运行时读取的计划记录、尺寸、分类与编码表常量 |
-| [feature.py](../features/video/nraw_opengate/feature.py) | 从原厂行生成菜单、分配动态文字、声明 before/after 订阅 |
-| [nraw_opengate.h](../features/video/nraw_opengate/nraw_opengate.h) | 模式枚举、状态结构、计数器与临时指针 |
-| [nraw_opengate.c](../features/video/nraw_opengate/nraw_opengate.c) | 下列各阶段的具体实现 |
-| [nraw_transition.c](../tests/nraw_transition.c) | 宿主模拟选择与重建过程，覆盖旧查询、回退和画幅切换 |
+| [z52_og_addrs.py](../../firmware/z52_c120/z52_og_addrs.py) | 构建器使用的调用点、原始目标和分支类型，由 symbols.py 汇总 |
+| [z52_og_addrs.h](../../firmware/z52_c120/z52_og_addrs.h) | 运行时读取的计划记录、尺寸、分类与编码表常量 |
+| [feature.py](../../features/video/nraw_opengate/feature.py) | 从原厂行生成菜单、分配动态文字、声明 before/after 订阅 |
+| [nraw_opengate.h](../../features/video/nraw_opengate/nraw_opengate.h) | 模式枚举、状态结构、计数器与临时指针 |
+| [nraw_opengate.c](../../features/video/nraw_opengate/nraw_opengate.c) | 下列各阶段的具体实现 |
+| [nraw_transition.c](../../tests/nraw_transition.c) | 宿主模拟选择与重建过程，覆盖旧查询、回退和画幅切换 |
 
 ### 一次选择经历哪些阶段
 
@@ -31,7 +31,7 @@ C1.20 在主取景和刷新路径调用 `0x41157E9C`。显示输出 0 的窗口�
 
 ### 视频开机、窗口刷新和 MP4 代理
 
-当前动态版的槽 19 直接调用原厂选择器。无卡、跳过或拒绝 WL.PATCH 时，Loader 不改传感器计划。只有已加载的补丁按 [FX 6K N-RAW 规则](../features/video/nraw_opengate/nraw_plan.h) 处理原厂回退。6K 帧率菜单 75–77 仍使用尺寸码 6。
+当前动态版的槽 19 直接调用原厂选择器。无卡、跳过或拒绝 WL.PATCH 时，Loader 不改传感器计划。只有已加载的补丁按 [FX 6K N-RAW 规则](../../features/video/nraw_opengate/nraw_plan.h) 处理原厂回退。6K 帧率菜单 75–77 仍使用尺寸码 6。
 
 C1.20 在 0x40FE6AB8 调用 0x40D6F958 保存设置。槽 62 为通用挂点。补丁核实 x1 的镜像和 x2 的 154 项分块表，检查块 25–30 的地址与长度：在正常运行期（`0x0A035B1458 != 2`）于每核独立缓冲区复制描述符及需要转换的块，使运行中的属性和菜单保持尺寸码 6 不变；在关机阶段（`0x0A035B1458 == 2`，此时 UI 与属性系统已由 `0x40D64034` 停止）直接原位归一化实时设置槽为兼容尺寸码 4 并清零 `restore_checked`，保持 `x2` 透传原厂 `hdr`，避免快速关开机触发 `0x40D64A3C` 中止恢复时把非原厂尺寸码 6 留在 DRAM 中。原厂读到的 FX 6K 尺寸码为 4，保留 30、25 或 24p。Word 1 保存画幅。Word 2 载荷位 8–12 保存画幅副本、帧率索引和有效标志，保留两个 LUT 槽和原厂低字节。4K OpenGate 本身就用尺寸码 4。手选格式后也把标记写入当前设置块，避免只有保存副本带标记。同画幅只改帧率时也触发一次保存。两字分别用有界原子操作更新，恢复时仍须交叉校验。
 
@@ -51,7 +51,7 @@ MP4 的 avcC 写入点 0x40CF0174 复制 H.264 SPS。对照 [RdWing 的代理方
 
 **实机验收**请用同次录制的 NEV 和 MP4 对齐同一帧，分别检查 4K 和 6K OpenGate。画面四边放置标记，中间放圆形参照物。核对编码尺寸、SAR、DAR，再比较四边视野和圆形比例。旧样片副本的 FFmpeg 验证只证明显示声明生效，不能证明新版实机取景和成片一致。
 
-**后续研究**可从 ISP 裁剪、缩放和编码器输入开始，判断能否生成方形像素的原生 3:2 代理。H.265 OpenGate 可能共用部分图像处理路径，编码器能力、缓冲区和吞吐仍需独立验证。当前没有实现 H.265 OpenGate。研究期间遵守 [Loader 功能边界](../AGENTS.md#安全与兼容性)。
+**后续研究**可从 ISP 裁剪、缩放和编码器输入开始，判断能否生成方形像素的原生 3:2 代理。H.265 OpenGate 可能共用部分图像处理路径，编码器能力、缓冲区和吞吐仍需独立验证。当前没有实现 H.265 OpenGate。研究期间遵守 [Loader 功能边界](../../AGENTS.md#安全与兼容性)。
 
 ### 读懂 nraw-status
 
@@ -138,7 +138,7 @@ MP4 的 avcC 写入点 0x40CF0174 复制 H.264 SPS。对照 [RdWing 的代理方
 
 ### 计划跳转表 0x0A02BB21D0
 
-REC6 位于 0x0A029842B8，REC4 位于 0x0A029844D4。表中为原厂分支，补丁切换后的值见[取景记录](DEV_TESTING_AND_PITFALLS.md)。
+REC6 位于 0x0A029842B8，REC4 位于 0x0A029844D4。表中为原厂分支，补丁切换后的值见[取景记录](../DEV_TESTING_AND_PITFALLS.md)。
 
 | `spec` (`[x2]`) | 跳转目标 VA | 条件判断 | 输出记录与传感器读出尺寸 | 前端块 (`+0x202`) |
 | :---: | :---: | :--- | :--- | :--- |
@@ -259,7 +259,7 @@ C1.20 的 N-RAW 码率复制函数为 `0x40D2167C`，在 `0x40D20214`、`0x40D21
 
 ## 后续可开发功能
 
-全局功能进度、已实现/开发中/待开发总表与资源预算统一维护在[功能清单与路线图](FEATURE_STATUS.md)。下列各节保留传感器、编码与连拍方向的 ROM 线索、候选规格和移植边界。链接指向 RdWing 的 Z6 III 代码，地址、结构和挂点数须在 Z5 II C1.20 重新核对。
+全局功能进度、已实现/开发中/待开发总表与资源预算统一维护在[功能清单与路线图](../FEATURE_STATUS.md)。下列各节保留传感器、编码与连拍方向的 ROM 线索、候选规格和移植边界。链接指向 RdWing 的 Z6 III 代码，地址、结构和挂点数须在 Z5 II C1.20 重新核对。
 
 ### 原版可行性分级（同步至最新进度）
 
@@ -286,7 +286,7 @@ C1.20 的 N-RAW 码率复制函数为 `0x40D2167C`，在 `0x40D20214`、`0x40D21
 
 ### C15 / C30 连拍和预拍 RAW（NEF）
 
-`0x44017DCB` 有 `PreReleaseBurst` 字符串。本机已完成 R1–R5 与 D0 静态闭环、Loader v2（7 静照逻辑槽 `30..36` + 通用 `b_cond_skip`）及 `raw_precapture` 实装，宿主（含 13 项 C 故障注入）与 QEMU UI/DEMO 验证通过，**旧版实机卡死，修复版待复测**。正式设计与原厂证据见[RAW 预拍与 Loader v2 设计](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md#01-正式版交互与文件结果)，实机取样与验收顺序见[验收计划与交接](RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md)。
+`0x44017DCB` 有 `PreReleaseBurst` 字符串。本机已完成 R1–R5 与 D0 静态闭环、Loader v2（7 静照逻辑槽 `30..36` + 通用 `b_cond_skip`）及 `raw_precapture` 实装，宿主（含 13 项 C 故障注入）与 QEMU UI/DEMO 验证通过，**旧版实机卡死，修复版待复测**。正式设计与原厂证据见[RAW 预拍与 Loader v2 设计](../RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md#01-正式版交互与文件结果)，实机取样与验收顺序见[验收计划与交接](../RAW_PRECAPTURE_AND_LOADER_V2_HANDOFF.md)。
 
 ### ProRes 422 HQ、422、LT、Proxy 与 RAW HQ
 
@@ -294,7 +294,7 @@ C1.20 的 N-RAW 码率复制函数为 `0x40D2167C`，在 `0x40D20214`、`0x40D21
 
 ### 变形宽银幕反挤压与高速视频
 
-- **反挤压监看**。候选倍率为 1.33×、1.5×、1.8×、2.0×。参考 [desqueeze.c](https://github.com/RdWing/z63patch/blob/bf6874f/native/arm_time/groups/desqueeze.c)，跟踪 DISP 窗口、遮罩和暂停回放。分别核对 16:9、3:2、LCD 和 EVF，保持录制几何不变。见[监看扩展方向](Z52_ISP_DISP_COLOR_RE.md)。
+- **反挤压监看**。候选倍率为 1.33×、1.5×、1.8×、2.0×。参考 [desqueeze.c](https://github.com/RdWing/z63patch/blob/bf6874f/native/arm_time/groups/desqueeze.c)，跟踪 DISP 窗口、遮罩和暂停回放。分别核对 16:9、3:2、LCD 和 EVF，保持录制几何不变。见[监看扩展方向](ISP_COLOR.md)。
 - **1080p 200/240p**。0x428D07B8 和 0x428D0B18 含 1920×1080、240000/1001 的 8/10-bit 编码行。传感器 2020×672 路径仅有 672 行，放大到 1080 行会损失细节。2020×1138 在现有记录中对应 100/120p。先确认高速时序、真实采样行数及音视频同步。
 
 ## Z5 II 与 Z6 III 移植边界

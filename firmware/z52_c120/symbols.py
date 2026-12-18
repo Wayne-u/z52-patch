@@ -165,7 +165,7 @@ FW_FUNCS: dict[str, int] = {
     "fw_sd_is_mounted":      0x40883C50,  # uint32_t (flag, &mounted) -> 0x04320080 on OK
     "fw_sd_slot_is_mounted": 0x40883CEC,  # uint32_t (slot 0|1, flag, &mounted) -> 0x04320080 on OK
 
-    # Still / Pre-Release Capture / TENC / TDEC / File Service / IMB helpers (D0_STATIC_CLOSURE.md §4)
+    # Still / Pre-Release Capture / TENC / TDEC / File Service / IMB helpers (docs/archive/raw_precapture/D0_STATIC_CLOSURE.md §4)
     "fw_still_reserve":           0x40F57710,  # P2: file ID reservation (x0=param, x1=R+0x14, x2=R+0x38)
     "fw_file_prep":               0x406D49C4,  # P3: file service entry prepare (w0=grp, w1=mode, x2=entry+0x48)
     "fw_file_write":              0x406D49C8,  # P4: file service entry write (w0=grp, w1=mode, x2=entry+0x48)
@@ -247,7 +247,7 @@ FW_HOOKS: dict[
     "mipu_lv_s1_dual":   (0x40E5F724, FW_FUNCS["fw_mipu_lv_s1_dual"]),
     "mipu_lv_s2_single": (0x40E5F8FC, FW_FUNCS["fw_mipu_lv_s2_single"]),
     "mipu_lv_s2_dual":   (0x40E5F8E0, FW_FUNCS["fw_mipu_lv_s2_dual"]),
-    # Verified Still / Pre-Release Capture P1..P6b physical sites (D0_STATIC_CLOSURE.md §4)
+    # Verified Still / Pre-Release Capture P1..P6b physical sites (docs/archive/raw_precapture/D0_STATIC_CLOSURE.md §4)
     "tdec_e_rel":        (0x40E765DC, FW_FUNCS["fw_tdec_e_rel_fallthrough"], "b_cond_skip", FW_FUNCS["fw_tdec_e_rel_skip"], 0xF94362E0),
     "frame_dtor_e":      (0x40E719F0, FW_FUNCS["fw_frame_dtor_e_fallthrough"], "b_cond_skip", FW_FUNCS["fw_frame_dtor_e_skip"], 0xF9436260),
     "still_reserve":     (0x40F66554, FW_FUNCS["fw_still_reserve"]),

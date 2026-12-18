@@ -5,7 +5,7 @@
 > [!WARNING]
 > **仅供研究。** 默认固件包保留 `.DO_NOT_FLASH` 后缀。`.bi` 为 EXPEED 7 MAIN 镜像，可直接用于无头/交互 QEMU 验证。打包校验通过仅表示文件结构与预期一致，不构成刷机安全保证。**当前主干已升级至 Loader v2（`abi_version=2`，`loader_id=0xf8804223`），与旧版 v1 及旧 ID 互拒，部署动态模式须重刷匹配的 `eg2270_loader.bi` 并同步替换 `SD:/Z52/WL.PATCH`。**
 
-[功能清单与路线图](docs/FEATURE_STATUS.md) · [文档索引](docs/README.md) · [架构说明](docs/FEATURES_AND_ARCH.md) · [测试与排障](docs/DEV_TESTING_AND_PITFALLS.md) · [开发规范](AGENTS.md)
+[功能清单与路线图](docs/FEATURE_STATUS.md) · [文档索引](docs/README.md) · [架构说明](docs/ARCHITECTURE.md) · [测试与排障](docs/DEV_TESTING_AND_PITFALLS.md) · [开发规范](AGENTS.md)
 
 ## 从哪里读起
 
@@ -46,9 +46,9 @@ Z52_CUSTOM_FIRMWARE/
 └── build/                         本地生成的镜像、补丁、manifest 与中间文件
 ```
 
-- **第一次新增或修改功能**：从[伪色声明](features/display/false_color/feature.py) → [回调](features/display/false_color/false_color.c) → [取景驱动](runtime/z52_lv_pipe.c)读起，再看[架构与状态分配](docs/FEATURES_AND_ARCH.md)。
+- **第一次新增或修改功能**：从[伪色声明](features/display/false_color/feature.py) → [回调](features/display/false_color/false_color.c) → [取景驱动](runtime/z52_lv_pipe.c)读起，再看[架构与状态分配](docs/ARCHITECTURE.md)。
 - **查看全部功能进度与待开发规划**：直接看[功能清单与路线图](docs/FEATURE_STATUS.md)。
-- **排查取景、菜单或预拍问题**：先按[现象排查](docs/DEV_TESTING_AND_PITFALLS.md#按现象排查)，再对照[IMX410 与 N-RAW](docs/Z52_IMX410_SENSOR_MODES.md)或[RAW 预拍设计](docs/RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md)。
+- **排查取景、菜单或预拍问题**：先按[现象排查](docs/DEV_TESTING_AND_PITFALLS.md#按现象排查)，再对照[IMX410 与 N-RAW](docs/reference/SENSOR_VIDEO.md)或[RAW 预拍设计](docs/RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md)。
 
 ## 快速开始
 
@@ -77,7 +77,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
 | 首次部署 Loader v2 或变更常驻槽表/ABI | 先 `--build-loader`，再 `--build-patch` | `eg2270_loader.bi`、`loader_manifest.json`、`Z52/WL.PATCH` |
 | 机身已是匹配 `loader_id` 的 Loader v2，仅更新动态策略 | 指定已刷入版本的 `--loader-manifest` 重新 `--build-patch` | 原 `loader_manifest.json`、新 `Z52/WL.PATCH` 与 `gen/` |
 
-> 同一个 `full` 预设在动态与静态模式下分工不同：动态模式下 `gate` 常驻于 Loader，`ui_zh` 修改原厂只读字库/指针表，无法仅靠 SD 补丁安装。详见[构建流程](docs/FEATURES_AND_ARCH.md#从构建命令到相机启动)。
+> 同一个 `full` 预设在动态与静态模式下分工不同：动态模式下 `gate` 常驻于 Loader，`ui_zh` 修改原厂只读字库/指针表，无法仅靠 SD 补丁安装。详见[构建流程](docs/ARCHITECTURE.md#从构建命令到相机启动)。
 
 **1. 静态一体化固件**（适合 QEMU 直接启动，MAIN 输出至 `build/full/eg2270_full.bi`）：
 
@@ -116,7 +116,7 @@ Z52/
 | 视频录制 → `Log settings` | `N-Log`、`S-Log3`、`Log3G10`（已含 Z5 II 实机 40 色 ΔE00 校准 `M1`） |
 | 视频录制 → `Video Log LUT` | `OFF`、槽 `1` 内置 `Rec.709`（自动联动 `g14`）或 SD 槽 `2–8`（支持 Log Mode-1 与 SDR Mode-0） |
 | 视频文件类型 → `N-RAW` → 画面尺寸/帧频 | FX `6K`/`4K` 的 `3:2` 与 `16:9`（`30p`/`25p`/`24p`） |
-| 视频录制 → `Video quality (N-RAW)` | `Normal`、`Basic`、`Low`、`Fine`，估算见[N-RAW 写入量](docs/Z52_IMX410_SENSOR_MODES.md#n-raw-四档写入量估算) |
+| 视频录制 → `Video quality (N-RAW)` | `Normal`、`Basic`、`Low`、`Fine`，估算见[N-RAW 写入量](docs/reference/SENSOR_VIDEO.md#n-raw-四档写入量估算) |
 | 自定义设定 → `g 视频` → 条纹图案下方 | `False color`：`OFF`、`ARRI IRE`、`SmallHD IRE` |
 | 设定 → 照相机声音 | `Shutter sound`：`Stock`、`Leica M`、`Mech DSLR`、`Film Click`（静音模式时自动灰显） |
 | 设定 → 固件版本 | 底部第 4 行显示 `WL`（`Loader v2 + Patch OK (<T>T/<H>H)` 等状态）或 `CF`（静态构建） |

@@ -1,6 +1,6 @@
 # 模块、挂点与状态分配
 
-[索引](README.md) · [功能清单](FEATURE_STATUS.md) · [开发约束](../AGENTS.md) · [菜单结构](Z52_UI_AND_MENU_RE.md)
+[索引](README.md) · [功能清单](FEATURE_STATUS.md) · [开发约束](../AGENTS.md) · [菜单结构](reference/UI_MENU.md)
 
 ## 三层代码怎样配合
 
@@ -49,7 +49,7 @@
 
 - **门控与语言**。[gate/feature.py](../features/core/gate/feature.py) 安装静态启动、周期和版本页入口，并声明取景挂点。[ui_zh/feature.py](../features/core/ui_zh/feature.py) 在构建时改写默认语言槽的偏移表、文本、辅助表及字体描述符，没有单独的周期回调。
 - **视频曲线与监看**。[log/tables.py](../features/video/log/tables.py) 生成数据，[log.c](../features/video/log/log.c) 处理曲线切换和元数据。[z52_log_lut.c](../features/video/log_lut/z52_log_lut.c) 负责选择内置 Rec.709 或外部 LUT，调用 DISP。区分录制结果和屏幕效果时分别跟这两条路径。
-- **N-RAW**。[feature.py](../features/video/nraw_opengate/feature.py) 生成原生菜单行和挂点声明，[nraw_opengate.h](../features/video/nraw_opengate/nraw_opengate.h) 定义状态，[nraw_opengate.c](../features/video/nraw_opengate/nraw_opengate.c) 处理选择、比较、应用计划和编码。见[分阶段排查](Z52_IMX410_SENSOR_MODES.md)。
+- **N-RAW**。[feature.py](../features/video/nraw_opengate/feature.py) 生成原生菜单行和挂点声明，[nraw_opengate.h](../features/video/nraw_opengate/nraw_opengate.h) 定义状态，[nraw_opengate.c](../features/video/nraw_opengate/nraw_opengate.c) 处理选择、比较、应用计划和编码。见[分阶段排查](reference/SENSOR_VIDEO.md)。
 - **照片与预拍**。[photo_lut.c](../features/photo/photo_lut/photo_lut.c) 管理槽位、预览和 JPEG 编码前回调，内置回退表在同目录 `photo_lut_tables.h`；预览异常从 `MIPU_LV` 查起，成片异常查 JPEG 输入缓冲。[raw_precapture/feature.py](../features/photo/raw_precapture/feature.py) 与 [raw_precapture.c](../features/photo/raw_precapture/raw_precapture.c) 经第二层 [z52_still.c](../runtime/z52_still.c) 订阅 7 个静照逻辑槽（IDs `30..36`），零重压缩复用前端 HE 条带，保持后端 `M+0x294==3`；详见[RAW 预拍设计](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md)。
 - **伪色**。[false_color.c](../features/display/false_color/false_color.c) 选择 ARRI 或 SmallHD 表。[z52_lv_pipe.c](../runtime/z52_lv_pipe.c) 在取景提交时处理像素。[z52_osd.c](../runtime/z52_osd.c) 另提供表面获取、画框和文字绘制接口。
 - **快门音**。[shutter_sound.c](../features/audio/shutter_sound/shutter_sound.c) 管理原厂音频槽和预设切换，数据位于 `shutter_pcm.h`。音频管理器可能在开机后重建槽表，所以 tick 还会定期检查重定向是否仍有效。
@@ -61,7 +61,7 @@
 1. `patch.py` 读取预设或功能列表。`resolve_features()` 展开依赖，检查循环与冲突，再按依赖和规范顺序排列。
 2. `PatchBuilder.build_features()` 为声明了 `ram_bytes` 的模块分配地址，生成头文件、菜单表、周期分发函数和挂点跳板。`BuildContext` 让生成器共用符号、RAM 和文本槽。
 3. [linker.py](../z52patch/linker.py) 处理 AArch64 目标文件和重定位。构建器将代码放入代码洞，调整冷启动拷贝范围，并在核对原始指令或表值后写入工作镜像。
-4. 正式构建由 `build_and_verify()` 输出镜像与重打包结果。包结构与校验范围见[底层参考](Z52_TECHNICAL_NOTES.md)。启动后生成的 `z52_modules_tick()` 直接调用所选模块的周期函数。
+4. 正式构建由 `build_and_verify()` 输出镜像与重打包结果。包结构与校验范围见[底层参考](reference/FIRMWARE_FORMAT.md)。启动后生成的 `z52_modules_tick()` 直接调用所选模块的周期函数。
 
 ### 动态构建（Loader v2）
 
@@ -191,4 +191,4 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 - **电子快门音（设定 → 照相机声音 `0x2D5 → 0x2D7`）**：在状态区专属 64 B 对齐 WB 缓冲（`Z52_RAM_SHUTTER_SOUND_VA + 0xC0`，7,712 B，经 `dc cvac` 刷至 PoC）存放 48 kHz 16-bit 立体声自定义 PCM，将运行期动态快门音槽 `0..7`（`0x0A03A587B0`，含原厂为空的槽）全部重定向至该缓冲，同时不再覆写原厂蜂鸣音槽 `8/9`（`0x0A1C317980` / `0x0A1C319800`）。启用非原厂预设时，在非静音模式下自动打开 `CaptureService.c` 电子快门发声门控 `0x220A`（`0x0A03EB4EF0 = 1`）、将类型 `0x02001BBA`（`0x0A03EA8E90`）设为 `0` 以命中 `sound_id 6`（槽 7），并在快门音量 `0x0A03A586A4` 为 `0`（蜂鸣音关闭）时提供默认音量 `4`；静音模式（`0x06001BB2` = `0x0A03EA8E70`）开启时自动保持 `0x220A = 0`，切回 `Stock` 无损还原。
 - **Custom-DISP**：Nikon Z5 II EXPEED 7 原厂已完整内置（`d16`/`d17`/`g15`/`g16`），本项目沿用原厂设置。
 
-更多实现细节见[色彩管线](Z52_ISP_DISP_COLOR_RE.md)和[N-RAW 码率与内存池](Z52_IMX410_SENSOR_MODES.md)。
+更多实现细节见[色彩管线](reference/ISP_COLOR.md)和[N-RAW 码率与内存池](reference/SENSOR_VIDEO.md)。

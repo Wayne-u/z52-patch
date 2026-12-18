@@ -4,7 +4,7 @@
 
 > **历史基线（`937519c`）**：离线研究（`B0` / `R1–R5` / `D0` / `D0 静态闭环`）、构建器配对（`H1`）、常驻 **Loader v2**（`L1–L3`，`abi_version=2`，`loader_id=0x325d8374`）、**`raw_precapture` 模块实现**（`F1–F3` + 13 项实编译 C 故障注入）、**v1 兼容清除**（`937519c`）及无头 QEMU（`Q1` + **C15 UI-1..UI-4 / DEMO / `WL.SKIP`**）已全部完成。**当前仅剩需物理机身与实体 SD 卡的 `O1`（原厂对照与实机观测）→ `T1`（实机六格验收）→ `P1`（发布评审）阶段。**
 >
-> [功能清单](FEATURE_STATUS.md) · [仓库约束](../AGENTS.md) · [设计与原厂证据](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md) · [构建与验证记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) · [架构与内存](FEATURES_AND_ARCH.md) · [构建入口](../README.md)
+> [功能清单](FEATURE_STATUS.md) · [仓库约束](../AGENTS.md) · [设计与原厂证据](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md) · [构建与验证记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) · [架构与内存](ARCHITECTURE.md) · [构建入口](../README.md)
 
 ## 1. 里程碑总览（已完成 vs 待实机）
 
@@ -21,9 +21,9 @@ flowchart LR
 
 | 阶段 | 状态 | 提交 / 证据档案 | 核心结论 |
 | --- | :---: | --- | --- |
-| **B0 基线与 R1–R5 离线逆向** | **已完成** | `a970e09` · [R1](research/raw_precapture/R1.md) / [R2](research/raw_precapture/R2.md) / [R3](research/raw_precapture/R3.md) / [R4](research/raw_precapture/R4.md) / [R5](research/raw_precapture/R5.md) / [D0](research/raw_precapture/D0.md) | 原厂 MAIN 整文件 SHA-256 `b00b635f...27d8`；证实 `0x06000502` 不被 HSFC+ 覆写、无逐帧 DMA 长度写回、`E` 无原厂 refcount、`M+0x294==3` 产齐 4 路预览、`PID 0x35` 固定 8 块 |
+| **B0 基线与 R1–R5 离线逆向** | **已完成** | `a970e09` · [R1](archive/raw_precapture/R1.md) / [R2](archive/raw_precapture/R2.md) / [R3](archive/raw_precapture/R3.md) / [R4](archive/raw_precapture/R4.md) / [R5](archive/raw_precapture/R5.md) / [D0](archive/raw_precapture/D0.md) | 原厂 MAIN 整文件 SHA-256 `b00b635f...27d8`；证实 `0x06000502` 不被 HSFC+ 覆写、无逐帧 DMA 长度写回、`E` 无原厂 refcount、`M+0x294==3` 产齐 4 路预览、`PID 0x35` 固定 8 块 |
 | **H1 构建配对与原子发布** | **已完成** | `5753bc8` · `z52patch/wl_patch.py` | 构建 `WL.PATCH` 前强制执行 `verify_loader_manifest()`，先临时目录验证再原子发布 |
-| **D0 静态闭环** | **已完成** | `6c99f81` · [D0_STATIC_CLOSURE.md](research/raw_precapture/D0_STATIC_CLOSURE.md) | 闭合 SDHC `[vol+0x28]=0x402E99EC` 全 4 路同步 DMA、DAG `0x40D1A038` 对 `PID 0x35/0x36` 超时自动重试、DX CropArea 与 P1–P6 原指令审计 |
+| **D0 静态闭环** | **已完成** | `6c99f81` · [D0_STATIC_CLOSURE.md](archive/raw_precapture/D0_STATIC_CLOSURE.md) | 闭合 SDHC `[vol+0x28]=0x402E99EC` 全 4 路同步 DMA、DAG `0x40D1A038` 对 `PID 0x35/0x36` 超时自动重试、DX CropArea 与 P1–P6 原指令审计 |
 | **Loader v2（L1–L3）** | **已完成** | `6f59a03` / `999e772` / `937519c` | `abi_version=2`，`loader_id=0x325d8374`，73 物理点 → 38 稀疏逻辑槽（含 7 静照槽 `30..36`），通用 `b_cond_skip` 零常驻策略，v1 兼容已彻底清除，QEMU L3 全负例透传通过 |
 | **`raw_precapture`（F1–F3 + Q1 + UI/DEMO E2E）** | **已完成** | `7b2a05c` / `937519c` · [核验记录](DEV_TESTING_AND_PITFALLS.md#构建核验记录) | Layer 2 `runtime/z52_still.{h,c}` + Layer 3 `features/photo/raw_precapture/`（`ram_bytes=5,888`，默认排除出 `full`，0 新增菜单/SNOR）；Unicorn 56/56（13 项 C 故障注入）与 QEMU UI-1..UI-4 / DEMO / `WL.SKIP` 通过 |
 | **O1 / T1 / P1（物理实机）** | **旧版失败，修复待测** | 见上方实机反馈 | 因 `qemu-z63` 无 Z5 II SDHCI 卡仿真（`CARD_INSERTED=0`），真机 DCIM `.NEF`/`.JPG`、HE 有效字节与位深、NX Studio/Lightroom 真解码、UHS-II 写速/停顿/散热及刷写均待实机 |
@@ -121,7 +121,7 @@ python3 -B patch.py --preset full --features raw_precapture --name static_precap
 - **回退顺序**：
   1. 停止拍摄并待指示灯完全排空；切回普通单拍或选 JPEG 即可退出 RAW 预拍；
   2. 正常关机后在 SD 卡放置 `Z52/WL.SKIP`（或短名 `WL~1.SKI`）重启并核对固件版本页 `0x2ED` 显示 `Loader v2 (WL.SKIP)`，即可彻底停用动态补丁并透传原厂；或替换为不含 `raw_precapture` 的同 `loader_id` `WL.PATCH`；
-  3. 若涉及旧版 6K 设置，先按[普通 FX 4K 关机迁移规则](Z52_IMX410_SENSOR_MODES.md#视频开机窗口刷新和-mp4-代理)操作；若需从 Loader v2 退回旧常驻版本或原厂固件，须另行授权重刷对应包，不可仅替换旧补丁。
+  3. 若涉及旧版 6K 设置，先按[普通 FX 4K 关机迁移规则](reference/SENSOR_VIDEO.md#视频开机窗口刷新和-mp4-代理)操作；若需从 Loader v2 退回旧常驻版本或原厂固件，须另行授权重刷对应包，不可仅替换旧补丁。
 
 ## 6. 实机阶段交付模板
 

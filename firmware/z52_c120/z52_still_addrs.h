@@ -7,7 +7,7 @@
  *
  * Every address and offset below is verified against stock eg2270_0120i0.bi
  * (SHA-256 d6280b2678ec68883189520ebfb24e03f1371a5b44303c015d9ae5a5d556c44c)
- * in docs/research/raw_precapture/{R1..R5,D0,D0_STATIC_CLOSURE}.md.
+ * in docs/archive/raw_precapture/{R1..R5,D0,D0_STATIC_CLOSURE}.md.
  *
  * Pure target constants only — zero business logic.
  */

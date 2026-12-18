@@ -1,6 +1,6 @@
 # ISP、DISP 与像素缓冲
 
-[索引](README.md) · [缓存映射](Z52_TECHNICAL_NOTES.md) · [状态分区](FEATURES_AND_ARCH.md)
+[索引](../README.md) · [缓存映射](FIRMWARE_FORMAT.md) · [状态分区](../ARCHITECTURE.md)
 
 | 目标 | 代码入口 | 处理位置 |
 | --- | --- | --- |
@@ -12,7 +12,7 @@
 
 ## 输入文件与两种硬件拟合
 
-[转换工具](../tools/cube2zlut.py) 将 `.cube` 转成 17³ YCbCr 表，每个格点 3 B，共 14,739 B。[z52_lut_io.c](../runtime/z52_lut_io.c) 在 `z52_lut_load_slot()` 中读取文件，`z52_lut_parse_zlut()` 检查版本、网格、色彩空间、长度及 CRC：
+[转换工具](../../tools/cube2zlut.py) 将 `.cube` 转成 17³ YCbCr 表，每个格点 3 B，共 14,739 B。[z52_lut_io.c](../../runtime/z52_lut_io.c) 在 `z52_lut_load_slot()` 中读取文件，`z52_lut_parse_zlut()` 检查版本、网格、色彩空间、长度及 CRC：
 - **`.ZLUT v1`**：16 B 头 + 14,739 B 表数据；
 - **`.ZLUT v2`**（`14,803 B`）：64 B 头（名称 `+0x10`、短名 `+0x30`、标志 `+0x38`）+ 14,739 B 表数据，IEEE CRC32 覆盖表数据；
 - **`.ZLUT v3`**（`15,251 B <= 16,380 B` 临时缓冲，视频推荐）：在 v2 基础上尾部附加电脑端基于原始 33³/65³ `.cube` 按目标 Log 工作区（`--v3 --input-log auto|slog3|nlog|log3g10|sdr|linear`）CIEDE2000 预拟合得到的 448 B LCD+EVF 硬件 `z52_va_bundle_t`（含 Q10 `[-2048..2047]` 溢出重缩放与 EVF OLED OETF），`z52_lut_io.c` 校验后零延迟直写槽尾 `+0x3C00`，100% 向后兼容 v1/v2。
@@ -135,7 +135,7 @@ B&W High 在 sRGB 空间计算灰度并含硒调色，M1 在线性光空间投�
 4. **逆曲线与 CIEDE2000 直优拟合**：
    - 分别用各自官方 EOTF 还原到线性光，按最亮中性白块归一化 `Y = 0.90`，将原厂 N-Log 经 `BT.2020 → XYZ D65 → CIE L*a*b*` 作为参考真值。
    - **直接最小化 CIEDE2000（`mean(ΔE00) + 0.10 * max(ΔE00)`）**，在保持 3×3 矩阵每行和严格等于 `1.0`（保证灰阶与白平衡不偏）的约束下优化修正矩阵 $M_{\text{corr}}$（避免线性 RGB 最小二乘因亮块权重过大而忽略暗蓝/洋红误差）。
-   - 计算 $M_{\text{new}} = M_{\text{corr}} \cdot M_{\text{cur}}$，量化为 Q10 整数并微调每行主元使行和严格等于 `1024`，回写 [tables.py](../features/video/log/tables.py) 与 [color_eval.py](../tools/color_eval.py)。
+   - 计算 $M_{\text{new}} = M_{\text{corr}} \cdot M_{\text{cur}}$，量化为 Q10 整数并微调每行主元使行和严格等于 `1024`，回写 [tables.py](../../features/video/log/tables.py) 与 [color_eval.py](../../tools/color_eval.py)。
 5. **闭环复测**：重新构建 `WL.PATCH`（无需重刷 Loader），按步骤 2 重拍验证 40 色平均 ΔE00 `< 2.0`、肤色 `< 1.5`、中性灰 `< 1.0`。
 
 #### Z5 II 实机校准记录（2026-12-17，40 色色卡，6250K / ISO 800 / f/4 / 1/50，直出 H.265 对比原厂 N-Log）
@@ -260,13 +260,13 @@ CPU 处理 DMA 缓冲前，先校验尺寸、步长与地址范围。通过 `z52
 
 ## 后续可开发功能
 
-全局开发状态与排期统一维护在[功能清单与路线图](FEATURE_STATUS.md#三待开发功能规划与逆向候选)。本节保留色彩与监看方向的 ROM 入口、拟合原理与待验证边界。当前照片 LUT 仍只允许在 `MIPU_LV` 做预览，静态拍照 ISP 保持独立。
+全局开发状态与排期统一维护在[功能清单与路线图](../FEATURE_STATUS.md#三待开发功能规划与逆向候选)。本节保留色彩与监看方向的 ROM 入口、拟合原理与待验证边界。当前照片 LUT 仍只允许在 `MIPU_LV` 做预览，静态拍照 ISP 保持独立。
 
 | 方向 | 可复用的入口和原理 | 需要验证的边界 |
 | --- | --- | --- |
 | 高级 Picture Control | 通过 M1、独立 RGB65 和 32 扇区 CPXS 调节阴影、高光、HSL 和胶片曲线 | 先用预览与现有 JPEG 路径对色。原方案提到的 Still 入口 0x4102C9D4、0x4102CC88 仅作研究对照，避免和 Photo LUT 重复调色 |
 | 黑白滤镜与暗房调色 | 红、橙、黄、绿滤镜可通过 M1 三行相同的权重实现。红滤镜候选为 [820, 180, 24]，再由 RGB65 调整硒、金、棕褐或蓝晒效果 | 比较肤色、蓝天、灰阶和高光。为 JPEG 生成对应 .ZLUT，单独比较两条路径 |
-| 变形宽银幕反挤压 | 研究 DISP Direct Input 窗口和遮罩，[候选倍率与回放路径](Z52_IMX410_SENSOR_MODES.md) | 分开处理缩放几何和颜色，验证 EVF、LCD、暂停回放及画幅切换 |
+| 变形宽银幕反挤压 | 研究 DISP Direct Input 窗口和遮罩，[候选倍率与回放路径](SENSOR_VIDEO.md) | 分开处理缩放几何和颜色，验证 EVF、LCD、暂停回放及画幅切换 |
 | HDR PQ / HLG 转 SDR 监看 | Curve A 近似输入传递函数，矩阵从 BT.2020 转换到显示色域，Curve B 处理输出 | 单通道曲线和 12-bit Q10 限制复杂色域映射。检查超范围系数、高光压缩、负分量与 OLED 校准 |
 | 矢量示波器、RGB 波形、直方图和斑马纹 | 复用 WB 别名、取景帧提交与 z52_osd。原方案以 1/4 下采样统计 Y/Cb/Cr，图形写入 OSD Alpha 层 | 60 fps 和每帧 0.4 ms 是待验证性能目标。核对 DISP 加锁时机、缓存同步、既有伪色和叠加层冲突 |
 | 拍照实时伪色测光 | 现有 false_color.c 与 z52_lv_pipe.c 都检查视频模式，原设想复用 8-bit NEON 映射 | 核对半按、释放、回放的 disp_state 和 DMA 缓冲归属，确保拍照源、JPEG 和 RAW 不被预览改写 |
