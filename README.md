@@ -36,7 +36,7 @@ Z52_CUSTOM_FIRMWARE/
 │   ├── __init__.py                ALL_FEATURES、PRESETS 与冲突/依赖解析
 │   ├── core/                      gate、ui_zh
 │   ├── video/                     log、log_lut、nraw_opengate
-│   ├── photo/                     photo_lut、raw_precapture（默认不进 full）
+│   ├── photo/                     photo_lut、raw_precapture
 │   ├── display/                   false_color
 │   └── audio/                     shutter_sound
 ├── tests/                         宿主单测、Unicorn 切片与 C 故障注入回归
@@ -65,8 +65,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
 | `base` | `gate` | 核心门控、持久化、版本页与取景帧基础设施 |
 | `log` | `base` + `log` | Multi-Log 录制曲线（N-Log / S-Log3 / Log3G10） |
 | `default` | `log` + `ui_zh` | 加简体中文界面与字库修正（仅静态构建生效） |
-| `full` | 8 个默认模块（除 `raw_precapture` 外全部模块） | 含 `gate`、`log`、`false_color`、`log_lut`、`ui_zh`、`shutter_sound`、`photo_lut`、`nraw_opengate` |
-| 实验性 RAW 预拍 | `--preset full --features raw_precapture` | 显式附加第 9 模块 `raw_precapture`（默认排除出 `full`，[旧版实机卡死，修复版待复测](docs/DEV_TESTING_AND_PITFALLS.md#raw-预拍卡死与释放模式键)） |
+| `full` | 全部 9 个已实现模块 | 含 `gate`、`log`、`false_color`、`log_lut`、`ui_zh`、`shutter_sound`、`photo_lut`、`nraw_opengate`、`raw_precapture` |
 
 单模块验证可用 `python3 patch.py --features log_lut --dry-run`，依赖解析器会自动补齐 `gate`、`log` 并校验 RAM 与镜像编辑范围。
 
@@ -92,10 +91,6 @@ python3 patch.py --preset full --out-dir build/full
 python3 patch.py --build-loader --out-dir build/loader
 python3 patch.py --build-patch --preset full \
   --loader-manifest build/loader/loader_manifest.json --out-dir build/sd_card
-
-# 如需包含实验性 raw_precapture（请用独立输出目录）：
-python3 patch.py --build-patch --preset full --features raw_precapture --name full_precap \
-  --loader-manifest build/loader/loader_manifest.json --out-dir build/sd_precap
 ```
 
 - **强配对与安全透传**：Loader v2（`abi_version=2`，`loader_id=0xf8804223`）严格拒收 ABI v1、零 ID、错 ID 或坏 CRC 补丁，并在无卡、缺文件、校验失败或存在 `Z52/WL.SKIP`（兼容 FAT32 8.3 短名 `WL~1.SKI` / `WL.SKI`、`WL~1.PAT` / `WL.PAT`）时完全透传原厂行为。

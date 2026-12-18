@@ -43,7 +43,7 @@
 | `shutter_sound` | `audio/shutter_sound` | `8,192` | 照相机声音 `0x2D5 → 0x2D7`，48 kHz WB PCM 重定向 |
 | `photo_lut` | `photo/photo_lut` | `512` | 照片 `0x01A → 0x0BC`，`MIPU_LV` 预览与 JPEG 四面体烘焙 |
 | `nraw_opengate` | `video/nraw_opengate` | `32,592` | 原生文件类型 `0x111`、画面尺寸 `0x113`、兼容保存与代理 SAR |
-| `raw_precapture` | `photo/raw_precapture` | `5,888` | **实验性（默认不进 `full`）**：0 新增菜单/SNOR，原生画质 `0x06000502` + `C15`/`C30` + `d3` 联动 |
+| `raw_precapture` | `photo/raw_precapture` | `5,888` | 0 新增菜单/SNOR，原生画质 `0x06000502` + `C15`/`C30` + `d3` 联动 |
 
 ### 模块目录里的文件怎么读
 
@@ -186,7 +186,7 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 
 - **8 个可自定义槽位（`Photo 3D LUT`，照片菜单 `0x01A → 0x0BC`）**：加载 `Z52/LUTS/PHOTO/LUT01..08.ZLUT`（`.ZLUT v2`，`14,803 B`，含 IEEE CRC32 与自定义 ASCII 名称；Slots 1..3 保留可覆盖的内置回退 `Cine Teal` / `Kodak Warm` / `B&W High`，Slots 4..8 为空透传；SNOR Word 2 `0x0F20` 断电记忆）。
 
-- **零重压缩 C15/C30 RAW 预拍（`raw_precapture`，实验性可选模块，默认不进 `full`）**：0 新增菜单、0 新增 SNOR 位，直接读取原厂未受高速模式覆写的普通画质偏好 `0x06000502`（`RAW+JPEG` / `RAW` / `JPEG`）并联动原厂释放模式 `C15`/`C30` 与自定义设定 `d3`。经 Layer 2 `runtime/z52_still.{h,c}` 订阅 7 个静照逻辑槽（`30..36`，含 2 处 `b_cond_skip` 守卫 `E` 条带生命周期），后端全程保持 `M+0x294 == 3` 杜绝二次 TENC 并产齐 4 路预览（与 `photo_lut` 单次烘焙天然兼容），在 `file_prep` `before` 仅重定向每成员私有 `entry[0..6]` 并补齐 `M+0x2AC=2` 与 FX/DX `CropArea`。详参[RAW 预拍架构设计](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md)。
+- **零重压缩 C15/C30 RAW 预拍（`raw_precapture`，已纳入 `full`）**：0 新增菜单、0 新增 SNOR 位，直接读取原厂未受高速模式覆写的普通画质偏好 `0x06000502`（`RAW+JPEG` / `RAW` / `JPEG`）并联动原厂释放模式 `C15`/`C30` 与自定义设定 `d3`。经 Layer 2 `runtime/z52_still.{h,c}` 订阅 7 个静照逻辑槽（`30..36`，含 2 处 `b_cond_skip` 守卫 `E` 条带生命周期），后端全程保持 `M+0x294 == 3` 杜绝二次 TENC 并产齐 4 路预览（与 `photo_lut` 单次烘焙天然兼容），在 `file_prep` `before` 仅重定向每成员私有 `entry[0..6]` 并补齐 `M+0x2AC=2` 与 FX/DX `CropArea`。详参[RAW 预拍架构设计](RAW_PRECAPTURE_AND_LOADER_V2_DESIGN.md)。
 
 - **电子快门音（设定 → 照相机声音 `0x2D5 → 0x2D7`）**：在状态区专属 64 B 对齐 WB 缓冲（`Z52_RAM_SHUTTER_SOUND_VA + 0xC0`，7,712 B，经 `dc cvac` 刷至 PoC）存放 48 kHz 16-bit 立体声自定义 PCM，将运行期动态快门音槽 `0..7`（`0x0A03A587B0`，含原厂为空的槽）全部重定向至该缓冲，同时不再覆写原厂蜂鸣音槽 `8/9`（`0x0A1C317980` / `0x0A1C319800`）。启用非原厂预设时，在非静音模式下自动打开 `CaptureService.c` 电子快门发声门控 `0x220A`（`0x0A03EB4EF0 = 1`）、将类型 `0x02001BBA`（`0x0A03EA8E90`）设为 `0` 以命中 `sound_id 6`（槽 7），并在快门音量 `0x0A03A586A4` 为 `0`（蜂鸣音关闭）时提供默认音量 `4`；静音模式（`0x06001BB2` = `0x0A03EA8E70`）开启时自动保持 `0x220A = 0`，切回 `Stock` 无损还原。
 - **Custom-DISP**：Nikon Z5 II EXPEED 7 原厂已完整内置（`d16`/`d17`/`g15`/`g16`），本项目沿用原厂设置。

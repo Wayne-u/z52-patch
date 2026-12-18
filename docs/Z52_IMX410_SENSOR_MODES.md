@@ -266,7 +266,7 @@ C1.20 的 N-RAW 码率复制函数为 `0x40D2167C`，在 `0x40D20214`、`0x40D21
 | 分级 | 功能 | 本机现状与主要风险 |
 | --- | --- | --- |
 | 1（已有实现） | 6K 16:9、4K/6K 3:2 N-RAW、N-RAW 码率、Multi-Log、照片和视频 LUT | 已纳入 `full` 预设；分别核查实机切换、实际写入量、录制曲线、监看与成片 |
-| 1（实验性已实现） | **C15/C30 预拍 RAW（`raw_precapture`）** | 已在 Loader v2 上完成 `runtime/z52_still` + `features/photo/raw_precapture` 实现，通过宿主、Unicorn 56/56（13 项 C 故障注入）与 QEMU UI/DEMO 验证；默认不进 `full`，旧版实机卡死，修复版待复测 |
+| 1（已有实现） | **C15/C30 预拍 RAW（`raw_precapture`）** | 已纳入 `full` 预设；完成 `runtime/z52_still` + `features/photo/raw_precapture` 实现，通过宿主、Unicorn 56/56（13 项 C 故障注入）与 QEMU UI/DEMO 验证 |
 | 2（待开发） | H.265 3:2 OpenGate / 原生 3:2 代理 | 原版优先方向，难度中等。先核对帧面、对齐、封装与回放 |
 | 2（待开发） | H.265 自定义码率 | 原评估低至中等。需要验证不同模式的查表与预算 |
 | 2（待开发） | 反挤压监看 | 原评估中等。重点是监看窗口和回放的一致性 |

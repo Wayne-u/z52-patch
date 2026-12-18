@@ -33,10 +33,10 @@
 ## 实现检查
 
 - ROM 用 `z52patch.image.Image` 读写工作副本，禁止手算 DATA_DELTA。反汇编用带可执行节的 ELF64 ET_EXEC，勿向 `llvm-objdump-21` 传 `-b binary` 或 `--adjust-vma`。
-- 新增规范槽同步 Loader API、Loader 实现、`z52patch/wl_patch.py` 和 `tests/test_wl_patch.py`。最多 64 槽，每槽的 before、after 各最多 3 个订阅者。需要返回后修改出参时，在 before 捕获原始指针。
+- 新增规范槽同步 `firmware/z52_c120/loader_slots.py`、Loader API、Loader 实现、`z52patch/wl_patch.py` 和 `tests/test_wl_patch.py`。最多 64 槽，每槽的 before、after 各最多 3 个订阅者。需要返回后修改出参时，在 before 捕获原始指针。
 - DMA 像素访问经 `z52_mem_to_cacheable()`，读前 invalidate，写后 clean 或 clean_inv。LiveView 禁止新增 CPU LUT 循环或设置 `lv->log_lut_va`、`lv->photo_lut_va`。视频用 DISP，照片预览用 MIPU_LV。保留伪色格式、裁剪、地址与防重复处理检查。
 - [N-RAW](docs/Z52_IMX410_SENSOR_MODES.md) 的 FX OpenGate 分类映射为 9 → 8。严禁把 6K 行 75–77 改指 4K。不得根据菜单推断 FX 4K60 可用。
-- 新模块在 `features/__init__.py` 注册，补充 `tests/test_<name>.py`。更新[对应专题](docs/README.md)，运行 `python3 tools/selftest.py`，按[构建指南](README.md)生成所需产物并完成无头 QEMU 验证。未验证的项目明确说明。
+- 新模块在 `features/__init__.py` 注册，补充 `tests/test_<name>.py`。当前 `full` 预设已纳入全部 9 个已实现模块（含 `nraw_opengate` 与 `raw_precapture`，功能区 State RAM 止 `+0xCEC0`，余 `320 B`），新增模块须先核对功能区 RAM 与逻辑槽余量。更新[对应专题](docs/README.md)，运行 `python3 tools/selftest.py`，按[构建指南](README.md)生成所需产物并完成无头 QEMU 验证。未验证的项目明确说明。
 
 ## 新增模块或挂点的工作流
 

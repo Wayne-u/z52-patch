@@ -938,7 +938,7 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
     def test_feature_registration_ram_budget_and_slot_resolution(self) -> None:
         self.assertIn("raw_precapture", REGISTRY)
         self.assertIn(REGISTRY["raw_precapture"], ALL_FEATURES)
-        self.assertNotIn("raw_precapture", PRESETS["full"])
+        self.assertIn("raw_precapture", PRESETS["full"])
 
         feat = REGISTRY["raw_precapture"]()
         self.assertEqual(feat.domain, "photo")

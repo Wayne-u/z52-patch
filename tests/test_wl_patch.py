@@ -278,17 +278,17 @@ class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
             verify_loader_slots_against_image(img, (bad_cs,))
 
     def test_group_subscription_resolution_invariants(self) -> None:
-        # 1. Full preset resolves 110 physical HookSpecs -> exactly 47 logical registrations
+        # 1. Full preset resolves 136 physical HookSpecs -> exactly 65 logical registrations
         full_feats = resolve_features(list(PRESETS["full"]))
         phys_count = sum(len(f.hooks()) for f in full_feats)
-        self.assertEqual(phys_count, 110)
+        self.assertEqual(phys_count, 136)
         used_slots, hook_regs = resolve_dynamic_hook_registrations(full_feats, slots=LOADER_HOOK_SLOTS)
-        self.assertEqual(len(hook_regs), 47)
+        self.assertEqual(len(hook_regs), 65)
         self.assertIn("og_cls", used_slots)
         self.assertIn("og_plan", used_slots)
         self.assertIn("og_plan_type_mov", used_slots)
         self.assertIn("settings_save", used_slots)
-        self.assertNotIn("tdec_e_rel", used_slots)
+        self.assertIn("tdec_e_rel", used_slots)
 
         # 2. All 7 new still slots resolve cleanly when subscribed properly
         still_specs = [
@@ -793,7 +793,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Companion loader MAIN slot 'tdec_e_rel'"):
                 verify_loader_manifest(tampered_manifest)
 
-            # Clean --build-patch build produces valid WL.PATCH (47 hooks, 0 data/bss)
+            # Clean --build-patch build produces valid WL.PATCH (65 hooks, 0 data/bss)
             sd_a = td_p / "sd_a"
             res_p = subprocess.run(
                 [
@@ -812,36 +812,18 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(pm_a["header"]["loader_id"], built_doc["loader_id"])
             self.assertEqual(pm_a["header"]["data_size"], 0)
             self.assertEqual(pm_a["header"]["bss_size"], 0)
-            self.assertEqual(len(pm_a["hooks"]), 47)
+            self.assertEqual(len(pm_a["hooks"]), 65)
             self.assertTrue(pm_a["pairing"]["verified_against_loader_main"])
-
-            # Also verify full + raw_precapture dynamic WL.PATCH against the same Loader v2
-            sd_rp = td_p / "sd_rp"
-            res_rp = subprocess.run(
-                [
-                    sys.executable, "-B", str(ROOT / "patch.py"),
-                    "--build-patch", "--preset", "full", "--features", "raw_precapture", "--name", "full-rp",
-                    "--loader-manifest", str(built_manifest),
-                    "--out-dir", str(sd_rp),
-                ],
-                capture_output=True, text=True,
-            )
-            self.assertEqual(res_rp.returncode, 0, res_rp.stderr + res_rp.stdout)
-            pm_rp = json.loads((sd_rp / "patch_manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual((pm_rp["header"]["data_size"], pm_rp["header"]["bss_size"]), (0, 0))
-            self.assertEqual(pm_rp["header"]["loader_id"], built_doc["loader_id"])
-            self.assertEqual(len(pm_rp["hooks"]), 65)
-            for sd in (sd_a, sd_rp):
-                entry = (sd / "gen" / "z52_wl_entry.c").read_text(encoding="utf-8")
-                self.assertIn("z52_menu_photo_entry", entry)
-                self.assertNotIn("z52_menu_refresh_all_texts(", entry)
-                self.assertNotIn("fw_text_store(", entry)
-                init = entry.index("    z52_nraw_opengate_init();")
-                self.assertLess(entry.rindex("api->register_hook("), init)
-                self.assertLess(init, entry.index("/* Verified runtime .data hooks"))
+            entry = (sd_a / "gen" / "z52_wl_entry.c").read_text(encoding="utf-8")
+            self.assertIn("z52_menu_photo_entry", entry)
+            self.assertNotIn("z52_menu_refresh_all_texts(", entry)
+            self.assertNotIn("fw_text_store(", entry)
+            init = entry.index("    z52_nraw_opengate_init();")
+            self.assertLess(entry.rindex("api->register_hook("), init)
+            self.assertLess(init, entry.index("/* Verified runtime .data hooks"))
             from tools.research.release_key_control import build_control
             control_dir = td_p / "key_control"
-            reference = sd_rp / "Z52" / "WL.PATCH"
+            reference = sd_a / "Z52" / "WL.PATCH"
             build_control(built_manifest, reference, control_dir)
             control = (control_dir / "Z52" / "WL.PATCH").read_bytes()
             self.assertEqual(len(control), reference.stat().st_size)
@@ -850,18 +832,18 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(verified.entry_va, verified.load_va)
             self.assertEqual(unpack_wl_patch(control)[1][:8], bytes.fromhex("00008052 c0035fd6"))
             with self.assertRaises(ValueError):
-                build_control(built_manifest, reference, sd_rp)
+                build_control(built_manifest, reference, sd_a)
             if _HAS_UNICORN:
                 # A valid TIFF header alone does not guarantee that G1 can
                 # still read the strip through the deployed P3/P4 callbacks.
                 r4 = subprocess.run(
                     [sys.executable, "-B", str(ROOT / "tools/research/r4_nef_desc.py"),
-                     "--patch-manifest", str(sd_rp / "patch_manifest.json")],
+                     "--patch-manifest", str(sd_a / "patch_manifest.json")],
                     capture_output=True, text=True,
                 )
                 self.assertEqual(r4.returncode, 0, r4.stderr + r4.stdout)
                 self.assertEqual(r4.stdout.count("frees before write=0"), 2)
-            rp_ram = pm_rp["ram_slots"]["raw_precapture"]
+            rp_ram = pm_a["ram_slots"]["raw_precapture"]
             self.assertLessEqual(rp_ram["offset"] + rp_ram["size"], 0xD000)
 
             # Failed rebuilds MUST preserve pre-existing valid WL.PATCH & patch_manifest.json byte-for-byte
