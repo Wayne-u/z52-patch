@@ -14,7 +14,7 @@
 | `gate` | 开机门控、暖唤醒清零、持久化、版本页 `0x2ED`、取景帧缓存 | 通过 | 通过 | 通过 | [架构](ARCHITECTURE.md#状态-ram) |
 | `ui_zh` | 简体中文界面与英文 ASCII 字库修正 | 通过 | 通过 | 通过 | [菜单](reference/UI_MENU.md#中日文界面下的-ascii-标签字库fw_lang_en--1) |
 | `log` | Multi-Log 录制曲线：N-Log / S-Log3 / Log3G10，已用 40 色色卡做 ΔE00 校准 | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#视频录制曲线) |
-| `log_lut` | 8 槽视频监看 LUT（内置 Rec.709 + `.ZLUT v1/v2/v3`），Log 走 DISP Mode-1，SDR 走 Mode-0 | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#视频监看) |
+| `log_lut` | 8 槽视频监看 LUT（内置 Rec.709 + `.ZLUT v3`），Log 走 DISP Mode-1，SDR 走 Mode-0 | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#视频监看) |
 | `photo_lut` | 8 槽照片 3D LUT：`MIPU_LV` 硬件预览 + JPEG 四面体烘焙 | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#照片预览) |
 | `false_color` | ARRI IRE / SmallHD IRE 实时取景伪色，60 FPS | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#伪色与-jpeg) |
 | `shutter_sound` | 48 kHz 16-bit 立体声自定义电子快门音（3 个内置预设） | 通过 | 通过 | 通过 | [PITFALLS](PITFALLS.md#p-aud-01-电子快门无声) |
@@ -54,17 +54,17 @@
 
 ## 四、资源预算
 
-基线：提交 `5922707`，Loader ABI v2，`loader_id = 0x4aef27e1`。全部代码保持 `data = 0 B, bss = 0 B`。更换版本后用同版 manifest 重新核对本表。
+基线见 [CHANGELOG「当前版本」](CHANGELOG.md#当前版本)。全部代码保持 `data = 0 B, bss = 0 B`。更换版本后用同版 manifest 重新核对下表。
 
 | 资源 | 容量 | 当前占用 | 余量 | 说明 |
 | --- | ---: | ---: | ---: | --- |
 | Loader 逻辑槽 | 64 槽 | 47 槽（91 个物理点） | 17 槽 | 槽 19、62 保留原厂语义 |
-| Loader 代码洞（`0x408D4000..0x408FFFFF`） | 180,224 B | 24,232 B | 155,992 B | 门控、文件系统、持久化、版本页、跳板 |
-| Loader 状态页（`+0xF000`） | 4,096 B | 3,552 B | 544 B | `st 64 + ticks 128 + hooks 3,072 + hook_counts 128 + api 144 + 重试与守卫 16` |
+| Loader 代码洞（`0x408D4000..0x408FFFFF`） | 180,224 B | 24,232 B | 155,992 B | 门控、FS、持久化、版本页、跳板 |
+| Loader 状态页（`+0xF000`） | 4,096 B | 3,552 B | 544 B | `st`/`ticks`/`hooks`/`api`/守卫 |
 | 功能区 State RAM（`+0x0100..+0xCFFF`） | 52,992 B | 52,672 B（止 `+0xCEC0`） | 320 B | 见下表 |
-| 驱动专属 RAM（`+0xD000..+0xEFFF`） | 8,192 B | `MIPU_LV` 4 KiB + `DISP_VA` 4 KiB | 0 | 功能区不得进入 |
-| LUT 池（`0x0A165A0000..0x0A165DFFFF`） | 256 KiB | 照片 8 槽 128 KiB + 视频 7 槽 112 KiB + 临时区 16 KiB | 0 | 锁在核心区 `0x0A165F0098` |
-| SNOR Word 1（`0x0F0B`） | 13 bit | 12 bit | 1 bit（bit 12） | 见[持久化](ARCHITECTURE.md#断电持久化) |
+| 驱动专属 RAM（`+0xD000..+0xEFFF`） | 8,192 B | `MIPU_LV` + `DISP_VA` 各 4 KiB | 0 | 功能区禁入 |
+| LUT 池（`0x0A165A0000..0x0A165DFFFF`） | 256 KiB | 照片 128 + 视频 112 + 临时 16 KiB | 0 | 锁在核心区 `0x0A165F0098` |
+| SNOR Word 1（`0x0F0B`） | 13 bit | 10 bit（bits 4–5 已闲置） | 3 bit（4–5, 12） | 见[持久化](ARCHITECTURE.md#断电持久化) |
 | SNOR Word 2（`0x0F20`） | 13 bit | 13 bit | 0 | 同上 |
 
 | 模块 | `ram_bytes` | 逻辑槽 | SNOR 位 | 菜单入口 |

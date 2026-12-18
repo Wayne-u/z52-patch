@@ -110,7 +110,7 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 
 通过 QMP `qom-set /machine mcu-keys "<token>"` 另支持：`iso`、`exp-comp`、`picture-ctrl`、`release-mode`、`ss-center`、`dial-main=±N`、`dial-sub=±N`（`1..127`）、`mode=AUTO|P|S|A|M|U1|U2|U3`、`power=on|off`。（注意：`z52_qemu_overlay.patch` 未重映射 Z5 II 拨轮引脚，纯方向键切释放模式见下文速查。）
 
-`release-mode` 对应 GPIOF 矩阵 (0,4)，MCU 报告 `+0x10` 使 `0x0A03FB48CC` 出现 `ID_SW1_RELEASE_MODE=0x08000000`。旧 overlay 把它映射到 (1,4)，即报告 `+0x33` 的 `ss-center`；旧二进制可用 `ss-center` 发送释放模式键。无卡仿真下原厂与补丁按住该键都不弹出释放模式栏，UI 测试改用 f1 把释放模式绑定到 i 菜单（见下文速查）。
+`release-mode` 对应 GPIOF 矩阵 (0,4)，MCU 报告 `+0x10` 使 `0x0A03FB48CC` 出现 `ID_SW1_RELEASE_MODE=0x08000000`。无卡仿真下原厂与补丁按住该键都不弹出释放模式栏，UI 测试改用 f1 把释放模式绑定到 i 菜单（见下文速查）。
 
 以下为 TCG 环境的按键时长参考。主机负载会影响虚拟时间，完成条件以状态变化为准。
 
@@ -147,7 +147,7 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 | 状态结构 | 基址 (VA) | 关键轮询字段（字节偏移） | 典型用途 |
 | --- | --- | --- | --- |
 | `gate_state` | `0x0A165F0000` | `+0x00 magic (0x5A353247)`, `+0x08 state`, `+0x14 arm_source`, `+0x1C poll_count` | 确认补丁心跳存活及 `ARMED` 来源 |
-| `persist_state` / Word 1 & 2 | `0x0A165F0040` / `0x0A03EA2374` (`0x0F0B`) & `0x0A03EA23C8` (`0x0F20`) | Word 1 (`FC/Shutter/N-RAW/Log`), Word 2 (`bits 0..3 photo_lut`, `bits 4..7 log_lut`, `0xA000` + CRC-8) | 验证双字 SNOR 持久化落盘与重启恢复 |
+| `persist_state` | `0x0A165F0040` | 位布局见[持久化](ARCHITECTURE.md#断电持久化) | 用 `persist-status` 查解码结果 |
 | `menu_state` | `0x0A165F0060` | `+0x00 video_entry_cnt`, `+0x04 video_refresh_cnt`, `+0x08 open_custom_cnt`, `+0x0C sub_entry_cnt`, `+0x10 pick_cnt`, `+0x14 active_custom_idx` | **UI 导航同步核心判据** |
 | `lv_pipe_ctrl` | `0x0A165F00C0` | `+0x00 fc_lut_va`, `+0x18 fc_frames`, `+0x30 active_owner`, `+0x34 skip_count`, `+0x38 last_y_va` (`0x0C..`/`0x0E..`) | 确认伪色 WB 缓存路径与 8 槽去重环 |
 | `raw_precapture` (`Z5RP`) | `0x0A165FB7C0`（`full`） | `+0x00 magic (0x5A355250)`, `ver`, `warm_init_count`, `active_count`, `first_error` | 验证 RAW 预拍初始化与资源账本（以同版 manifest `ram_slots` 为准） |
@@ -164,30 +164,9 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 
 ## QEMU 自动化与原始启动参数
 
-日常用 `qemu/run_z52.sh`。需要复现移植环境时，可按下面的参数直接启动。启动前确保相同运行目录没有其他 QEMU 实例。脚本每次复制 NAND，仅在缺少运行副本或指定 `--reset-settings` 时重新复制 SNOR。排查持久化时保留运行副本。
+日常使用 [qemu/run_z52.sh](../qemu/run_z52.sh)（完整 `qemu-system-aarch64` 参数、`mcu-wires` 与 `mcu-pins` 以该脚本为准；硬件差异见 [FIRMWARE_FORMAT](reference/FIRMWARE_FORMAT.md#qemu-机型适配与硬件差异)）。启动前确保运行目录无其他 QEMU 实例；仅在缺少副本或加 `--reset-settings` 时覆盖 `snor_run.bin`。
 
-- `qemu/snor_user_z52.bin` → `~/z52-qemu-build/run_z52/snor_run.bin`
-- `~/z52-qemu-build/run_z52/nand_z52.img` → `~/z52-qemu-build/run_z52/nand_run.img`
-- 删除旧的 `qmp.sock`、`frame.ppm`、`z52_run.log`
-- **精确启动参数**：
-```bash
-RUN_DIR="$HOME/z52-qemu-build/run_z52"
-Z52_COLOR_PIPE=auto ~/z52-qemu-build/qemu-z63/build/qemu-system-aarch64 \
-  -name z52-qa -cpu cortex-a53 -smp 4,maxcpus=5 \
-  -bios build/full/eg2270_full.bi \
-  -serial null -monitor none -display none \
-  -machine "nikon-z63,snor-user=$RUN_DIR/snor_run.bin,nand=$RUN_DIR/nand_run.img,\
-mcu-image=unpacked_z52/ex2270_010000.bi,\
-mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+G8=a3:12+D7=a3:7,\
-mcu-pins=D13=1:G7=1:E9=1:C2=0,\
-z9-capture=on,z9-capture-raw=$RUN_DIR/bars.raw,\
-gfx-skip-unmodelled=on,sio-sink=9:8:7:5" \
-  -qmp "unix:$RUN_DIR/qmp.sock,server,nowait" \
-  -s
-```
-- **关键点**：`mcu-wires` 必须用 Z5 II 接线（`B14=a3:2` 为 `TX_READY`，**严禁**将 `F4` 接入，否则冲突 `GPIOF` 按键矩阵）；`mcu-pins=D13=1:G7=1:E9=1:C2=0` 避免电池/USB-PD 误判插线。
-
-**启动完成判据**：轮询 `z52_run.log` 出现 `"direct input (live view)"` 后再等待约 `3.5s` 让 UI/MCU 初始化稳定。
+**启动完成判据**：轮询 `z52_run.log` 出现 `"direct input (live view)"` 后再等约 `3.5s`。
 
 ### QMP 单客户端与事件处理
 
@@ -199,17 +178,8 @@ gfx-skip-unmodelled=on,sio-sink=9:8:7:5" \
 
 ### GDB RSP 内存注入会暂停 QEMU（必须 `cont` 恢复）
 
-- `tools/z52_ctl.py` 中的 `loader-inject`、`vfs-stage`、`arm`/`disarm`、`*-set` 以及 `gdb_write_bytes()` / `gdb_write_u32()` 通过 GDB RSP（`127.0.0.1:1234`）向客体虚拟内存写入数据：
-  - **QEMU 单文件 SD 邮箱 (`"QSD1"`)**：
-    - 邮箱头 `0x0A165E0000`（64 B，`magic = 0x51534431 "QSD1"`，inline 负载紧跟在 `+0x40`，上限 `0xFFC0` B）；
-    - 超大负载（`> 0xFFC0` B，如完整 `WL.PATCH`）写入扩展区 `0x0A18000000` 并在邮箱头 `payload_va` 填入该地址；
-    - 注入后需清零 `LOADER_STATE_VA + 0x34`（`0x0A165FF034`，`done = 0`）以重新唤醒加载器轮询。
-  - **QEMU 多文件虚拟 SD (`"QSD2"`, 用于 8 槽 Photo/Video `.ZLUT v2/v3` 联测)**：
-    - 目录区位于暂存页顶端 4 KB **`0x0A165EF000`**（`2,112 B`：`64 B` 头 `{magic=0x51534432, count, generation, reserved[13]}` + `32 × 64 B` 目录项 `{u64 payload_va, u32 payload_size, u32 flags, char rel_path[48]}`），文件负载 64 B 对齐存放在 **`0x0A18200000+`**（与 `QSD1` 的 `0x0A18000000` 相隔 2 MB 互不干扰）；
-    - 写入顺序必须为 **负载 → 目录项 → 最后写头并递增 `generation`**，固件检测到 `z52_lut_vfs_generation()` 变化即原子热重载，无需重启 QEMU；
-    - 投递命令见上文 LUT 测试。
-- **致命坑**：只要 GDB 客户端连入 `1234` 端口执行内存写，QEMU vCPU 会**隐式暂停（`running=false`）**；即便随后发 `D`（detach），在某些时序下 QEMU 仍可能停在停止态，导致 `loader_state` / `gate_state` 永远不推进。
-- **强制规范**：每次 GDB 写入完成后，**必须**通过 QMP 发送 `cont`（独立运行 `tools/z52_ctl.py` 时默认已自动补发非阻塞 `cont`，脚本内自持 QMP 连接时可传 `--no-cont` 并由脚本统一 `cont`），并在等待循环中检查 `query-status`（若 `running == False` 自动补发 `cont`）。
+- `tools/z52_ctl.py` 的 `loader-inject`、`vfs-stage`、`arm`/`disarm`、`*-set` 通过 GDB RSP（`127.0.0.1:1234`）写入客体内存；`QSD1`/`QSD2` 邮箱头与目录结构见 [runtime/z52_fs.h](../runtime/z52_fs.h)（`QSD1` 在 `0x0A165E0000`、大负载在 `0x0A18000000`；`QSD2` 目录在 `0x0A165EF000`、负载在 `0x0A18200000+`，写入顺序为负载 → 目录项 → 头并递增 `generation`）。
+- **强制规范**：GDB 写内存会隐式暂停 vCPU，完成后必须通过 QMP 发 `cont`（独立运行 `z52_ctl.py` 已默认补发；自持连接时传 `--no-cont` 并统一 `cont`）。
 
 ### 实时 `screendump` 与一次性 `scanout-dump` 的区别
 

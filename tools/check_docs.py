@@ -5,7 +5,8 @@ Checks:
   1. Every relative Markdown link points to an existing file or directory.
   2. Every ``#anchor`` on a Markdown target matches a heading (GitHub slug rules).
   3. Optional: if ``build/loader/loader_manifest.json`` exists, the
-     ``loader_id`` and slot count in ``docs/FEATURE_STATUS.md`` match it.
+     ``loader_id`` and slot count in ``docs/CHANGELOG.md`` match it, and no
+     other active documentation file hardcodes that ``loader_id``.
 
 Exit status 0 when clean, 1 when any problem is reported.
 """
@@ -111,20 +112,29 @@ def check_links(root: str) -> list[str]:
 
 def check_status(root: str) -> list[str]:
     manifest = os.path.join(root, "build", "loader", "loader_manifest.json")
-    status = os.path.join(root, "docs", "FEATURE_STATUS.md")
-    if not (os.path.exists(manifest) and os.path.exists(status)):
+    changelog = os.path.join(root, "docs", "CHANGELOG.md")
+    if not (os.path.exists(manifest) and os.path.exists(changelog)):
         return []
     with open(manifest, encoding="utf-8") as fh:
         data = json.load(fh)
-    with open(status, encoding="utf-8") as fh:
+    with open(changelog, encoding="utf-8") as fh:
         text = fh.read()
     problems = []
     lid = str(data.get("loader_id", "")).lower()
     if lid and lid not in text.lower():
-        problems.append(f"docs/FEATURE_STATUS.md: loader_id {lid} from build/loader manifest not mentioned")
+        problems.append(f"docs/CHANGELOG.md: loader_id {lid} from build/loader manifest not mentioned")
     count = data.get("slot_count")
     if count is not None and not re.search(rf"\b{count}\s*(?:/\s*64\s*)?(?:个)?(?:逻辑)?槽", text):
-        problems.append(f"docs/FEATURE_STATUS.md: slot count {count} from build/loader manifest not mentioned")
+        problems.append(f"docs/CHANGELOG.md: slot count {count} from build/loader manifest not mentioned")
+    if lid:
+        for path in md_files(root):
+            rel = os.path.relpath(path, root)
+            if rel == os.path.join("docs", "CHANGELOG.md") or rel.startswith(os.path.join("docs", "archive")):
+                continue
+            with open(path, encoding="utf-8") as fh:
+                other = fh.read().lower()
+            if lid in other:
+                problems.append(f"{rel}: hardcoded loader_id {lid} (keep build snapshot only in docs/CHANGELOG.md)")
     return problems
 
 

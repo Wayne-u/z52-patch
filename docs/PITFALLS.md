@@ -65,9 +65,9 @@
 
 ### P-LDR-04 首次加载时的 SD 探测
 
-- **现象**：首次刷写并加载后，释放模式键不弹出连拍栏，MENU 和 i 正常，重新插卡后恢复。
-- **根因**：Loader 在原厂卡初始化完成前访问 SD，并在启动挂点 `0x40E86A04` 中做周期轮询，与原厂卡状态和按键路径竞争。
-- **修法**：启动挂点不再做周期或 SD 轮询。`z52_fs.c` 访问前先非阻塞检查原厂卡初始化完成标志 `FW_SD_SLOT_INIT_DONE_VA`（`0x0A04A7F980[slot]`，来自 `0x40878E60 / 0x4087D914`），不探测未就绪的卡槽。加原子 `load_in_progress` 守卫，首次探测延后，`READ_ERR` 有界重试并在版本页显示 `(ERR: READ)`，未加载成功时支持拔插卡重试。另外，LUT 关闭时不再在启动阶段探测 15 个 LUT 文件，延后到打开 LUT 页时。
+- **现象**：首次刷写加载后释放模式键不弹连拍栏，重新插卡后恢复。
+- **根因**：在原厂卡初始化完成前访问 SD，并在启动挂点 `0x40E86A04` 做周期轮询，竞争卡状态与按键路径。
+- **修法**：移除启动挂点轮询；`z52_fs.c` 先非阻塞检查 `FW_SD_SLOT_INIT_DONE_VA`（`0x0A04A7F980[slot]`）；加 `load_in_progress` 守卫与 `READ_ERR` 有界重试，未就绪支持拔插重试。LUT 关闭时不在启动期探测 LUT 文件。
 
 ## 菜单与字库
 
@@ -111,13 +111,9 @@
 
 ### P-LV-02 DISP 格式、裁剪与重复帧
 
-- **现象**：(a) 部分视频/HDR 模式花屏绿条；(b) 裁剪偏移非零时底部异常或越界；(c) EVF/LCD 切换或静止画面下伪色红↔灰、绿↔粉闪烁；(d) N-Log 经旧版 CPU 3D LUT 出现色块。
-- **根因**：
-  1. 格式表 `0x416808E0`：`fmt=3` 为 8-bit NV16、`fmt=4` 为 8-bit NV12，`fmt=5` 是 10-bit NV12，`7..13` 也不是 8-bit。旧代码把它们当 8-bit 改写。
-  2. 可见区域为 `0x0A02F8E144..E14A` 给出的 `[crop_x0, crop_x1) × [crop_y0, crop_y1)`，旧代码从 `crop_y0` 循环整帧 `buf_h` 行。
-  3. RSZ 用 3–4 个缓冲循环提交，EVF+LCD 会重提交旧缓冲，1 槽去重漏检，伪色作用了两次。
-  4. N-Log 的 Cb/Cr 集中在 `110..145`，16 档量化后只剩 2–3 个色块。
-- **修法**：`runtime/z52_lv_pipe.c` 只处理 `fmt` 3/4；严格按裁剪框并校验步长与缓冲尺寸；8 槽去重环（按 `(y_pa, uv_pa)` 更新）加 8 点 FNV-1a 指纹，切换模式时递增 `lut_gen`；移除 CPU 3D LUT，视频监看用 DISP、照片预览用 `MIPU_LV`。
+- **现象**：视频/HDR 花屏、底部越界、EVF/LCD 切换闪烁，或旧 CPU 3D LUT 出色块。
+- **根因**：`fmt=3/4` 为 8-bit NV16/NV12，`fmt=5` 等非 8-bit；未按 `0x0A02F8E144..E14A` 裁剪；1 槽去重漏检 EVF/LCD 循环提交。
+- **修法**：`z52_lv_pipe.c` 仅处理 `fmt` 3/4，严格裁剪并校验步长；8 槽去重环 + 8 点 FNV-1a 指纹 + `lut_gen`；监看走 DISP、照片预览走 `MIPU_LV`。
 
 ### P-LV-03 轮询 OSD 与帧提交
 
@@ -133,9 +129,9 @@
 
 ### P-CLR-01 View Assist 双槽位与 g14
 
-- **现象**：切 S-Log3 / Log3G10 后开 View Assist 或监看 LUT，部分场景不生效，或 `log` 与 `log_lut` 互相覆盖。
-- **根因**：Mode-1 表有 `IX=0`（MAT `0x0A02810BA0/BB8`、CurA `0x0A02810F38/FB8`、CurB `0x0A02811938/9B8`）和 `IX=1`（MAT `0x0A02810CA8/CC0`、CurA `0x0A02811438/4B8`、CurB `0x0A02811E38/EB8`）两套，旧代码只写了一部分。SDR 下使用 Mode-0 表，开自定义 LUT 时要统一仲裁 Mode-0/1 所有权和 `g14`（`0x040018C6`）。
-- **修法**：第二层驱动 `runtime/z52_disp_va.{h,c}` 独占 `+0xE000`。`log.c` 只注册 Mode-1 基线，`z52_log_lut.c` 按优先级覆盖 Mode-1 或 Mode-0，退出时还原原厂表与 `g14`，两个模块互不引用。
+- **现象**：切 Log 曲线或开监看 LUT 时部分场景不生效，或 `log` 与 `log_lut` 互盖。
+- **根因**：Mode-1 含 `IX=0`/`IX=1` 两套表（地址见[ISP 专题](reference/ISP_COLOR.md#视频监看)），SDR 用 Mode-0，且需仲裁 `g14`（`0x040018C6`）。
+- **修法**：由 `runtime/z52_disp_va.{h,c}` 独占 `+0xE000` 统一仲裁，退出还原原厂表与 `g14`。
 
 ### P-CLR-02 宽色域蓝原色的负亮度截断
 
@@ -150,18 +146,15 @@
 - **修法**：锁移到 `z52_core_ram_t.lut_scratch_lock`（`0x0A165F0098`），随 `z52_gate_early_reset_trampoline` 在冷启动和唤醒时清零。同时确认 LUT 路径为 `Z52/LUTS/{VIDEO,PHOTO}/LUT02..08.ZLUT`（无下划线）。
 
 ### P-CLR-04 跨机型色彩管线
-
-对照[色彩管线](reference/ISP_COLOR.md)，检查 `MIPU_LV` 与 Still 调用点隔离、DISP 的 12-bit Q10 溢出和 EVF 独立校准，不要沿用 Z6 III 的数值。
+见[色彩管线](reference/ISP_COLOR.md)（重点核对 `MIPU_LV`/Still 隔离、Q10 溢出与 EVF 校准，勿沿用 Z6 III 数值）。
 
 ## N-RAW
 
 ### P-NRAW-01 画幅切换与几何同步
-
-只改 `rate_row`、`active` 和 `coded` 时，读出记录、缩减尺寸和传感器副本可能不同步。还要检查 `REC6`/`REC4`、`og_plan` 尾调用、`og_dims`、`og_sens_copy`、分类器、缓冲预算和文件头。返回取景时的重建见[传感器专题](reference/SENSOR_VIDEO.md#视频开机窗口刷新和-mp4-代理)。
+同步检查 `REC6`/`REC4`、`og_plan` 尾调用、`og_dims`、`og_sens_copy`、分类器、缓冲预算与文件头，见[传感器专题](reference/SENSOR_VIDEO.md#视频开机窗口刷新和-mp4-代理)。
 
 ### P-NRAW-02 跨机型移植
-
-对照 [Z5 II 与 Z6 III 移植边界](reference/SENSOR_VIDEO.md#z5-ii-与-z6-iii-移植边界)，重点核对分类器、尺寸分支、尾跳、6K 回退和环形池预算。
+见[Z5 II 与 Z6 III 移植边界](reference/SENSOR_VIDEO.md#z5-ii-与-z6-iii-移植边界)。
 
 ## 静照与 RAW 预拍
 
@@ -182,13 +175,9 @@
 
 ### P-PWR-02 快速关开机后释放模式栏不弹
 
-- **现象**：6K 视频，或从 6K 视频切回照片档后，快速关机再开，按住释放模式键转拨轮能切换模式但横栏不显示。自动息屏唤醒后恢复，`WL.SKIP` 正常，4K 3:2 正常。
-- **根因**：
-  1. 关机状态机 `0x40D64354 → 0x40D64B88` 在未切断 PMIC 供电时会被中止，由 `0x40D64A3C` 在原 DRAM 上热恢复，不重走冷启动 `0x40D6C344`，也不重读 SNOR。外层电源状态在 `0x0A035B1458`（唯一写入点 `0x40D643BC → 0x40D645AC`：`1=RUNNING, 2=SHUTTING_DOWN, 3=RESUMING`）。调用槽 62 `0x40D6F958` 前，`0x40D64034(1, 5)` 已停止 UI（`0x40385D84(4)`）和属性系统（`0x410B266C(4)`）。
-  2. 旧版槽 62 在关机时只修改影子副本，实时 RAM 留着 `FW_OG_NRAW_SIZE_VA == 6` 进入热恢复。
-  3. `fw_prop_set_batch`（`0x403F8D74 → 0x410B18BC`）的 125 处原厂调用全部在 UI 线程，释放属性锁后会同步经 `0x403EC5E8 → 0x4038B794(1)` 改写无锁 UI 全局区。旧版在非 UI 的周期挂点 `0x41013668` 中提交恢复。
-- **修法**：`z52_og_settings_before` 在 `power_state == 2` 时把需要转换的设置原位归一为 `size = 4`（及合法帧率和 Word 2 标记）并清 `restore_checked`，`regs[2]` 透传原厂 `hdr`；运行期保存仍走影子副本。`og_restore_once()` 移到 UI 线程槽 37（`flag_pred_eval`，`0x403A8D98`，before，不改 `regs[]`），只在视频档提交，`power_state >= 2` 时禁止提交，用原子交换保证只提交一次。
-- **曾尝试但无效**：延后菜单文字初始化；连续 2 秒稳定取景后才恢复（按键计时）。
+- **现象**：6K 视频或从 6K 切回照片档后快速关开机，按释放模式键能切模式但不弹横栏（息屏唤醒恢复，`WL.SKIP` / 4K 3:2 正常）。
+- **根因**：未断 PMIC 时关机被中止并走热恢复 `0x40D64A3C`（不重读 SNOR）。关机阶段 `0x0A035B1458 == 2` 时 UI/属性系统已停；旧版槽 62 只改影子副本留下 `size == 6`，且旧恢复在非 UI 线程调无锁 `fw_prop_set_batch`。
+- **修法**：`power_state == 2` 时槽 62 原位归一 `size = 4` 并清 `restore_checked`（透传 `hdr`）；`og_restore_once()` 移至 UI 线程槽 37（`0x403A8D98`），仅视频档且 `power_state < 2` 时原子提交一次。失败尝试：延后菜单文字初始化、2 秒按键空闲计时。
 
 ### P-PWR-03 关机后视频预设回退
 
@@ -200,13 +189,9 @@
 
 ### P-AUD-01 电子快门无声
 
-- **现象**：开启非 Stock 预设后，电子快门（如 C15/C30）只有合焦蜂鸣音。旧版还覆写 `0x0A1C317980` / `0x0A1C319800` 污染蜂鸣音，原厂槽为空时 `slots_redirected_mask` 为 0。
-- **根因**：
-  1. `CaptureService.c`（`0x40F51FB0` / `0x40F406A8`）发声前检查设置 `0x220A`（`0x0A03EB4EF0`），Z5 II 隐藏了照相机声音前 3 行并在 `0x40473EA0` 默认置 0。
-  2. `CaptureShutterSound.c`（`0x40F6FD5C`）读 `0x02001BBA`（`0x0A03EA8E90`）映射 `sound_id (6, 13, 17, 21, 25)`，但 `0x40E31BA4` 只对 `0..7` 有效，需要 `0x02001BBA = 0`（`sound_id 6` → 槽 7 `0x0A03A58820`）。
-  3. 播放路径 `0x40E2E148` 检查快门音量 `0x0A03A586A4`，原厂与蜂鸣音音量 `0x0A03A586A0` 同步，关蜂鸣音会把快门音静音。
-  4. DRAM 槽 8/9 是蜂鸣音缓冲，不是快门音。
-- **修法**：在 `Z52_RAM_SHUTTER_SOUND_VA` 内开 64 B 对齐 WB 缓冲 `custom_pcm[7712]`（`dc cvac` 刷到 PoC），把动态槽 `0..7` 全部重定向过去，不动槽 8/9。启用自定义预设且静音模式 `0x06001BB2`（`0x0A03EA8E70`）为 0 时，置 `0x220A = 1`、`0x02001BBA = 0` 并提供快门音量。静音模式开启时保持 `0x220A = 0`，切回 Stock 全部还原。
+- **现象**：非 Stock 预设下电子快门（如 C15/C30）只有蜂鸣音；旧版覆写槽 8/9 污染了蜂鸣音。
+- **根因**：`0x220A`（`0x0A03EB4EF0`）默认置 0；`0x02001BBA`（`0x0A03EA8E90`）须为 0 以命中有效 `sound_id 6`（槽 7）；快门音量 `0x0A03A586A4` 随蜂鸣音归零；槽 8/9 是蜂鸣音缓冲。
+- **修法**：在 `Z52_RAM_SHUTTER_SOUND_VA` 开 64 B 对齐 WB 缓冲 `custom_pcm[7712]`（`dc cvac`），仅重定向动态槽 `0..7`（`0x0A03A587B0`）；非静音（`0x06001BB2 == 0`）时置 `0x220A = 1`、`0x02001BBA = 0` 并给默认音量 `4`，切回 Stock 还原。
 
 ## QEMU
 
@@ -217,5 +202,4 @@
 3. `scanout-dump` 只保存首次输出，按键前后对比用 `screendump`。
 
 ### P-QEMU-02 QMP 单客户端与 GDB 暂停
-
-QMP 同一时刻只服务一个客户端，GDB 写内存会暂停 vCPU。规范见[测试指南](TESTING.md#qmp-单客户端与事件处理)。
+见[测试指南](TESTING.md#qmp-单客户端与事件处理)。

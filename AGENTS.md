@@ -5,7 +5,7 @@
 ## 安全与兼容性
 
 - **交接红线：保持现有常驻 Loader 的功能边界。** 无卡、缺文件、`WL.SKIP`、校验失败或 ID 不匹配时，视频和设置挂点必须透传原厂行为。禁止把 6K 计划兜底、OpenGate、代理、H.265、兼容保存或启动恢复逻辑放进 Loader，或经常驻依赖间接引入。槽 19 保留原厂选择器，槽 62 只提供通用保存挂点。扩展策略由成功加载的 `WL.PATCH` 实现。
-- 本轮代理与 H.265 研究沿用现有 Loader、ABI 和槽表。如确需新增常驻挂点或改变边界，先说明现有接口的限制、影响和重刷要求，取得用户明确同意后再改。旧版 `nraw-boot` 仅作历史参考。先读[代理限制与验证方法](docs/reference/SENSOR_VIDEO.md#mp4-代理的限制与验证方法)。
+- 本轮代理与 H.265 研究沿用现有 Loader、ABI 和槽表。如确需新增常驻挂点或改变边界，先说明现有接口的限制、影响和重刷要求，取得用户明确同意后再改。先读[代理限制与验证方法](docs/reference/SENSOR_VIDEO.md#mp4-代理的限制与验证方法)。
 - 原厂 MAIN `unpacked_z52/eg2270_0120i0.bi` 只读。禁止绕过 `verify_package_pair` 或随意改动 `z52patch/{crypto,package,verify}.py`。默认包必须保留 `.DO_NOT_FLASH`。
 - 修改 `LOADER_HOOK_SLOTS`、`runtime/z52_loader_api.h`、`runtime/z52_loader.{h,c}` 后重新构建并核对 `loader_id`。ABI 或 ID 改变时，明确提醒用户需重刷匹配的 `eg2270_loader.bi`。保留 FAT32 短名回退。
 - 报告分开写宿主测试、QEMU 和实机结果。QEMU 使用 SD 桩、JPEG 寄存器桩和 TCG 计时。物理卡、成片、时序、带宽及散热需实机确认。
@@ -26,9 +26,9 @@
 | 原厂 MAIN | `firmware/z52_c120/package.json`、`z52patch/image.py` | AArch64 EXPEED 7，VA 基址 0x40160000，.data 位于 0x0A02808000，原厂工作载荷不含末尾 CRC16 |
 | 跳板 | `symbols.py`、`hooks.py`、`wl_patch.py`、`z52_loader_api.h` | 普通调用用 bl，尾调用用 b_call，块内跳转用 b_tail_regs。保留原目标、寄存器和阶段语义 |
 | 菜单 | `menu_catalog.py`、`menu_gen.py`、`z52_menu_kit.c` | 每域独立叶页，沿用 0x114 视口与事件表。检查实体 OK 0x2B7。文本槽经 TextSlotAllocator 分配 |
-| 设置 | `z52_persist.h`、`z52_persist.c` | 0x0F0B 和 0x0F20 保留原厂低 8 位，按掩码更新载荷并校验 CRC-8。兼容旧 LUT 位迁移 |
+| 设置 | `z52_persist.h`、`z52_persist.c` | 0x0F0B 和 0x0F20 保留原厂低 8 位，按掩码更新载荷并校验 CRC-8 |
 | 状态 | `z52_ram.h`、生成的 `z52_ram_slots.h` | 基址 0x0A165F0000。核心区 +0x00…+0xFF，功能区 +0x100…+0xCFFF，MIPU、DISP、Loader 各保留一个 4 KiB 页 |
-| LUT | `z52_lut_io.c`、`z52_mem.h` | 固定池 0x0A165A0000…0x0A165DFFFF。末尾锁不能被读文件或拟合缓存覆盖 |
+| LUT | `z52_lut_io.c`、`z52_mem.h` | 固定池 0x0A165A0000…0x0A165DFFFF；原子锁在核心区 `0x0A165F0098` |
 
 ## 实现检查
 
@@ -48,21 +48,17 @@
 
 ### 单文件纯只读检查
 
-从仓库根目录运行。若模块依赖生成头文件，另加同版构建的 gen 目录及功能目录。
-
 ```bash
 obj=$(mktemp)
 clang --target=aarch64-none-elf -O2 -Wall -Wextra -ffreestanding -fno-pic \
   -fno-asynchronous-unwind-tables -fno-unwind-tables \
   -Ifirmware/z52_c120 -Iruntime -c runtime/z52_gate.c -o "$obj"
-llvm-readelf-21 -S "$obj"
-llvm-objdump-21 -t "$obj" | grep -F '*UND*'
+llvm-readelf-21 -S "$obj" && llvm-objdump-21 -t "$obj" | grep -F '*UND*'
 ```
 
-查看可写节和未定义符号。原厂 `fw_*` 符号由链接器解析，出现外部 memcpy、memset、powf、sqrtf 等需消除。全链路另跑 `python3 tools/selftest.py`。
+需无写节，且无外部 `memcpy`/`memset`/`powf`/`sqrtf`（原厂 `fw_*` 由链接器解析）。依赖生成头时加 `-I<build>/gen`。
 
 ### 实机与仿真边界
 
-- 图像库 NC 地址从 0x0840000000 起，WB 别名从 0x0C40000000 起。系统 DRAM 0x0A 段为混合属性，WB 别名从 0x0E00000000 起。校验整段区间，见[MMU 表](docs/reference/FIRMWARE_FORMAT.md#mmu-与-dma)。
-- 视频 Log 用 DISP Mode-1，SDR 用 Mode-0，Q10 系数限制为 −2048…2047。照片预览仅用 MIPU_LV，禁止污染 Still。伪色仅处理 fmt 3/4，保留裁剪与 8 槽重复帧保护。
-- QEMU 默认工作区 `~/z52-qemu-build`。QMP 同时只服务一个客户端，GDB 写入后立即 cont。连续截图用 screendump。状态查询指定同版 manifest。
+- NC/WB 区间与校验见 [MMU 表](docs/reference/FIRMWARE_FORMAT.md#mmu-与-dma)；DISP Q10 限 −2048…2047（Log Mode-1 / SDR Mode-0）；照片预览仅用 MIPU_LV；伪色仅处理 fmt 3/4 并保留裁剪与 8 槽去重。
+- QEMU 默认 `~/z52-qemu-build`，QMP 单客户端，GDB 写后立即 `cont`，连拍用 `screendump`，状态查询传同版 manifest。

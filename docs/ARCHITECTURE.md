@@ -31,28 +31,13 @@
 
 ## 模块入口
 
-`features/__init__.py` 管理预设和链接顺序。各模块的 `feature.py` 声明依赖、挂点和状态大小。静态构建将所选功能链接进 MAIN。动态构建由常驻 Loader 提供基础服务，实际进入补丁的模块以构建日志为准。
+`features/__init__.py` 管理预设和链接顺序，各模块的 `feature.py` 声明依赖、挂点和状态大小。`ram_bytes`、逻辑槽、SNOR 位与菜单入口见[功能清单资源表](FEATURE_STATUS.md#四资源预算)。
 
-| 模块 | 路径（相对 features） | `ram_bytes` | 机制或菜单入口 |
-| --- | --- | ---: | --- |
-| `gate` | `core/gate` | `1,280` | 开机门控、状态、持久化、版本页、LV 帧去重环 |
-| `log` | `video/log` | `3,584` | 视频 `0x105 → 0x114`，Multi-Log 曲线与 DISP Mode-1 基线 |
-| `false_color` | `display/false_color` | `64` | 视频 `0x105` 首屏，LiveView WB+NEON 伪色 |
-| `log_lut` | `video/log_lut` | `512` | 视频 `0x105 → 0x114`，DISP View Assist（Mode-1 / Mode-0） |
-| `ui_zh` | `core/ui_zh` | `0` | 简体中文界面和字库修正（仅静态构建） |
-| `shutter_sound` | `audio/shutter_sound` | `8,192` | 照相机声音 `0x2D5 → 0x2D7`，48 kHz WB PCM 重定向 |
-| `photo_lut` | `photo/photo_lut` | `512` | 照片 `0x01A → 0x0BC`，`MIPU_LV` 预览与 JPEG 四面体烘焙 |
-| `nraw_opengate` | `video/nraw_opengate` | `32,592` | 原生文件类型 `0x111`、画面尺寸 `0x113`、兼容保存与代理 SAR |
-| `raw_precapture` | `photo/raw_precapture` | `5,888` | 无新增菜单和 SNOR 位，联动原生画质 `0x06000502`、`C15`/`C30` 与 `d3` |
-
-### 模块目录里的文件怎么读
-
-- **门控与语言**。[gate/feature.py](../features/core/gate/feature.py) 安装静态启动、周期和版本页入口，并声明取景挂点。[ui_zh/feature.py](../features/core/ui_zh/feature.py) 在构建时改写默认语言槽的偏移表、文本、辅助表及字体描述符，没有单独的周期回调。
-- **视频曲线与监看**。[log/tables.py](../features/video/log/tables.py) 生成数据，[log.c](../features/video/log/log.c) 处理曲线切换和元数据。[z52_log_lut.c](../features/video/log_lut/z52_log_lut.c) 负责选择内置 Rec.709 或外部 LUT，调用 DISP。区分录制结果和屏幕效果时分别跟这两条路径。
-- **N-RAW**。[feature.py](../features/video/nraw_opengate/feature.py) 生成原生菜单行和挂点声明，[nraw_opengate.h](../features/video/nraw_opengate/nraw_opengate.h) 定义状态，[nraw_opengate.c](../features/video/nraw_opengate/nraw_opengate.c) 处理选择、比较、应用计划和编码。见[分阶段排查](reference/SENSOR_VIDEO.md)。
-- **照片与预拍**。[photo_lut.c](../features/photo/photo_lut/photo_lut.c) 管理槽位、预览和 JPEG 编码前回调，内置回退表在同目录 `photo_lut_tables.h`；预览异常从 `MIPU_LV` 查起，成片异常查 JPEG 输入缓冲。[raw_precapture/feature.py](../features/photo/raw_precapture/feature.py) 与 [raw_precapture.c](../features/photo/raw_precapture/raw_precapture.c) 经第二层 [z52_still.c](../runtime/z52_still.c) 订阅静照逻辑槽 `30..36`，零重压缩复用前端 HE 条带，保持后端 `M+0x294==3`。见[静照管线与 RAW 预拍](reference/STILL_CAPTURE.md)。
-- **伪色**。[false_color.c](../features/display/false_color/false_color.c) 选择 ARRI 或 SmallHD 表。[z52_lv_pipe.c](../runtime/z52_lv_pipe.c) 在取景提交时处理像素。[z52_osd.c](../runtime/z52_osd.c) 另提供表面获取、画框和文字绘制接口。
-- **快门音**。[shutter_sound.c](../features/audio/shutter_sound/shutter_sound.c) 管理原厂音频槽和预设切换，数据位于 `shutter_pcm.h`。音频管理器可能在开机后重建槽表，所以 tick 还会定期检查重定向是否仍有效。
+- **门控与语言**。[gate/feature.py](../features/core/gate/feature.py) 安装启动、周期、版本页与取景挂点；[ui_zh/feature.py](../features/core/ui_zh/feature.py) 仅在构建期改写默认语言表与字库（仅静态构建）。
+- **视频曲线与监看**。[log/tables.py](../features/video/log/tables.py) + [log.c](../features/video/log/log.c) 管录制曲线和元数据；[z52_log_lut.c](../features/video/log_lut/z52_log_lut.c) 管监看 LUT 与 DISP 覆盖。
+- **N-RAW**。[feature.py](../features/video/nraw_opengate/feature.py) 生成菜单行与挂点，[nraw_opengate.c](../features/video/nraw_opengate/nraw_opengate.c) 处理选择、应用计划与兼容保存，见[传感器专题](reference/SENSOR_VIDEO.md)。
+- **照片与预拍**。[photo_lut.c](../features/photo/photo_lut/photo_lut.c) 管槽位、`MIPU_LV` 预览与 JPEG 烘焙（内置表 `photo_lut_tables.h`）；[raw_precapture.c](../features/photo/raw_precapture/raw_precapture.c) 经 [z52_still.c](../runtime/z52_still.c) 订阅槽 `30..36`，见[静照专题](reference/STILL_CAPTURE.md)。
+- **伪色与快门音**。[false_color.c](../features/display/false_color/false_color.c) 选色表交 [z52_lv_pipe.c](../runtime/z52_lv_pipe.c) 处理（叠加层见 [z52_osd.c](../runtime/z52_osd.c)）；[shutter_sound.c](../features/audio/shutter_sound/shutter_sound.c) 与 `shutter_pcm.h` 管理音频槽重定向与周期复查。
 
 ## 从构建命令到相机启动
 
@@ -68,7 +53,7 @@
 1. `cmd_build_loader()` 读取第一层规范槽表 [loader_slots.py](../firmware/z52_c120/loader_slots.py)，经 [wl_patch.py](../z52patch/wl_patch.py) 逐点校验原厂指令并生成 `gen/z52_loader_slots_gen.h` 与 `gen/z52_loader_tramps_gen.c`，随后将门控、文件访问、持久化、版本页和通用跳板编入常驻镜像。回填非零 `loader_id` 后写出结构化 v2 `loader_manifest.json`（含 `schema_version=2`、`abi_version=2`、`pre_backfill_sha256`、逻辑槽与物理点映射、`slot_valid_mask`、`before_only_mask` 及导出符号表）。
 2. `cmd_build_patch()` **在构建前**强制执行 H1 `verify_loader_manifest()`（严格拒收缺失清单、ABI≠2、`schema_version≠2`、零 ID、槽表或符号漂移），先在临时目录完成编译、链接与 `verify_wl_patch_against_manifest()` 校验，再原子发布 `Z52/WL.PATCH`。从解析后的功能中选出有 C 源码的非 gate 模块；分配 RAM 时仍遍历完整功能列表以保留 gate 取景缓存；`ui_zh` 只有构建期只读表编辑，无法经 SD 补丁安装。
 3. `RuntimeDataPatcher` 记录经校验的原厂可写数据修改。所需菜单框架、静照接口和硬件驱动随补丁链接。`z52_wl_entry.c` 中的 `wl_patch_init()` 检查 `abi_version == 2`、`struct_size == 144` 与 `loader_id`，再注册周期函数与逻辑槽回调。任一注册失败时原子回滚并清 `loaded = 0`。全部注册成功后，在菜单指针和回调公开之前执行可选的 `patch_init_fn`，仅初始化模块私有 RAM，最后应用数据表修改。菜单文字由 UI 入口准备。
-4. 启动后 `z52_loader_tick()` 等待存储挂载并探测补丁（含 FAT32 8.3 短名回退 `WL~1.PAT` / `WL.PAT` 与 `WL~1.SKI` / `WL.SKI`）。Loader 核验跳过标记、文件头、`abi_version == 2`、非零 `loader_id` 精确匹配与 IEEE CRC32，加载成功后分发已注册的周期函数；v1 补丁或任意校验失败均完全透传原厂行为。
+4. 启动后 `z52_loader_tick()` 等待存储挂载并探测补丁（含 FAT32 8.3 短名回退 `WL~1.PAT` / `WL.PAT` 与 `WL~1.SKI` / `WL.SKI`）。Loader 核验跳过标记、文件头、`abi_version == 2`、非零 `loader_id` 精确匹配与 IEEE CRC32，加载成功后分发已注册的周期函数；任意校验失败均完全透传原厂行为。
 
 这里有两类容易混淆的写操作。`WL.PATCH` 自身必须保持 Pure-RO（`data=0 B, bss=0 B`）。菜单注册可以在初始化时更新原厂 RAM 中的表指针，构建日志中的 runtime .data patches 统计后者。
 
@@ -136,7 +121,7 @@ flowchart LR
 
 **槽号规则**
 
-- 独立槽沿用旧号，共享槽取组内最小 ID，新槽优先填空洞。
+- 槽 ID 保持稳定，不随列表顺序重排；新增槽优先填空洞。
 - 槽 19 仍为 `0x4103BB48 → 0x4103E540` 原厂选择器，槽 62 仍为 `0x40FE6AB8 → 0x40D6F958` 通用设置保存。常驻 Loader 不含业务策略。
 - 区分上限 64、活跃数和最大 ID。`z52_loader_api_t`（`struct_size = 144 B`）通过只读位图 `slot_valid_mask` 与 `before_only_mask` 校验注册，先判 `< 64` 再查位。
 - 每槽每阶段最多 3 个订阅，Loader 最多 16 个周期函数。新增逻辑槽或修改跳板会改变 `loader_id`，需要重刷匹配的 `eg2270_loader.bi`。
@@ -148,25 +133,9 @@ flowchart LR
 | `b_tail_regs` | `tail_regs` | 同函数内部跳向后续基本块的 `B` | **仅 `before`**：400 B 栈帧保存 `x29/x30`、`x0–x28` 与 `q0–q8`，修改存活寄存器后跳回原目标 |
 | `b_cond_skip` | `cond_skip` | 非 PC 相对原厂指令（如 `ldr`） | **仅 `before`**：未加载或无订阅时走零寄存器污染快路径直执行原指令并落入 `fallthrough`；有订阅时保存 `x0–x28`/`q0–q8`/NZCV（`regs[29]`），回调置 `regs[30] != 0` 则跳过原指令直跳 `skip_va` |
 
-**为什么需要 `b_cond_skip`**　RAW 预拍要阻止 TDEC 之后的提前释放：
+**为什么需要 `b_cond_skip`**　RAW 预拍需在 P1（`0x40E765DC`）与 P5（`0x40E719F0`）按条件跳过原指令以阻止提前释放，普通 `call` 跳板必定调原目标且看不到 `x19`/`x23`；`b_cond_skip` 保持零策略，细节见[静照专题](reference/STILL_CAPTURE.md)。
 
-```asm
-40E765D4  ldr  x8, [x19, #0x6560]
-40E765D8  cbnz x8, 0x40E765E8
-40E765DC  ldr  x0, [x23, #0x6C0]   ; P1 b_cond_skip 挂点（非 PC 相对）
-40E765E0  bl   0x41026488          ; fallthrough
-40E765E4  str  xzr, [x23, #0x6C0]
-```
-
-普通 call 跳板必定调用原目标，且看不到 `x19`/`x23`。`0x41026488` 收到空指针会在 `0x4101F670` 异常，`J+0x6560` 是描述符指针而不是开关，直接改 TDEC 表 `0x0A02BE8518` 也不可行。因此增加了不含策略的 `b_cond_skip` 原语，覆盖 P1（`0x40E765DC`）与 P5（`0x40E719F0`，绕开 PC 相对的 `cbz`），常驻层不解析任何相机对象。
-
-**构建与加载检查**
-
-1. 逐点核对原厂指令、kind、目标或 skip VA 与 `FW_FUNCS`。按优先级和声明顺序比较共享组的完整订阅序列，不一致直接报错。
-2. [patch.py](../patch.py) 构建 `WL.PATCH` 前执行 `verify_loader_manifest()`，拒绝缺清单、零 ID、错误目标或 ABI、槽定义错配和符号漂移。在临时目录构建并校验后再原子发布。
-3. 运行时要求非零 `loader_id` 完全相等。初始化失败时原子回滚已注册回调并清 `loaded=0`。无卡、缺文件、`WL.SKIP`（含 8.3 `WL~1.SKI`）、坏头、错 ABI/ID/CRC 全部透传原厂。
-
-**双视图 W^X 内存布局**　动态补丁执行视图为 `0x40900000..0x40B7FFFF`，可写别名为 `0x0A16300000..0x0A1657FFFF`，映射到同一组物理页。常驻代码位于 `0x408D4000..0x408FFFFF`。补丁文件上限 `0x280000` B（含 64 B `WL52` 头）。常驻状态页位于 `+0xF000`，结构见 `runtime/z52_loader.h`。
+**双视图 W^X 内存布局**　动态补丁 RX 视图 `0x40900000..0x40B7FFFF`、RW 别名 `0x0A16300000..0x0A1657FFFF`（上限 `0x280000` B 含 64 B `WL52` 头，格式见 [FIRMWARE_FORMAT](reference/FIRMWARE_FORMAT.md#启动挂点与动态加载)）。常驻代码位于 `0x408D4000..0x408FFFFF`，状态页在 `+0xF000`（见 `runtime/z52_loader.h`）。
 
 ### 从伪色菜单到第一帧
 
@@ -212,7 +181,7 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 | --- | --- | --- | --- |
 | `0..1` | `Z52_PERSIST_FC_*` | `false_color` | `0=OFF, 1=ARRI IRE, 2=SmallHD` |
 | `2..3` | `Z52_PERSIST_SHUTTER_*` | `shutter_sound` | `0=Stock, 1=Leica M, 2=Mech DSLR, 3=Film Click` |
-| `4..5` | `Z52_PERSIST_LUT_*` | *（旧版 Photo LUT）* | 仅作一次性只读迁移至 Word 2 |
+| `4..5` | *（预留）* | — | 空闲 2 bit |
 | `6..7` | `Z52_PERSIST_NRAW_TIER_*` | `nraw_opengate` | `0=Normal 1.5, 1=Basic 1.0, 2=Low 0.8, 3=Fine 2.0` |
 | `8..9` | `Z52_PERSIST_LOG_*` | `log` | `0=N-Log, 1=S-Log3, 2=Log3G10` |
 | `10..11` | `Z52_PERSIST_OPENGATE_*` | `nraw_opengate` | `0=4K 16:9, 1=4K 3:2 OG, 2=6K 16:9, 3=6K 3:2 OG` |
@@ -228,16 +197,8 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 
 ## 功能之间的联动
 
-- **Multi-Log（`Log settings`，视频菜单 `0x105 → 0x114`）**：按 **N-Log / S-Log3 / Log3G10** 切换 ISP 录影管线（`M1`、`RGB15`、`NLG12`、`M2`、`CPXS`）与 NCTG 元数据写入器（`0x0A02987DB0` / `0x0A02988770`），并通过 `z52_disp_va_set_m1_baseline()` 注册当前 Mode-1 View Assist 基线。在自定义 Video Log LUT 开启时切换 Multi-Log 仅更新 ISP 录影曲线，不会冲掉自定义监看硬件表。
-- **8 槽位 Video Log 监看 LUT（`Video Log LUT`，视频菜单 `0x105 → 0x114`）**：
-  - **Slot 1（`1: Rec.709`）**：自动联动开启尼康 `g14` View Assist（`FW_PROP_VIEW_ASSIST_G14 = 0x040018C6`），直接复用精确的原厂 N-Log 或 Multi-Log S-Log3/Log3G10 Mode-1 硬件表。
-  - **Slots 2..8（`Z52/LUTS/VIDEO/LUT02..08.ZLUT`，旧路径 `LOG_LUT.ZLUT` 回退至 Slot 2）**：支持 **`.ZLUT v3`**（`15,251 B`，电脑端 `cube2zlut.py --v3` 基于原始 `.cube` 做 CIEDE2000 预拟合，嵌入 448 B LCD+EVF 硬件包零延迟直写 `+0x3C00`）并 100% 兼容 `.ZLUT v1/v2`（首次加载由 `z52_disp_va_fit_zlut()` 机内单次拟合，旧版测量耗时约 `0.3 ms`、栈占用 `2.8 KB`、零 `libc`/`libm`），生成 EXPEED 7 **Curve A + 12-bit 有符号 Q10 3×3 矩阵（`[-2048..+2047]`）+ 33 节点 Curve B** 硬件表包（含 Z5 II EVF OLED 独立色域/伽马校准）。视频 Log 模式驱动 **Mode-1**，视频 SDR 模式驱动 **Mode-0**（`MAT_M0`/`CURA_M0`/`CURB_M0`），关闭、开启伪色或切出视频模式时无损恢复基线与自动开启的 `g14`。
-
-- **8 个可自定义槽位（`Photo 3D LUT`，照片菜单 `0x01A → 0x0BC`）**：加载 `Z52/LUTS/PHOTO/LUT01..08.ZLUT`（`.ZLUT v2`，`14,803 B`，含 IEEE CRC32 与自定义 ASCII 名称；Slots 1..3 保留可覆盖的内置回退 `Cine Teal` / `Kodak Warm` / `B&W High`，Slots 4..8 为空透传；SNOR Word 2 `0x0F20` 断电记忆）。
-
-- **RAW 预拍（`raw_precapture`）**：不新增菜单和 SNOR 位，读取原厂普通画质偏好 `0x06000502`，联动释放模式 `C15`/`C30` 与 `d3`。后端保持 `M+0x294 == 3`，4 路预览齐全，与 `photo_lut` 的单次烘焙兼容。见[静照管线与 RAW 预拍](reference/STILL_CAPTURE.md)。
-
-- **电子快门音（设定 → 照相机声音 `0x2D5 → 0x2D7`）**：在状态区专属 64 B 对齐 WB 缓冲（`Z52_RAM_SHUTTER_SOUND_VA + 0xC0`，7,712 B，经 `dc cvac` 刷至 PoC）存放 48 kHz 16-bit 立体声自定义 PCM，将运行期动态快门音槽 `0..7`（`0x0A03A587B0`，含原厂为空的槽）全部重定向至该缓冲，同时不再覆写原厂蜂鸣音槽 `8/9`（`0x0A1C317980` / `0x0A1C319800`）。启用非原厂预设时，在非静音模式下自动打开 `CaptureService.c` 电子快门发声门控 `0x220A`（`0x0A03EB4EF0 = 1`）、将类型 `0x02001BBA`（`0x0A03EA8E90`）设为 `0` 以命中 `sound_id 6`（槽 7），并在快门音量 `0x0A03A586A4` 为 `0`（蜂鸣音关闭）时提供默认音量 `4`；静音模式（`0x06001BB2` = `0x0A03EA8E70`）开启时自动保持 `0x220A = 0`，切回 `Stock` 无损还原。
-- **伪色、监看 LUT 与 HUD 徽标**：开启伪色时暂停 Video Log LUT 监看。LiveView `A` 下方徽标按 `(FC)` > `(LUT)` > 原厂 g11 `(ASSIST)` 的优先级显示，`N·LOG` 随 `Log settings` 显示 `S·LOG3` / `LOG3G10`。实现见[菜单专题](reference/UI_MENU.md#liveview-hud-nlog-与-assist-图标及显隐控制c120-实证)。
-
-更多实现细节见[色彩管线](reference/ISP_COLOR.md)和[N-RAW 码率与内存池](reference/SENSOR_VIDEO.md)。
+- **`log` ↔ `log_lut`**：通过第二层 `z52_disp_va` 仲裁。`log` 只注册 Mode-1 基线，`log_lut` 按优先级覆盖 Mode-1（Log）或 Mode-0（SDR），切回或退出时还原基线与 `g14`（`0x040018C6`）。格式与表结构见[ISP 专题](reference/ISP_COLOR.md)。
+- **`photo_lut` ↔ `raw_precapture`**：`photo_lut` 走 `MIPU_LV` 预览与 JPEG 编码前单次烘焙；`raw_precapture` 复用原生画质/释放模式/`d3`（不新增菜单与 SNOR 位），保持 `M+0x294 == 3`。见[静照专题](reference/STILL_CAPTURE.md)。
+- **`false_color` ↔ `log_lut` ↔ HUD**：开启伪色时暂停 Video Log LUT 监看；`A` 下方徽标按 `(FC)` > `(LUT)` > `(ASSIST)` 优先，`N·LOG` 随 `Log settings` 显示。见[菜单专题](reference/UI_MENU.md#liveview-hud-nlog-与-assist-图标及显隐控制c120-实证)。
+- **`shutter_sound`**：静音模式（`0x06001BB2`）开启时自动关闭电子快门发声门控，切回 `Stock` 无损还原；寄存器细节见 [P-AUD-01](PITFALLS.md#p-aud-01-电子快门无声)。
+- **`nraw_opengate`**：与其他功能共享 Word 2 保存与 UI 线程恢复时序，见[传感器专题](reference/SENSOR_VIDEO.md)。

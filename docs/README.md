@@ -28,8 +28,8 @@
 
 | 信息 | 位置 |
 | --- | --- |
-| 功能完成度、三端验证状态、待开发方向 | FEATURE_STATUS |
-| `loader_id`、槽数、RAM 余量等随构建变化的数字 | CHANGELOG「当前版本」和 FEATURE_STATUS「资源预算」，其他文档写“以同版 manifest 为准” |
+| 功能完成度、三端验证状态、待开发方向、资源预算与模块表 | FEATURE_STATUS |
+| 构建快照（提交、`loader_id`、总槽数、物理点数、RAM 汇总） | CHANGELOG「当前版本」，其他文档只放链接 |
 | 某个版本做了什么 | CHANGELOG，每版一行 |
 | 故障现象、根因、修法 | PITFALLS，新条目按子系统追加 ID，已有 ID 不改 |
 | 测试步骤与工具用法 | TESTING |
@@ -43,4 +43,4 @@
 - 不写外部通识（SD 速度等级、色彩学基础、厂商手册复述等），只写本项目的参数和结论。
 - 大段代码放进 `tools/`，文档只写用法。
 - 宿主、QEMU、实机结果分开写。ROM 中存在表项不代表机身支持，QEMU 结果不能替代实机录制、真实 RAW 解码、写卡带宽和散热。
-- 提交前运行 `python3 tools/check_docs.py`（`selftest.py` 已包含），检查死链、锚点，以及 FEATURE_STATUS 与 `build/loader/loader_manifest.json` 是否一致。
+- 提交前运行 `python3 tools/check_docs.py`（`selftest.py` 已包含），检查死链、锚点，以及 CHANGELOG 与 `build/loader/loader_manifest.json` 是否一致（并防止其他活跃文档重复硬编码当前 `loader_id`）。

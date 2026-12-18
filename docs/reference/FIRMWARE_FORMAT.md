@@ -111,9 +111,9 @@
 
 ### 启动挂点与动态加载
 
-- 早期重置 `0x40D6C3A0`，启动回调 `0x40E86A04 → 0x40C8F574`，稳态周期 `0x41013668 → 0x40F11720`。取景时约 140 Hz，轮询次数不能直接当帧数。
-- **`WL52` v2 文件头（64 B）**：小端 `<4sIIIIIQIIIII12s`，依次为 `magic("WL52")`、`abi_version(2)`、`loader_id`（必须非零且与常驻 Loader 精确相等）、`flags`、`load_va(0x40900000)`、`entry_va`、64 位 `data_va(0x0A16580000)`、`code_size`、`data_size`、`bss_size`、`crc32`、`feature_mask`（`+0x30`）、12 B `build_tag`。IEEE CRC32 覆盖补齐后的 `code || data`。
-- **配对与加载**：配套 `loader_manifest.json`（`schema_version=2`、`abi_version=2`）记录 `pre_backfill_sha256`、逻辑槽与物理调用点映射、`slot_valid_mask`、`before_only_mask` 及导出符号表。Loader 经 RW 别名读文件，校验后将代码前移 64 B，清理数据缓存并通知各核失效指令缓存；若 RX 与 RW 首指令仍不一致，等待 NOR 到 DRAM 的映射完成再试。内存分区和调度见[架构说明](../ARCHITECTURE.md)。
+- 早期重置 `0x40D6C3A0`，启动回调 `0x40E86A04 → 0x40C8F574`，稳态周期 `0x41013668 → 0x40F11720`（取景约 140 Hz）。
+- **`WL52` v2 头（64 B，`<4sIIIIIQIIIII12s`）**：`magic("WL52")`、`abi_version(2)`、`loader_id`、`flags`、`load_va(0x40900000)`、`entry_va`、`data_va(0x0A16580000)`、`code_size`、`data_size`、`bss_size`、`crc32`、`feature_mask(+0x30)`、`build_tag[12]`。CRC32 覆盖补齐后的 `code || data`。
+- Loader 经 RW 别名读入校验后前移 64 B、清 D-cache 并失效各核 I-cache；内存分区与调度见[架构说明](../ARCHITECTURE.md)。
 
 ## QEMU 合成 SNOR
 
@@ -128,39 +128,11 @@
 
 ## QEMU 机型适配与硬件差异
 
-原版移植记录对应 [z52_qemu_overlay.patch](../../qemu/z52_qemu_overlay.patch)，启动参数以 [run_z52.sh](../../qemu/run_z52.sh) 为准。以下是仿真模型和历史排障依据，不能用它推算实机温度、吞吐或时序。
+对应 [z52_qemu_overlay.patch](../../qemu/z52_qemu_overlay.patch)，启动参数见 [run_z52.sh](../../qemu/run_z52.sh)。不可用于推算实机温度、吞吐或时序。
 
-1. **EXPEED 初始页表 DRAM 映射 (`nikon-z63.c`)**：Z5 II 固件启动前要求在物理地址预置三段映射：`0x40200000+0xa00000 -> 0xa15c00000`、`0x40c00000+0xa00000 -> 0xa16600000`、`0x40168000+0x26000 -> 0xa17000000`。物理内存挂载 `dram`（`0x0A00000000`, 1 GiB）与 `buffer_ext`（`0x0840000000`, 3 GiB），客体 MMU 走实机相同页表翻译 `0x0C40..`/`0x0E00..` 别名。
-2. **双 SD 卡槽 (`nikon-z63.c`)**：Z5 II 两个卡槽均为 SD（无 CFexpress），额外映射 `z52_sd2_region` / `z52_sd2_phy`，`Z63_TOP_SIZE = 0x400`。
-3. **EXPEED `GENADC` (`nikon-z63.c`)**：`0x0e002010..0x0e00201c` 返回中值 `0x200`（约 `24.9°C`）。
-4. **真实 MCU (`ex2270_010000.bi`) 握手、快门、电池/USB-PD 引脚与校准扇区**：
-   - Z5 II 的 `TX_READY` (`EXPEED port 3 bit 2`) 是 **`PB14`**（Z6 III 为 `PB12`）！
-   - 标准连线参数：`mcu-wires=B14=a3:2+E3=a3:3+D12=a4:3+G6=a4:7+G8=a3:12+D7=a3:7`（其中 `PG8=a3:12` / `PD7=a3:7` 为快门/采集同步线，消除照相↔视频切换时的 `Err`；**切勿**连接 `F4=a3:12`，因为 `GPIOF` 是按键矩阵）。
-   - **电池与 USB-PD 输入引脚差异**（标准参数 `mcu-pins=D13=1:G7=1:E9=1:C2=0`，已写入 `qemu/run_z52.sh`）：
-     - 电池单总线数据脚：Z6 III 为 `PD13`，Z5 II 为 **`PG7`**（`0x08025950` 轮询，空闲上拉为 `1`，需 `G7=1`）。
-     - USB-C VBUS 检测脚：**`PE9`**（`0x08026088` -> `0x08026a5c`，低有效：`0`=插入线缆、`1`=未插线；默认悬空读 `0` 会误判插线，需 `E9=1`）。
-     - USB-PD 检测脚：**`PC2`**（`0x0802e0c0` -> `0x080255fe`，因 `GPIOC PUPDR` 片内上拉默认读 `1`，未插线需拉低 `C2=0`）。
-     - 另测得 `PC5`（`0x0802605c`，低有效，初始化阶段读取一次）。
-   - 快门马达使能引脚 (`nikon-z63-stm32.h`)：Z6 III 为 `PA11`，Z5 II 为 **`PD0`**，仿真同时兼容两者。
-   - STM32 `I2C1` 设备地址（`nikon-z63-stm32.h`）：新增 `0x18`（8-bit `0x30`，实为 Z5 II **USB-PD 控制器**，`0x0802ef7a` 读取 `reg 0xa8/0xa9` 协商电压/电流），`0x69` 为充电管理芯片，`0x32` 为 RTC。
-   - **STM32 Flash Sector 2 工厂校准防抖默认填充 (`z63_stm32_flash_cal_fixup`)**：
-     - 官方升级包中的 `ex2270_010000.bi` 将工厂校准扇区 `0x08004000..0x0801FFFF` 填为全 `0x00`；QEMU 在 MCU 首次写 `RCC` 时检测 Z5 II 特征（`0x08024346`）且 `0x08008000..0x080081FF` 全零时，自动在内存 Flash 填入 `10 ms / 3 ticks`，消除 `BatPd` ~800 Hz 抖动，**无需修改原固件文件**。
-5. **机身按键矩阵与照相/视频拨杆 (`nikon-z63-mcukeys.h`)**：
-   - Z5 II 使用 **`GPIOF` 5×6 按键矩阵**（`PF2..PF6` 5 列低有效扫描，`PF7..PF12` 行上拉输入）。
-   - **照相/视频拨杆**位于矩阵 `(row 3, col 0)`（映射至 `family 2 kind 1` 报告字节 `0x57`：`0=Photo`、`1=Video`）；交互窗口按 **`V`** 键切换，QMP 通过 `qom-set /machine mcu-keys "lever=video|photo"` 控制，并导出 `z52_lever_video`。
-6. **实时视频、N-RAW 与 OpenGate 3:2 Live View 支持 (`nikon-z63-z9lab.h`, `nikon-z63-z9lab.c`)**：
-   - 默认启用 22 项视频传输/副 ISP1/流接收/排空模型属性，放行 Z5 II 内部流基址（`0xe0000000..0xe1000000` 128B 对齐）、`a[1] == 2`、最高 `6144×4096` 与 3:2 比例，并支持 N-RAW 使用的 `engine1518[2]`（ISP1 `source2`）。
-   - `primary_bounded_reset_write()` 将 `z63_still` 清除 `event_control_1508[0]` 限制在连拍/静态捕捉路径，防止照相→视频重置时熄灭 `event_timing_active`。
-7. **带缓存的实时色彩与 View Assist 管线 (`nikon-z52-colorpipe.h`, `nikon-z9-pixels.h`)**：
-   - 通过 `Z52_COLOR_PIPE=off|auto|log|va`（`qemu/run_z52.sh` 默认 `auto`，可用 `--color-pipe` 覆盖）控制，按 ~2 KB `.data` 色彩表 FNV-1a 哈希缓存，稳态零额外开销。
-   - `auto` 模式门控地址：视频文件类型 `0x0A03EA2360`（`item 0x0f06`）、各编码色调模式 `0x0A03EA243C/440/588/58C`（`2` = N-Log）、`g14` 查看辅助 `0x0A03EA4F14`（`item 0x18c6`）及显示驱动状态块 `0x0A02F8E154`。
-8. **`SENSOR-IF` 与日志插件**：`nikon-z63-sensorif.h` 补充 Z5 II `0x004c/0x0058/0x005c` ACK 偏移；`z63log.c` 默认日志钩子为 `0x40c069b0`、`0x40c06cfc`、`0x40e9e8c0`。
-9. **MTTCG 启动稳定性与 GUI 按键响应优化**：SPI4 原子帧快照消除 `sum BAD`；GUI 短按 `130 ms` 最小保持防抖；默认静默 `z9lab` 高频日志（`Z52_Z9LAB_VERBOSE=1` 可恢复）。
-
-
-### 启动与待机故障
-
-- **QEMU 运行 ~60 秒后自动退出（日志见 `family 1 route 3 kind 6` 及 `Z63_POWER`）**：自动待机定时器触发；在 **自定义设定 → c3 电源关闭延迟 → 待机定时器** 设为 **无限制**。
-- **QEMU 稳定性与显示后端**：默认 MTTCG 稳定启动（**切勿**改用 `-accel tcg,thread=single`）；WSLg 下可附加 `-display sdl`。
-- **实时取景只有彩条没有 HUD**：使用 `--wake-hud` 或通过 QMP 脉冲 `F8/F9/F10`。
-- **`clang` 找不到**：`sudo apt-get install -y clang`；`z52patch/linker.py` 自动调用 `clang --target=aarch64-none-elf`。
+- **DRAM 与初始页表 (`nikon-z63.c`)**：预置 `0x40200000+0xa00000 → 0xa15c00000`、`0x40c00000+0xa00000 → 0xa16600000`、`0x40168000+0x26000 → 0xa17000000`；挂 `dram`（`0x0A00000000`, 1 GiB）与 `buffer_ext`（`0x0840000000`, 3 GiB）。
+- **双 SD 与 GENADC**：Z5 II 无 CFexpress，增 `z52_sd2_region`/`z52_sd2_phy`（`Z63_TOP_SIZE=0x400`）；`GENADC`（`0x0e002010..1c`）返回 `0x200`（~24.9°C）。
+- **MCU (`ex2270_010000.bi`) 接线与引脚**：`TX_READY` 为 **`PB14`**（非 Z6 III `PB12`），`PG8=a3:12`/`PD7=a3:7` 同步（禁接 `F4`，冲突按键矩阵）。电池/USB-PD：`PG7=1`（电池 1-wire）、`PE9=1`（VBUS 低有效）、`PC2=0`（PD 低电平未插线）、快门使能兼容 `PD0`/`PA11`。`I2C1`：`0x18`（USB-PD）、`0x69`（充电）、`0x32`（RTC）。`z63_stm32_flash_cal_fixup` 内存填充校准扇区 `10 ms / 3 ticks`。
+- **按键矩阵 (`nikon-z63-mcukeys.h`)**：`GPIOF` 5×6（`PF2..PF6` × `PF7..PF12`），照相/视频拨杆 `(3,0)` → 报告 `0x57`（`V` / `lever=video|photo`）。
+- **视频/ISP1 与色彩管线**：`z9lab` 放行内部流 `0xe0000000..0xe1000000`、`6144×4096` 3:2 与 `engine1518[2]`（ISP1 `source2`）；`primary_bounded_reset_write()` 保护 `event_timing_active`。`Z52_COLOR_PIPE=off|auto|log|va`（默认 `auto`）门控 `0x0A03EA2360`/`243C`/`2440`/`2588`/`258C`/`4F14`/`0x0A02F8E154`。
+- **杂项**：`SENSOR-IF` 补 `0x004c/0x0058/0x005c` ACK；`z63log.c` 钩 `0x40c069b0`/`0x40c06cfc`/`0x40e9e8c0`；MTTCG（勿用 `thread=single`）、SPI4 原子快照、130 ms 按键防抖；~60s 自动退出可在 `c3 待机定时器` 设无限制。

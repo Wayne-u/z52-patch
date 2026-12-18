@@ -1,6 +1,6 @@
 # Nikon Z5 II C1.20 自制固件工具链
 
-为 Nikon Z5 II C1.20 构建 AArch64 补丁，支持**一体化静态固件**和**常驻 Loader v2（ABI v2）加 SD 卡动态补丁**两种模式。提供原生菜单扩展、Multi-Log 录制曲线、8 槽拍照与视频 LUT（`.ZLUT v1/v2/v3`）、实时取景伪色、自定义电子快门音、N-RAW OpenGate 与零重压缩 C15/C30 RAW 预拍。
+为 Nikon Z5 II C1.20 构建 AArch64 补丁，支持**一体化静态固件**和**常驻 Loader v2（ABI v2）加 SD 卡动态补丁**两种模式。提供原生菜单扩展、Multi-Log 录制曲线、8 槽拍照与视频 LUT（`.ZLUT v3`）、实时取景伪色、自定义电子快门音、N-RAW OpenGate 与零重压缩 C15/C30 RAW 预拍。
 
 > [!WARNING]
 > **仅供研究。** 默认固件包保留 `.DO_NOT_FLASH` 后缀。`.bi` 为 EXPEED 7 MAIN 镜像，可直接用于 QEMU。打包校验通过只说明文件结构与预期一致，不保证刷机安全。动态模式要求机身 Loader 与 `WL.PATCH` 的 `loader_id` 一致，Loader 的 ABI 或槽表变化后需要重刷匹配的 `eg2270_loader.bi`。
@@ -102,7 +102,7 @@ Z52/
 ├── WL.SKIP                 可选：存在时跳过补丁并透传原厂（常驻 Loader 仍保留）
 └── LUTS/
     ├── PHOTO/LUT01.ZLUT    照片 3D LUT 槽 1–8（覆盖内置槽 1–3 或填充槽 4–8）
-    └── VIDEO/LUT02.ZLUT    视频监看 LUT 槽 2–8（支持 .ZLUT v1/v2/v3，槽 2 回退 LOG_LUT.ZLUT）
+    └── VIDEO/LUT02.ZLUT    视频监看 LUT 槽 2–8（.ZLUT v3）
 ```
 
 ### 回退与停用
@@ -128,15 +128,15 @@ Z52/
 
 ## 准备 LUT 与快门音
 
-照片槽 `1–8` 使用 `17³` `.ZLUT v2`；视频槽 `2–8` 推荐使用 `--v3` 生成 `.ZLUT v3`（电脑端预拟合，机内无需再算，兼容 v1/v2）。以 SD 根目录作为 `-o` 参数，工具会自动创建对应子目录：
+照片槽 `1–8` 与视频槽 `2–8` 均使用 `17³` `.ZLUT v3`（15,251 B，电脑端基于原始 `.cube` 预拟合 448 B 硬件参数包，机内无需再算）。以 SD 根目录作为 `-o` 参数，工具会自动创建对应子目录：
 
 ```bash
 # 照片 3D LUT（槽 1–8）
 python3 tools/cube2zlut.py film.cube --kind photo --slot 4 \
   --title "Portra 400" --short-name Prt400 -o build/sd_card
 
-# 视频监看 LUT（推荐 --v3 电脑端预拟合，槽 2–8）
-python3 tools/cube2zlut.py cine.cube --kind video --slot 2 --v3 --input-log slog3 \
+# 视频监看 LUT（槽 2–8）
+python3 tools/cube2zlut.py cine.cube --kind video --slot 2 --input-log slog3 \
   --title "Film Look" --short-name FILM -o build/sd_card
 
 # 检查 ZLUT 头、CRC 与嵌入拟合包
