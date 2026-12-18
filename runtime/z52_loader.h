@@ -73,6 +73,8 @@ typedef struct z52_loader_ram {
     z52_hook_cb_t      hooks[Z52_LOADER_MAX_SLOTS][2][Z52_LOADER_MAX_SUBS];
     uint8_t            hook_counts[Z52_LOADER_MAX_SLOTS][2];
     z52_loader_api_t   api;
+    uint32_t           no_file_retries;  /* consecutive mounted-but-NO_FILE probes */
+    uint32_t           read_err_retries; /* consecutive transient FS read errors */
 } z52_loader_ram_t;
 
 #if defined(__aarch64__) || defined(__LP64__)

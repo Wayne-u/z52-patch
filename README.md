@@ -3,7 +3,7 @@
 为 Nikon Z5 II C1.20 构建 AArch64 补丁，支持**一体化静态固件**和**常驻 Loader v2（ABI v2）加 SD 卡动态补丁**两种模式。提供原生菜单扩展、Multi-Log 录制曲线、8 槽拍照与视频 LUT（`.ZLUT v1/v2/v3`）、实时取景伪色、自定义电子快门音，以及实验性 N-RAW OpenGate 与零重压缩 C15/C30 RAW 预拍。
 
 > [!WARNING]
-> **仅供研究。** 默认固件包保留 `.DO_NOT_FLASH` 后缀。`.bi` 为 EXPEED 7 MAIN 镜像，可直接用于无头/交互 QEMU 验证。打包校验通过仅表示文件结构与预期一致，不构成刷机安全保证。**当前主干已升级至 Loader v2（`abi_version=2`，`loader_id=0x325d8374`），与旧版 v1 互拒，部署动态模式须重刷匹配的 `eg2270_loader.bi` 并同步替换 `SD:/Z52/WL.PATCH`。**
+> **仅供研究。** 默认固件包保留 `.DO_NOT_FLASH` 后缀。`.bi` 为 EXPEED 7 MAIN 镜像，可直接用于无头/交互 QEMU 验证。打包校验通过仅表示文件结构与预期一致，不构成刷机安全保证。**当前主干已升级至 Loader v2（`abi_version=2`，`loader_id=0xf8804223`），与旧版 v1 及旧 ID 互拒，部署动态模式须重刷匹配的 `eg2270_loader.bi` 并同步替换 `SD:/Z52/WL.PATCH`。**
 
 [功能清单与路线图](docs/FEATURE_STATUS.md) · [文档索引](docs/README.md) · [架构说明](docs/FEATURES_AND_ARCH.md) · [测试与排障](docs/DEV_TESTING_AND_PITFALLS.md) · [开发规范](AGENTS.md)
 
@@ -98,7 +98,7 @@ python3 patch.py --build-patch --preset full --features raw_precapture --name fu
   --loader-manifest build/loader/loader_manifest.json --out-dir build/sd_precap
 ```
 
-- **强配对与安全透传**：Loader v2（`abi_version=2`，`loader_id=0x325d8374`）严格拒收 ABI v1、零 ID、错 ID 或坏 CRC 补丁，并在无卡、缺文件、校验失败或存在 `Z52/WL.SKIP`（兼容 FAT32 8.3 短名 `WL~1.SKI` / `WL.SKI`、`WL~1.PAT` / `WL.PAT`）时完全透传原厂行为。
+- **强配对与安全透传**：Loader v2（`abi_version=2`，`loader_id=0xf8804223`）严格拒收 ABI v1、零 ID、错 ID 或坏 CRC 补丁，并在无卡、缺文件、校验失败或存在 `Z52/WL.SKIP`（兼容 FAT32 8.3 短名 `WL~1.SKI` / `WL.SKI`、`WL~1.PAT` / `WL.PAT`）时完全透传原厂行为。
 - **保留历史 manifest**：切勿覆盖已刷入机身版本的 `loader_manifest.json`，构建器只能校验指定清单，无法直接读取机身。
 
 ### SD 卡目录结构

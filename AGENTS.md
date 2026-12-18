@@ -9,6 +9,7 @@
 - 原厂 MAIN `unpacked_z52/eg2270_0120i0.bi` 只读。禁止绕过 `verify_package_pair` 或随意改动 `z52patch/{crypto,package,verify}.py`。默认包必须保留 `.DO_NOT_FLASH`。
 - 修改 `LOADER_HOOK_SLOTS`、`runtime/z52_loader_api.h`、`runtime/z52_loader.{h,c}` 后重新构建并核对 `loader_id`。ABI 或 ID 改变时，明确提醒用户需重刷匹配的 `eg2270_loader.bi`。保留 FAT32 短名回退。
 - 报告分开写宿主测试、QEMU 和实机结果。QEMU 使用 SD 桩、JPEG 寄存器桩和 TCG 计时。物理卡、成片、时序、带宽及散热需实机确认。
+- 做必要的修正后记得改相关文档
 
 ## 依赖方向与内存
 

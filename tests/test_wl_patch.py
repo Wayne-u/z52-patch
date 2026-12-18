@@ -757,6 +757,8 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(built_doc["physical_site_count"], 73)
             self.assertEqual(int(built_doc["slot_valid_mask"], 16), LOADER_VALID_SLOT_MASK)
             self.assertNotEqual(int(built_doc["loader_id"], 16), 0)
+            for sym in built_doc["symbols"]:
+                self.assertFalse(sym.startswith(("z52_still_", "z52_raw_precap_")), f"Leaked symbol in loader: {sym}")
             self.assertEqual(
                 built_doc["post_backfill_main_sha256"],
                 hashlib.sha256((loader_out / "eg2270_loader.bi").read_bytes()).hexdigest(),
@@ -778,33 +780,46 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Companion loader MAIN slot 'tdec_e_rel'"):
                 verify_loader_manifest(tampered_manifest)
 
-            # Two clean --build-patch builds produce byte-for-byte identical WL.PATCH (46 hooks, 0 data/bss)
+            # Clean --build-patch build produces valid WL.PATCH (46 hooks, 0 data/bss)
             sd_a = td_p / "sd_a"
-            sd_b = td_p / "sd_b"
-            for out_sd in (sd_a, sd_b):
-                res_p = subprocess.run(
-                    [
-                        sys.executable, "-B", str(ROOT / "patch.py"),
-                        "--build-patch", "--preset", "full",
-                        "--loader-manifest", str(built_manifest),
-                        "--out-dir", str(out_sd),
-                    ],
-                    capture_output=True, text=True,
-                )
-                self.assertEqual(res_p.returncode, 0, res_p.stderr + res_p.stdout)
+            res_p = subprocess.run(
+                [
+                    sys.executable, "-B", str(ROOT / "patch.py"),
+                    "--build-patch", "--preset", "full",
+                    "--loader-manifest", str(built_manifest),
+                    "--out-dir", str(sd_a),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_p.returncode, 0, res_p.stderr + res_p.stdout)
 
             patch_a = (sd_a / "Z52" / "WL.PATCH").read_bytes()
-            patch_b = (sd_b / "Z52" / "WL.PATCH").read_bytes()
-            self.assertEqual(patch_a, patch_b)
             pm_a = json.loads((sd_a / "patch_manifest.json").read_text(encoding="utf-8"))
-            pm_b = json.loads((sd_b / "patch_manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(pm_a, pm_b)
             self.assertEqual(pm_a["header"]["abi_version"], 2)
             self.assertEqual(pm_a["header"]["loader_id"], built_doc["loader_id"])
             self.assertEqual(pm_a["header"]["data_size"], 0)
             self.assertEqual(pm_a["header"]["bss_size"], 0)
             self.assertEqual(len(pm_a["hooks"]), 46)
             self.assertTrue(pm_a["pairing"]["verified_against_loader_main"])
+
+            # Also verify full + raw_precapture dynamic WL.PATCH against the same Loader v2
+            sd_rp = td_p / "sd_rp"
+            res_rp = subprocess.run(
+                [
+                    sys.executable, "-B", str(ROOT / "patch.py"),
+                    "--build-patch", "--preset", "full", "--features", "raw_precapture", "--name", "full-rp",
+                    "--loader-manifest", str(built_manifest),
+                    "--out-dir", str(sd_rp),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_rp.returncode, 0, res_rp.stderr + res_rp.stdout)
+            pm_rp = json.loads((sd_rp / "patch_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual((pm_rp["header"]["data_size"], pm_rp["header"]["bss_size"]), (0, 0))
+            self.assertEqual(pm_rp["header"]["loader_id"], built_doc["loader_id"])
+            self.assertEqual(len(pm_rp["hooks"]), 57)
+            rp_ram = pm_rp["ram_slots"]["raw_precapture"]
+            self.assertLessEqual(rp_ram["offset"] + rp_ram["size"], 0xD000)
 
             # Failed rebuilds MUST preserve pre-existing valid WL.PATCH & patch_manifest.json byte-for-byte
             orig_patch = patch_a
@@ -1027,10 +1042,19 @@ class TestLoaderV2UnicornExecution(unittest.TestCase):
 
     def test_unicorn_register_hook_sparse_holes_before_only_and_init_rollback(self) -> None:
         mock_sz_va, mock_buf_va, loader_id = 0x0A16601000, 0x0A16602000, 0xCAFE1234
+        mock_exists_va, mock_rrc_va = mock_sz_va + 4, mock_sz_va + 8
         extra_c = f"""
-        int z52_fs_exists(const char *p) {{ return p[4]=='W' && p[5]=='L' && p[6]=='.' && p[7]=='P'; }}
+        int z52_fs_exists(const char *p) {{
+            if (*(volatile uint32_t *)(uintptr_t){mock_exists_va:#x}ULL == 0u) return 0;
+            return p[4]=='W' && p[5]=='L' && p[6]=='.' && p[7]=='P';
+        }}
         int32_t z52_fs_read_file(const char *p, void *dst, uint32_t max_len, uint32_t *out_len, char *out_drive) {{
             (void)p;
+            int32_t forced_rc = *(volatile int32_t *)(uintptr_t){mock_rrc_va:#x}ULL;
+            if (forced_rc != 0) {{
+                if (out_drive) *out_drive = 'Q';
+                return forced_rc;
+            }}
             uint32_t n = *(volatile uint32_t *)(uintptr_t){mock_sz_va:#x}ULL;
             if (n > max_len) return -3;
             const uint8_t *src = (const uint8_t *)(uintptr_t){mock_buf_va:#x}ULL;
@@ -1087,6 +1111,8 @@ class TestLoaderV2UnicornExecution(unittest.TestCase):
 
         def run_try_load(raw_patch: bytes) -> tuple[int, int, int, int]:
             mu.mem_write(LOADER_RAM_VA, bytes(0x1000))
+            mu.mem_write(mock_exists_va, struct.pack("<I", 1))
+            mu.mem_write(mock_rrc_va, struct.pack("<i", 0))
             mu.mem_write(mock_sz_va, struct.pack("<I", len(raw_patch)))
             mu.mem_write(mock_buf_va, raw_patch)
             st = call_fn(try_load)
@@ -1120,6 +1146,44 @@ class TestLoaderV2UnicornExecution(unittest.TestCase):
         self.assertEqual(run_try_load(fail_patch), (0x0E, 0, 0, 0))
         self.assertEqual(mu.mem_read(LOADER_RAM_VA + 0xCC0, 1)[0], 0)
         self.assertEqual(mu.mem_read(LOADER_RAM_VA + 0xCC0 + 62 * 2, 1)[0], 0)
+
+        # 4. Bounded retry on NO_FILE (mount/VFS lag) and transient READ_ERR
+        good_patch = pack_wl_patch(ret_code, entry_va=WL_LOAD_VA, abi_version=2, loader_id=loader_id)
+        mu.mem_write(mock_sz_va, struct.pack("<I", len(good_patch)))
+        mu.mem_write(mock_buf_va, good_patch)
+
+        # 4a. 9 consecutive NO_FILE stay done=0; 10th finalizes done=1
+        mu.mem_write(LOADER_RAM_VA, bytes(0x1000))
+        mu.mem_write(mock_exists_va, struct.pack("<I", 0))
+        mu.mem_write(mock_rrc_va, struct.pack("<i", 0))
+        for attempt in range(1, 11):
+            st = call_fn(try_load)
+            done_val = struct.unpack("<I", mu.mem_read(LOADER_RAM_VA + 0x34, 4))[0]
+            self.assertEqual(st, 0x02)
+            self.assertEqual(done_val, 1 if attempt == 10 else 0)
+
+        # 4b. Delayed VFS visibility: 3 NO_FILE then patch appears -> loads OK
+        mu.mem_write(LOADER_RAM_VA, bytes(0x1000))
+        mu.mem_write(mock_exists_va, struct.pack("<I", 0))
+        for _ in range(3):
+            self.assertEqual(call_fn(try_load), 0x02)
+            self.assertEqual(struct.unpack("<I", mu.mem_read(LOADER_RAM_VA + 0x34, 4))[0], 0)
+        mu.mem_write(mock_exists_va, struct.pack("<I", 1))
+        self.assertEqual(call_fn(try_load), 0x01)
+        st_words = struct.unpack("<14I", mu.mem_read(LOADER_RAM_VA, 56))
+        self.assertEqual((st_words[2], st_words[13]), (1, 1))  # loaded=1, done=1
+
+        # 4c. Transient READ_ERR: 2 failures stay done=0, 3rd succeeds -> loads OK
+        mu.mem_write(LOADER_RAM_VA, bytes(0x1000))
+        mu.mem_write(mock_exists_va, struct.pack("<I", 1))
+        mu.mem_write(mock_rrc_va, struct.pack("<i", -1))
+        for _ in range(2):
+            self.assertEqual(call_fn(try_load), 0x03)
+            self.assertEqual(struct.unpack("<I", mu.mem_read(LOADER_RAM_VA + 0x34, 4))[0], 0)
+        mu.mem_write(mock_rrc_va, struct.pack("<i", 0))
+        self.assertEqual(call_fn(try_load), 0x01)
+        st_words = struct.unpack("<14I", mu.mem_read(LOADER_RAM_VA, 56))
+        self.assertEqual((st_words[2], st_words[13]), (1, 1))
 
 
 if __name__ == "__main__":

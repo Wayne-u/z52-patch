@@ -49,9 +49,11 @@ __attribute__((used, aligned(4)))
 const volatile uint32_t z52_loader_id_const = Z52_LOADER_ID_VALUE;
 
 /* Probe timing (z52_gate_poll runs at ~140 Hz in LiveView) */
-#define Z52_LOADER_START_TICKS   70u    /* ~0.5 s after boot */
-#define Z52_LOADER_RETRY_TICKS   70u    /* retry every ~0.5 s */
-#define Z52_LOADER_TIMEOUT_TICKS 4200u  /* ~30 s timeout */
+#define Z52_LOADER_START_TICKS          70u   /* ~0.5 s after boot */
+#define Z52_LOADER_RETRY_TICKS          70u   /* retry every ~0.5 s */
+#define Z52_LOADER_TIMEOUT_TICKS        4200u /* ~30 s timeout */
+#define Z52_LOADER_NO_FILE_MAX_RETRIES  10u   /* ~5 s grace after mount (VFS lag / dual-slot race) */
+#define Z52_LOADER_READ_ERR_MAX_RETRIES 3u    /* ~1.5 s grace for transient card-busy read errors */
 
 static inline z52_loader_ram_t *loader_ram(void) {
     return (z52_loader_ram_t *)(uintptr_t)Z52_RAM_LOADER_VA;
@@ -346,13 +348,19 @@ uint32_t z52_loader_try_load(void) {
         return Z52_LOADER_ST_SKIPPED;
     }
 
-    /* 2. Locate Z52\WL.PATCH (with FAT32 8.3 fallbacks WL~1.PAT / WL.PAT) */
+    /* 2. Locate Z52\WL.PATCH (with FAT32 8.3 fallbacks WL~1.PAT / WL.PAT).
+     *    Allow bounded retries after mount to ride out VFS initialization lag
+     *    on single-card boot or dual-slot mount ordering races. */
     const char *patch_path = loader_find_patch_path();
     if (!patch_path) {
         ram->st.last_status = Z52_LOADER_ST_NO_FILE;
-        ram->st.done        = 1u;
+        ram->no_file_retries++;
+        if (ram->no_file_retries >= Z52_LOADER_NO_FILE_MAX_RETRIES) {
+            ram->st.done = 1u;
+        }
         return Z52_LOADER_ST_NO_FILE;
     }
+    ram->no_file_retries = 0u;
 
     /*
      * 3. Read entire WL.PATCH into the RW alias of cave_primary (0x0A16300000).
@@ -366,12 +374,21 @@ uint32_t z52_loader_try_load(void) {
         patch_path, (void *)code_rw, Z52_WL_FILE_MAX, &file_len, &drive);
     if (rrc != Z52_FS_OK || file_len < sizeof(z52_wl_header_t)) {
         ram->st.load_errors++;
-        ram->st.last_status = (rrc == Z52_FS_ERR_TOO_LARGE)
-            ? Z52_LOADER_ST_BAD_HDR : Z52_LOADER_ST_READ_ERR;
-        ram->st.done = 1u;
-        write_wl_log(drive, ram->st.last_status, NULL);
+        if (rrc == Z52_FS_ERR_TOO_LARGE) {
+            ram->st.last_status = Z52_LOADER_ST_BAD_HDR;
+            ram->st.done = 1u;
+            write_wl_log(drive, ram->st.last_status, NULL);
+            return ram->st.last_status;
+        }
+        ram->st.last_status = Z52_LOADER_ST_READ_ERR;
+        ram->read_err_retries++;
+        if (ram->read_err_retries >= Z52_LOADER_READ_ERR_MAX_RETRIES) {
+            ram->st.done = 1u;
+            write_wl_log(drive, ram->st.last_status, NULL);
+        }
         return ram->st.last_status;
     }
+    ram->read_err_retries = 0u;
 
     /* 4. Copy & validate 64-byte WL52 header BEFORE relocating payload */
     z52_wl_header_t hdr;
@@ -489,8 +506,11 @@ void z52_loader_tick(void) {
         if (t >= Z52_LOADER_START_TICKS && ((t - Z52_LOADER_START_TICKS) % Z52_LOADER_RETRY_TICKS) == 0u) {
             if (z52_fs_is_mounted()) {
                 (void)z52_loader_try_load();
-            } else if (t >= Z52_LOADER_TIMEOUT_TICKS) {
-                ram->st.last_status = Z52_LOADER_ST_NO_FILE;
+            }
+            if (ram->st.done == 0u && t >= Z52_LOADER_TIMEOUT_TICKS) {
+                if (ram->st.last_status == Z52_LOADER_ST_IDLE) {
+                    ram->st.last_status = Z52_LOADER_ST_NO_FILE;
+                }
                 ram->st.done = 1u;
             }
         }

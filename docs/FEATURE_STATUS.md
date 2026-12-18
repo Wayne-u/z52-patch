@@ -17,7 +17,7 @@
 
 | 功能 / 模块 | 所属域与预设 | RAM / 逻辑槽 / SNOR / 菜单 | 宿主（Host） | 无头 QEMU（桩+TCG） | 实机（Hardware） | 专题文档 |
 | --- | --- | --- | --- | --- | --- | --- |
-| **常驻 Loader v2**（`runtime/z52_loader.{h,c}`） | 常驻基础设施（独立 `--build-loader`） | Loader 页 `3,536 / 4,096 B`；代码洞 `21,976 / 180,224 B`；**73 物理点 → 38 稀疏逻辑槽**（余 26 槽）；0 新增 SNOR；复用版本页 `0x2ED` | **通过**：`abi_version=2`，`loader_id=0x325d8374`，H1 强配对校验 + 原子发布，v1 兼容已彻底清除且严格拒收 | **通过（L3）**：`NO_FILE` / `WL.SKIP`（含 `WL~1.SKI`）/ `BAD_ABI` / `BAD_ID` / `BAD_CRC` 全透传；`WL~1.PAT` 与动态加载 `OK` | **待测**：升级 ABI v2 须重刷匹配的 `eg2270_loader.bi` 并同步替换 `WL.PATCH`（旧版 v1 `0x2bad793d` 已归档） | [架构](FEATURES_AND_ARCH.md#挂点与加载) · [底层参考](Z52_TECHNICAL_NOTES.md#启动挂点与动态加载) |
+| **常驻 Loader v2**（`runtime/z52_loader.{h,c}`） | 常驻基础设施（独立 `--build-loader`） | Loader 页 `3,544 / 4,096 B`；代码洞 `22,168 / 180,224 B`；**73 物理点 → 38 稀疏逻辑槽**（余 26 槽）；0 新增 SNOR；复用版本页 `0x2ED` | **通过**：`abi_version=2`，`loader_id=0xf8804223`，H1 强配对校验 + 原子发布，`NO_FILE`（10 次/~5 s）与 `READ_ERR`（3 次/~1.5 s）有界重试，v1 兼容已彻底清除 | **通过（L3）**：`NO_FILE` / `WL.SKIP`（含 `WL~1.SKI`）/ `BAD_ABI` / `BAD_ID` / `BAD_CRC` 全透传；`WL~1.PAT` 与动态加载 `OK`（`7T/57H`） | **待复测**：升级或变更 `loader_id` 须重刷匹配的 `eg2270_loader.bi` 并同步替换 `WL.PATCH`（旧版 v1 `0x2bad793d` / v2 `0x325d8374` 已归档） | [架构](FEATURES_AND_ARCH.md#挂点与加载) · [底层参考](Z52_TECHNICAL_NOTES.md#启动挂点与动态加载) |
 | **`gate`**（开机门控、暖唤醒清零、持久化、取景帧缓存） | `core`；全部预设（动态版位于 Loader 内） | 核心区 `256 B`（`+0x00..+0xFF`）+ 功能区 `1,280 B`（LV 去重环与 NEON 展开表）；2 逻辑槽（`17`, `53`）；管理 SNOR 双字；接管版本页 `0x2ED` | **通过**：Pure-RO、冷启动/暖唤醒清零、`lut_scratch_lock` 移至 `+0x98` 回归 | **通过**：门控 `ARMED`、版本页 `WL`/`CF` 显示、重启/唤醒状态重置 | **待复核（v2）**：核心框架沿用实机基线，`lut_scratch_lock` 新位置待 v2 实机确认 | [架构](FEATURES_AND_ARCH.md#状态-ram) |
 | **`ui_zh`**（简体中文界面与字库修正） | `core`；`default`, `full`（**仅静态构建**，改写原厂只读表） | `0 B` RAM；0 逻辑槽；0 SNOR；修改 29 语言表与字体描述符 | **通过**：表偏移与原值校验、静态 `full`/`default` 打包校验 | **通过**：简中界面与英文 ASCII 标签渲染正常（无小写 `q` 异常） | **通过（静态）**：不支持仅靠 `WL.PATCH` 动态安装 | [原生菜单](Z52_UI_AND_MENU_RE.md#中日文界面下的-ascii-标签字库fw_lang_en--1) |
 | **`log`**（Multi-Log：N-Log / S-Log3 / Log3G10） | `video`；`log`, `default`, `full` | `3,584 B` RAM；0 独立挂点（轮询 + 共享 `z52_disp_va` Mode-1 基线）；SNOR Word 1 `bits 8..9`；视频菜单 `0x105 → 0x114` | **通过**：表生成、NCTG 写回、ACES 1.3 色域压缩、离线 `color_eval.py` | **通过**：菜单切换、`color-pipe auto` 实时渲染、SNOR 持久化 | **已实机校准 `M1`**（2026-12-17）：40 色色卡 S-Log3 ΔE00 `3.42→1.66`、Log3G10 `3.34→1.53`；校准后新 `WL.PATCH` 闭环复拍待确认 | [ISP 与 DISP](Z52_ISP_DISP_COLOR_RE.md#视频录制曲线) |
@@ -68,12 +68,12 @@
 
 ## 五、全仓库资源预算总览
 
-基线：`HEAD = 937519c`（Loader v2，ABI v2，`loader_id = 0x325d8374`）。全部固件与动态补丁保持 **Pure-RO（`data = 0 B, bss = 0 B`）**。
+基线：Loader v2（ABI v2，`loader_id = 0xf8804223`，含挂载重试宽限）。全部固件与动态补丁保持 **Pure-RO（`data = 0 B, bss = 0 B`）**。
 
 | 资源类别 | 总容量 / 上限 | 当前占用 | 剩余余量 | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| **常驻 Loader v2 代码洞**（`0x408D4000..0x408FFFFF`） | `180,224 B` | `21,976 B` | `158,248 B` | 含启动门控、文件系统、持久化、版本页、38 个逻辑槽跳板 |
-| **常驻 Loader v2 状态页**（`+0xF000..+0xFFFF`） | `4,096 B` | `3,536 B` | `560 B` | `st(64) + ticks(128) + hooks(3072) + hook_counts(128) + api(144)` |
+| **常驻 Loader v2 代码洞**（`0x408D4000..0x408FFFFF`） | `180,224 B` | `22,168 B` | `158,056 B` | 含启动门控、文件系统、持久化、版本页、38 个逻辑槽跳板 |
+| **常驻 Loader v2 状态页**（`+0xF000..+0xFFFF`） | `4,096 B` | `3,544 B` | `552 B` | `st(64) + ticks(128) + hooks(3072) + hook_counts(128) + api(144) + retry(8)` |
 | **Loader v2 稀疏逻辑槽**（ID `0..63`） | `64 槽` | `38 槽`（73 物理点） | `26 槽` | 31 既有槽 + 7 静照槽 `30..36`；保留槽 `19`、`62` 原语义，槽 `63` 空闲 |
 | **功能区 State RAM**（`+0x0100..+0xCFFF`） | `52,992 B` | `full`: `46,736 B`（止 `+0xB790`）<br>`full + raw_precapture`: 止 `+0xCEC0` | `full`: `6,256 B`<br>`+raw_precap`: **`320 B`** | 9 模块明细：`gate(1280)` + `log(3584)` + `fc(64)` + `log_lut(512)` + `ui_zh(0)` + `shutter(8192)` + `photo_lut(512)` + `nraw(32592)` + `raw_precap(5888)`（64B 对齐） |
 | **驱动专属 State RAM**（`+0xD000..+0xEFFF`） | `8,192 B` | `MIPU_LV` `4 KiB` + `DISP_VA` `4 KiB` | `0 B` | 严禁功能区侵入 `+0xD000` 以上 |
