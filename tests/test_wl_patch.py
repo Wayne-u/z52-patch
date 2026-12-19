@@ -1123,12 +1123,12 @@ class TestLoaderV2UnicornExecution(unittest.TestCase):
             val = mu.reg_read(uc_arm64.UC_ARM64_REG_X0) & 0xFFFFFFFF
             return val - 0x100000000 if val >= 0x80000000 else val
 
-        # 1. z52_loader_register_hook: slot 62, sparse holes (incl. 63), OOB 64/999, before-only, >3 subs
+        # 1. z52_loader_register_hook: HUD and settings slots, all unassigned IDs, OOB 64/999, before-only, >3 subs
         mu.mem_write(LOADER_RAM_VA, bytes(0x1000))
         reg_fn, cb = syms["z52_loader_register_hook"], syms["dummy_cb"]
         reg_cases = [
-            (62, 0, 0), (62, 1, 0),
-            *((hole, 0, -1) for hole in (3, 4, 29, 43, 63)),
+            (43, 0, 0), (62, 0, 0), (62, 1, 0), (63, 0, 0),
+            *((hole, 0, -1) for hole in range(LOADER_MAX_SLOTS) if hole not in LOADER_SLOT_BY_ID),
             (64, 0, -1), (999, 0, -1),
             *((s, 1, -1) for s in (26, 30, 31, 37, 39, 40)),
             *((s, 0, 0) for s in (26, 30, 31, 37, 39, 40)),

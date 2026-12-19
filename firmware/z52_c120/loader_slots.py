@@ -1,9 +1,7 @@
 """Layer 1: Canonical Loader v2 sparse logical slot & physical call-site table for Z5 II (C1.20).
 
-Maps 82 disassembly-verified physical ROM call sites (63 existing + 10 verified
-still/precapture sites + 9 verified UI/HUD sites) onto 44 stable sparse logical
-slot IDs in 0..63 (leaving 20 free slots; slot 19 = og_plan_type_mov,
-slot 62 = settings_save, slot 63 = unassigned hole).
+Maps physical ROM call sites to stable logical IDs in 0..63. Slot 19 is
+og_plan_type_mov, slot 62 is settings_save, and slot 63 is hud_assist_slot45_commit.
 
 Rules:
   - Explicit stable sparse IDs sorted in ascending order (never renumbered by list index).
@@ -307,7 +305,7 @@ LOADER_SLOT_DEFS: tuple[dict[str, object], ...] = (
         ),
     },
 
-    # ---- Remaining Existing Slots (45..62; 63 unassigned hole) ----
+    # ---- Remaining slots (45..63) ----
     {
         "id": 45,
         "name": "og_budget",

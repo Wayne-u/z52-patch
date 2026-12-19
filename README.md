@@ -2,6 +2,8 @@
 
 # Nikon Z5 II C1.20 自制固件工具链
 
+简体中文 · [English](README.en.md)
+
 **面向 Nikon Z5 II C1.20 的开源研究与 AArch64 补丁构建工具链**
 
 支持 **一体化静态固件** 与 **常驻 Loader v2（ABI v2）+ SD 卡动态补丁** 双模式
