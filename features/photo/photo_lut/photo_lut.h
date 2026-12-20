@@ -20,6 +20,12 @@
 #define Z52_PHOTO_LUT_MODE_BW       3u  /* Slot 3 (built-in fallback: B&W High) */
 #define Z52_PHOTO_LUT_MODE_MAX      8u
 
+#define Z52_PHOTO_LUT_STRENGTH_25   0u
+#define Z52_PHOTO_LUT_STRENGTH_50   1u
+#define Z52_PHOTO_LUT_STRENGTH_75   2u
+#define Z52_PHOTO_LUT_STRENGTH_100  3u
+#define Z52_PHOTO_LUT_STRENGTH_MAX  3u
+
 /* Sentinel OSD alpha (distinct from False Color 0xD0, Video Log LUT 0xD2, and Nikon HUD 0xFF) */
 #define Z52_PHOTO_LUT_ALPHA         0xD1u
 
@@ -66,11 +72,9 @@ typedef struct z52_photo_lut_state {
     uint32_t last_mode;                                            /* +0x1C8: last observed mode (detects external switches) */
     uint32_t jpeg_dedup_ttl;                                       /* +0x1CC: ticks remaining before JPEG PA dedup resets */
     uint32_t jpeg_dedup_mode;                                      /* +0x1D0: mode active when last_graded_{y,uv} baked */
-    uint32_t last_osd_astride;                                     /* +0x1D4: alpha stride of recorded OSD ring */
-    uint64_t osd_alpha_ring[3];                                    /* +0x1D8..+0x1EF: triple-buffered OSD alpha PAs */
-    uint32_t last_jpeg_w;                                          /* +0x1F0: last baked still JPEG width (separate from LV last_w) */
-    uint32_t last_jpeg_h;                                          /* +0x1F4: last baked still JPEG height (separate from LV last_h) */
-    uint32_t reserved[2];                                          /* +0x1F8..+0x1FF: padded to 512 bytes */
+    uint8_t  reserved_labels[36];                                  /* Preserve strength offsets */
+    uint32_t strength;                                             /* +0x1F8: 0=25%, 1=50%, 2=75%, 3=100% */
+    uint32_t last_strength;                                        /* +0x1FC: last observed strength */
 } z52_photo_lut_state_t;
 
 _Static_assert(sizeof(z52_photo_lut_state_t) == 512u, "z52_photo_lut_state_t must be 512 bytes");
@@ -114,11 +118,16 @@ static inline volatile z52_photo_lut_state_t *z52_photo_lut_state(void) {
 }
 
 void        z52_photo_lut_tick(void);
-void        z52_photo_lut_pre_jpeg(uint64_t *regs);
 uint32_t    z52_photo_lut_menu_get(void);
 void        z52_photo_lut_menu_pick(uint32_t mode);
 void        z52_photo_lut_menu_on_open(void);
 const char *z52_photo_lut_menu_option_label(uint32_t idx);
 const char *z52_photo_lut_menu_short_label(uint32_t idx);
+uint32_t    z52_photo_lut_strength_menu_get(void);
+void        z52_photo_lut_strength_menu_pick(uint32_t idx);
+void        z52_photo_lut_select_slot(uint32_t row);
+
+/* Slot 43 (png_asset_get) after-hook: replaces Picture Control HUD icon with [PC] LUT */
+void        z52_photo_lut_png_asset_after(uint64_t *regs);
 
 #endif /* Z52_FEAT_PHOTO_LUT_H */

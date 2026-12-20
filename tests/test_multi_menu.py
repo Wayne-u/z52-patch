@@ -19,7 +19,7 @@ from features.video.log_lut.feature import (
     VideoLogLutFeature,
 )
 from features.video.nraw_opengate.feature import NrawOpengateFeature
-from firmware.z52_c120.symbols import FW_DATA
+from firmware.z52_c120.symbols import FW_DATA, FW_FUNCS
 from z52patch.builder import PatchBuilder
 from z52patch.image import Image, ROOT, va_to_offset
 from z52patch.linker import _parse_elf
@@ -49,6 +49,17 @@ def _assert_pure_ro_elf(tc: unittest.TestCase, obj_bytes: bytes, label: str) -> 
 
 
 class TestMultiMenuAndLogLut(unittest.TestCase):
+    @unittest.skipUnless(STOCK_EG.is_file(), "C1.20 MAIN missing")
+    def test_panel_redraw_matches_stock_cursor_path(self) -> None:
+        img = Image(STOCK_EG.read_bytes()[:-2])
+        for site, name in ((0x403BBED4, "fw_menu_draw_list"), (0x403BBEF0, "fw_menu_present")):
+            instruction = int.from_bytes(img.read(site, 4), "little")
+            self.assertEqual(instruction, 0x94000000 | (((FW_FUNCS[name] - site) >> 2) & 0x3FFFFFF))
+        for site, name in ((0x403BBEC0, "fw_menu_list_predicate"), (0x403BBED8, "fw_menu_frame_predicate")):
+            lo = int.from_bytes(img.read(site, 4), "little")
+            hi = int.from_bytes(img.read(site + 4, 4), "little")
+            self.assertEqual(((hi >> 5 & 0xFFFF) << 16) | (lo >> 5 & 0xFFFF), FW_FUNCS[name])
+
     def test_feature_menu_placement_is_logical(self) -> None:
         # Photo Shooting Menu (0x01A): Photo 3D LUT right after Set Picture Control (HLG) [16]
         photo_spec = PhotoLutFeature().menu_items()[0]
@@ -245,23 +256,23 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
             td_path = Path(td)
             gen_h = td_path / "z52_menu_gen.h"
             alloc = generate_menu_tables_header(img, specs, gen_h)
-            self.assertEqual(len(alloc), 5)
+            self.assertEqual(len(alloc), 6)
             hdr = gen_h.read_text(encoding="utf-8")
             self.assertIn("#define Z52_MENU_HAS_PHOTO           1u", hdr)
             self.assertIn("#define Z52_MENU_HAS_VIDEO           1u", hdr)
             self.assertIn("#define Z52_MENU_HAS_CUSTOM          0u", hdr)
             self.assertIn("#define Z52_MENU_HAS_CAM_SOUNDS      1u", hdr)
             self.assertIn("#define Z52_MENU_HAS_SETUP           0u", hdr)
-            self.assertIn(f"const uint32_t z52_menu_photo_rows[{FW_DATA.STOCK_PHOTO_COUNT + 1}][11]", hdr)
+            self.assertIn(f"const uint32_t z52_menu_photo_rows[{FW_DATA.STOCK_PHOTO_COUNT + 2}][11]", hdr)
             self.assertIn(f"const uint32_t z52_menu_rows[{FW_DATA.STOCK_VIDEO_COUNT + 3}][11]", hdr)
             self.assertIn(f"const uint32_t z52_menu_cam_sounds_rows[{FW_DATA.STOCK_CAMERA_SOUNDS_COUNT + 1}][11]", hdr)
 
-            # 9-option dynamic menu codegen for log_lut (text slots 271..279 == 0x10f..0x117)
+            # 9-option dynamic menu codegen for log_lut (text slots MENU_SLOT_SUB_OPT_BASE..+8)
             self.assertIn("z52_log_lut_menu_open", hdr)
             self.assertIn("z52_log_lut_menu_option_label", hdr)
             self.assertIn("z52_log_lut_menu_short_label", hdr)
             self.assertIn(".option_count   = 9u,", hdr)
-            self.assertIn("0x117u", hdr)
+            self.assertIn(f"{MENU_SLOT_SUB_OPT_BASE + 8:#x}u", hdr)
 
             base_flags = [
                 clang,

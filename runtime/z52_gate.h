@@ -37,6 +37,7 @@
 #define Z52_FEAT_SHUTTER_SOUND  (1u << 9)
 #define Z52_FEAT_PHOTO_LUT      (1u << 10)
 #define Z52_FEAT_LOG_LUT        (1u << 11)
+#define Z52_FEAT_PHOTO_FX       (1u << 12)
 
 static inline volatile z52_gate_state_t *z52_gate_state(void) {
     return &z52_core_ram()->gate;

@@ -1,39 +1,24 @@
 #include "photo_lut.h"
 #include "photo_lut_tables.h"
+#include "z52_pc_lut_icon.h"
+#include "z52_disp_va.h"
 #include "z52_isp_mipu.h"
 #include "z52_mem.h"
 #include "z52_osd.h"
 
 /* Pure-RO Layer-3 Photo 3D LUT feature module: ZERO writable .data/.bss globals.
  *
- * Architecture:
+ * Pure 2A Hardware Architecture (legacy v3 CPU JPEG tetrahedral bake removed):
  *   - Path A (Photo LiveView Preview, 0% CPU):
  *       Delegates to Layer-2 EXPEED 7 ISP MIPU_LV hardware driver (runtime/z52_isp_mipu.c),
- *       which fits the active 17^3 .ZLUT once on slot change into M1 linear CMAT +
- *       3x65 post-gamma RGB65 + 32-sector CPXS HSL on LiveView-only MIPU_LV (0x15140000).
- *       NEVER touches lv->photo_lut_va (0% CPU pixel work) and NEVER affects Still Capture
- *       MIPU (0x15100000) or RAW/NEF.
- *   - Path B (Still Capture JPEG Bake, exact 17^3 3D LUT):
- *       Runs before EXPEED 7 HW JPEG encode (0x15E20000 / 0x15E21000) on full-range BT.601
- *       NV16 [Cb, Cr] planes mapped through Layer-2 Write-Back Cacheable MMU aliases
- *       (0x0C40..0x0CFF Image Bank / 0x0E00..0x0E3F System DRAM via runtime/z52_mem.h)
- *       with exact 4-vertex tetrahedral 17^3 interpolation (30-50x faster than uncached 0x08).
+ *       which fits the active 3D LUT once on slot change into M1 linear CMAT +
+ *       3x65 post-gamma RGB65 + 32-sector CPXS HSL on MIPU_LV (0x15140000).
+ *       NEVER touches lv->photo_lut_va (0% CPU pixel work).
+ *   - Path B (Still Capture MIPU Main, 0% CPU):
+ *       Applies the same fitted M1 + RGB65 + CPXS hardware grade on MIPU (0x15100000)
+ *       via Still Frontend/Backend Stage 1 & Stage 2 hooks (0x40E62114/22B4 &
+ *       0x40E7538C/5544), preserving full burst/C15/C30 speed and stock RAW/NEF.
  */
-
-/* Hardware JPEG encoder (engine15e2) MMIO register offsets */
-#define JPEG_R_MODE        0x0000u
-#define JPEG_R_Y_STRIDE    0x0410u
-#define JPEG_R_UV_STRIDE   0x0414u
-#define JPEG_R_WIDTH       0x0418u
-#define JPEG_R_HEIGHT      0x041Cu
-#define JPEG_R_Y_ADDR      0x0430u
-#define JPEG_R_UV_ADDR     0x0434u
-
-#define JPEG_MODE_ENCODE   0x31u /* Full-range BT.601 NV16 (4:2:2, interleaved [Cb, Cr]) */
-#define JPEG_MAX_W         8192u
-#define JPEG_MAX_H         6144u
-#define JPEG_MAX_STRIDE    16384u
-#define JPEG_MAX_PLANE     (64ULL * 1024ULL * 1024ULL)
 
 static const char *const k_builtin_slot_names[Z52_PHOTO_LUT_BUILTIN_COUNT] = {
     "1: Cine Teal",
@@ -62,10 +47,6 @@ static const char *const k_empty_slot_shorts[Z52_PHOTO_LUT_SLOTS - Z52_PHOTO_LUT
     "S7",
     "S8",
 };
-
-static inline uint32_t mmio_rd32(uint64_t base, uint32_t off) {
-    return *(volatile const uint32_t *)(uintptr_t)(base + (uint64_t)off);
-}
 
 static inline void photo_lut_dmb_ishst(void) {
 #ifdef __aarch64__
@@ -107,7 +88,7 @@ static void photo_lut_apply_slot_default(
         st->loaded_mask  |= bit;
         st->slot_src[idx] = Z52_LUT_SRC_BUILTIN;
         st->slot_crc[idx] = compute_crc
-            ? z52_lut_crc32(k_z52_photo_luts[idx], Z52_ZLUT_TABLE_BYTES)
+            ? z52_lut_crc32(k_z52_photo_v4_packs[idx] + Z52_ZLUT_V4_HDR_SIZE, Z52_ZLUT_V4_PAYLOAD_SIZE)
             : 0u;
         copy_str_vol(st->slot_names[idx], Z52_ZLUT_NAME_MAX, k_builtin_slot_names[idx]);
         copy_str_vol(st->slot_shorts[idx], Z52_ZLUT_SHORT_MAX, k_builtin_slot_shorts[idx]);
@@ -149,14 +130,8 @@ static void photo_lut_init_if_needed(volatile z52_photo_lut_state_t *st) {
     st->last_mode         = Z52_PHOTO_LUT_MODE_OFF;
     st->jpeg_dedup_ttl    = 0u;
     st->jpeg_dedup_mode   = 0u;
-    st->last_osd_astride  = 0u;
-    st->osd_alpha_ring[0] = 0ULL;
-    st->osd_alpha_ring[1] = 0ULL;
-    st->osd_alpha_ring[2] = 0ULL;
-    st->last_jpeg_w       = 0u;
-    st->last_jpeg_h       = 0u;
-    st->reserved[0]       = 0u;
-    st->reserved[1]       = 0u;
+    st->strength          = Z52_PHOTO_LUT_STRENGTH_100;
+    st->last_strength     = Z52_PHOTO_LUT_STRENGTH_100;
     for (uint32_t s = 1u; s <= Z52_PHOTO_LUT_SLOTS; s++) {
         photo_lut_apply_slot_default(st, s, 0);
     }
@@ -227,7 +202,8 @@ static void photo_lut_scan_slots(volatile z52_photo_lut_state_t *st) {
             } else if ((st->imported_mask & bit) == 0u &&
                        idx < Z52_PHOTO_LUT_BUILTIN_COUNT &&
                        st->slot_crc[idx] == 0u) {
-                st->slot_crc[idx] = z52_lut_crc32(k_z52_photo_luts[idx], Z52_ZLUT_TABLE_BYTES);
+                st->slot_crc[idx] = z52_lut_crc32(
+                    k_z52_photo_v4_packs[idx] + Z52_ZLUT_V4_HDR_SIZE, Z52_ZLUT_V4_PAYLOAD_SIZE);
             }
         }
     }
@@ -242,7 +218,7 @@ static void photo_lut_scan_slots(volatile z52_photo_lut_state_t *st) {
     photo_lut_dmb_ishst();
 }
 
-static const uint8_t *photo_lut_get_table(volatile const z52_photo_lut_state_t *st, uint32_t mode) {
+static const uint8_t *photo_lut_get_v4_pack(volatile const z52_photo_lut_state_t *st, uint32_t mode) {
     if (mode < 1u || mode > Z52_PHOTO_LUT_SLOTS) {
         return NULL;
     }
@@ -255,9 +231,27 @@ static const uint8_t *photo_lut_get_table(volatile const z52_photo_lut_state_t *
         return z52_lut_photo_slot_ptr(mode);
     }
     if (idx < Z52_PHOTO_LUT_BUILTIN_COUNT) {
-        return k_z52_photo_luts[idx];
+        return k_z52_photo_v4_packs[idx];
     }
     return NULL;
+}
+
+static const z52_mipu_grade_t *photo_lut_get_grade(
+    volatile const z52_photo_lut_state_t *st, uint32_t mode, uint32_t strength, uint32_t *out_base) {
+    const uint8_t *pack = photo_lut_get_v4_pack(st, mode);
+    if (!pack) {
+        if (out_base) {
+            *out_base = Z52_MIPU_BASE_STOCK;
+        }
+        return NULL;
+    }
+    if (out_base) {
+        /* .ZPLUT v4 header offset +19: base_profile (0=stock, 1=Neutral, 2=Flat) */
+        uint8_t bp = pack[19];
+        *out_base = (bp <= Z52_MIPU_BASE_FLAT) ? (uint32_t)bp : Z52_MIPU_BASE_NEUTRAL;
+    }
+    uint32_t s = (strength <= Z52_PHOTO_LUT_STRENGTH_MAX) ? strength : Z52_PHOTO_LUT_STRENGTH_100;
+    return (const z52_mipu_grade_t *)(uintptr_t)(pack + Z52_ZLUT_V4_HDR_SIZE + s * Z52_ZLUT_V4_GRADE_SIZE);
 }
 
 /* ---- Path A: 0%-CPU EXPEED 7 ISP MIPU_LV LiveView Control ---- */
@@ -276,6 +270,20 @@ void z52_photo_lut_tick(void) {
         }
     }
 
+    /* Burst / C15 / C30 Pre-Capture batch consistency guard:
+     * While BE_RECPC has in-flight still jobs (FW_STILL_BE_ACTIVE_CNT_VA > 0),
+     * freeze slot rescan and grade/base-profile transitions so every frame in
+     * the burst/pre-capture batch receives the exact same hardware grade. */
+    volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
+    /* 0%-CPU hardware architecture: NEVER engage CPU NV12 LiveView LUT path */
+    lv->photo_lut_va = 0ULL;
+    uint32_t be_active = *(volatile const uint32_t *)(uintptr_t)FW_STILL_BE_ACTIVE_CNT_VA;
+    if (be_active > 0u) {
+        st->lv_frames  = z52_isp_mipu_apply_count();
+        st->jpeg_bakes = z52_isp_mipu_still_apply_count();
+        return;
+    }
+
     /* Defer boot SD probes while OFF, even after the loader arms the gate,
      * explicit rescan_req, or QSD2 VFS hot-reload */
     int did_rescan = 0;
@@ -291,25 +299,28 @@ void z52_photo_lut_tick(void) {
         mode = Z52_PHOTO_LUT_MODE_OFF;
     }
 
-    volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
-    /* 0%-CPU hardware architecture: NEVER engage CPU NV12 LiveView LUT path */
-    lv->photo_lut_va = 0ULL;
+    uint32_t strength = st->strength;
+    if (strength > Z52_PHOTO_LUT_STRENGTH_MAX) {
+        strength = Z52_PHOTO_LUT_STRENGTH_100;
+    }
 
-    if (mode != st->last_mode || did_rescan) {
-        st->last_mode = mode;
-        st->tick_div  = 0u;
+    if (mode != st->last_mode || strength != st->last_strength || did_rescan) {
+        st->last_mode     = mode;
+        st->last_strength = strength;
+        st->tick_div      = 0u;
         lv->lut_gen++;
         photo_lut_reset_jpeg_dedup(st);
     }
 
-    /* Gate EXPEED 7 ISP MIPU_LV hardware preview strictly to Photo mode (item 0x0003 == 0)
-     * and active LiveView (disp_state <= 1). Still Capture uses separate MIPU (0x15100000)
-     * and stays 100% stock for exact 17^3 3D LUT bake in Path B. */
+    /* Gate EXPEED 7 ISP MIPU_LV + Still MIPU hardware grading to Photo mode (item 0x0003 == 0)
+     * and non-Playback (disp_state != 2 && disp_state != 3) so Still Capture blackout stays
+     * armed across BE_RECPC while Playback/Retouch & Video mode always restore stock. */
     uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
     uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
-    const uint8_t *lut  = photo_lut_get_table(st, mode);
-    int active = z52_feature_enabled(Z52_FEAT_PHOTO_LUT) && (lut != NULL) &&
-                 (shoot_mode == 0u) && (disp_state <= 1u);
+    uint32_t base_prof = Z52_MIPU_BASE_STOCK;
+    const z52_mipu_grade_t *grade = photo_lut_get_grade(st, mode, strength, &base_prof);
+    int active = z52_feature_enabled(Z52_FEAT_PHOTO_LUT) && (grade != NULL) &&
+                 (shoot_mode == 0u) && (disp_state != 2u && disp_state != 3u);
 
     if (!active) {
         z52_isp_mipu_clear();
@@ -319,243 +330,16 @@ void z52_photo_lut_tick(void) {
         return;
     }
 
-    /* LiveView is actively running: any prior still capture is finished -> clear JPEG dedup */
-    if (st->last_graded_y != 0ULL || st->last_graded_uv != 0ULL) {
-        photo_lut_reset_jpeg_dedup(st);
-    }
-
-    /* Fit once per slot/gen change and publish to EXPEED 7 ISP MIPU_LV (0% CPU/frame) */
-    z52_isp_mipu_set_zlut(lut, lv->lut_gen, Z52_MIPU_SHOOT_PHOTO_ONLY);
+    /* Publish host pre-fitted 800 B MIPU 2A grade + non-destructive base profile (0% CPU/frame) */
+    uint32_t grade_key = (lv->lut_gen << 2) | (strength & 3u);
+    z52_isp_mipu_set_base_profile(base_prof);
+    z52_isp_mipu_set_grade(grade, grade_key, Z52_MIPU_SHOOT_PHOTO_ONLY);
     z52_core_ram()->osd.active_mask |= Z52_OSD_OWNER_PHOTO_LUT;
     st->menu_paused = 0u;
     st->osd_painted = 1u;
     st->active_disp = 1u;
     st->lv_frames   = z52_isp_mipu_apply_count();
-}
-
-/* ---- Path B: Fast Cached Still JPEG Pre-Encode Exact 17^3 Tetrahedral 3D LUT Bake ---- */
-
-/* Exact 4-vertex tetrahedral interpolation on 17^3 BT.601 full-range YCbCr LUT.
- * Hoists (cbi, cri, cbf, crf) once per NV16 2-pixel pair for ~2.5x fewer loads & multiplies
- * than 8-vertex trilinear while improving neutral-diagonal & chroma-gradient accuracy. */
-static inline void photo_lut_tetra_17(
-    const uint8_t *restrict cbcr_base,
-    uint8_t y, uint32_t cbf, uint32_t crf,
-    uint8_t *oy, uint8_t *ocb, uint8_t *ocr) {
-    const uint32_t s_cr  = 3u;
-    const uint32_t s_cb  = 17u * 3u;
-    const uint32_t s_y   = 17u * 17u * 3u;
-    const uint32_t s_111 = s_y + s_cb + s_cr;
-
-    uint32_t yi = (uint32_t)y >> 4;
-    uint32_t yf = (uint32_t)y & 15u;
-
-    const uint8_t *p0 = cbcr_base + yi * s_y;
-    const uint8_t *p1;
-    const uint8_t *p2;
-    const uint8_t *p3 = p0 + s_111;
-    uint32_t w0, w1, w2, w3;
-
-    if (yf >= cbf) {
-        if (cbf >= crf) {
-            /* yf >= cbf >= crf */
-            p1 = p0 + s_y;
-            p2 = p1 + s_cb;
-            w0 = 16u - yf;
-            w1 = yf - cbf;
-            w2 = cbf - crf;
-            w3 = crf;
-        } else if (yf >= crf) {
-            /* yf >= crf > cbf */
-            p1 = p0 + s_y;
-            p2 = p1 + s_cr;
-            w0 = 16u - yf;
-            w1 = yf - crf;
-            w2 = crf - cbf;
-            w3 = cbf;
-        } else {
-            /* crf > yf >= cbf */
-            p1 = p0 + s_cr;
-            p2 = p1 + s_y;
-            w0 = 16u - crf;
-            w1 = crf - yf;
-            w2 = yf - cbf;
-            w3 = cbf;
-        }
-    } else {
-        if (yf >= crf) {
-            /* cbf > yf >= crf */
-            p1 = p0 + s_cb;
-            p2 = p1 + s_y;
-            w0 = 16u - cbf;
-            w1 = cbf - yf;
-            w2 = yf - crf;
-            w3 = crf;
-        } else if (cbf >= crf) {
-            /* cbf >= crf > yf */
-            p1 = p0 + s_cb;
-            p2 = p1 + s_cr;
-            w0 = 16u - cbf;
-            w1 = cbf - crf;
-            w2 = crf - yf;
-            w3 = yf;
-        } else {
-            /* crf > cbf > yf */
-            p1 = p0 + s_cr;
-            p2 = p1 + s_cb;
-            w0 = 16u - crf;
-            w1 = crf - cbf;
-            w2 = cbf - yf;
-            w3 = yf;
-        }
-    }
-
-    uint32_t ry  = (w0 * p0[0] + w1 * p1[0] + w2 * p2[0] + w3 * p3[0] + 8u) >> 4;
-    uint32_t rcb = (w0 * p0[1] + w1 * p1[1] + w2 * p2[1] + w3 * p3[1] + 8u) >> 4;
-    uint32_t rcr = (w0 * p0[2] + w1 * p1[2] + w2 * p2[2] + w3 * p3[2] + 8u) >> 4;
-
-    *oy  = (uint8_t)ry;
-    *ocb = (uint8_t)rcb;
-    *ocr = (uint8_t)rcr;
-}
-
-static uint64_t resolve_jpeg_mmio(const uint64_t *regs) {
-    if (!regs) {
-        return 0ULL;
-    }
-    uint64_t desc = regs[0];
-    if (desc >= FW_DRAM_BASE && desc + 16ULL <= FW_DRAM_LIMIT) {
-        uint64_t c0 = *(volatile const uint64_t *)(uintptr_t)desc;
-        if (c0 == Z52_JPEG0_MMIO_BASE || c0 == Z52_JPEG1_MMIO_BASE) {
-            return c0;
-        }
-        uint64_t c1 = *(volatile const uint64_t *)(uintptr_t)(desc + 8ULL);
-        if (c1 == Z52_JPEG0_MMIO_BASE || c1 == Z52_JPEG1_MMIO_BASE) {
-            return c1;
-        }
-    }
-    return 0ULL;
-}
-
-void z52_photo_lut_pre_jpeg(uint64_t *regs) {
-    volatile z52_photo_lut_state_t *st = z52_photo_lut_state();
-    if (st->magic != Z52_PHOTO_LUT_MAGIC || !z52_feature_enabled(Z52_FEAT_PHOTO_LUT)) {
-        return;
-    }
-    /* Strictly gate still JPEG LUT baking to Photo mode (item 0x0003 == 0) and non-Playback
-     * (disp_state != 2 && disp_state != 3) so Video thumbnails/frame grabs and Playback
-     * in-camera retouch JPEGs are never unexpectedly graded. */
-    uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
-    uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
-    if (shoot_mode != 0u || disp_state == 2u || disp_state == 3u) {
-        return;
-    }
-    uint32_t mode = st->mode;
-    const uint8_t *lut = photo_lut_get_table(st, mode);
-    if (!lut) {
-        return;
-    }
-
-    uint64_t mmio = resolve_jpeg_mmio(regs);
-    if (!mmio) {
-        return;
-    }
-    if ((mmio_rd32(mmio, JPEG_R_MODE) & 0xFFu) != JPEG_MODE_ENCODE) {
-        return;
-    }
-
-    uint32_t stride   = mmio_rd32(mmio, JPEG_R_Y_STRIDE);
-    uint32_t uvstride = mmio_rd32(mmio, JPEG_R_UV_STRIDE);
-    uint32_t w        = mmio_rd32(mmio, JPEG_R_WIDTH);
-    uint32_t h        = mmio_rd32(mmio, JPEG_R_HEIGHT);
-    uint64_t y_bus    = (uint64_t)mmio_rd32(mmio, JPEG_R_Y_ADDR) << 4;
-    uint64_t uv_bus   = (uint64_t)mmio_rd32(mmio, JPEG_R_UV_ADDR) << 4;
-
-    /* Strict geometry & DRAM bounds check (full-range BT.601 NV16 4:2:2) */
-    if (w == 0u || w > JPEG_MAX_W || (w & 1u) != 0u ||
-        h == 0u || h > JPEG_MAX_H || (h & 1u) != 0u ||
-        stride < w || stride > JPEG_MAX_STRIDE || uvstride != stride) {
-        st->jpeg_skips++;
-        return;
-    }
-
-    uint64_t plane = (uint64_t)stride * (uint64_t)h;
-    if (plane == 0ULL || plane > JPEG_MAX_PLANE) {
-        st->jpeg_skips++;
-        return;
-    }
-
-    /* Translate DMA bus addresses via Layer-2 MMU helper to canonical PA (for dedup/overlap)
-     * and Write-Back Cacheable VA (0x0C40..0x0CFF Image Bank or 0x0E00..0x0E3F System DRAM). */
-    uint64_t y_pa  = z52_mem_to_pa(y_bus, plane);
-    uint64_t uv_pa = z52_mem_to_pa(uv_bus, plane);
-    if (!y_pa || !uv_pa || (y_pa + plane > uv_pa && uv_pa + plane > y_pa)) {
-        st->jpeg_skips++;
-        return;
-    }
-    uint64_t y_va  = z52_mem_to_cacheable(y_pa, plane);
-    uint64_t uv_va = z52_mem_to_cacheable(uv_pa, plane);
-    if (!y_va || !uv_va) {
-        st->jpeg_skips++;
-        return;
-    }
-
-    /* Deduplicate same-shot preflight + encode kicks while TTL > 0 and mode unchanged. */
-    if (st->jpeg_dedup_ttl > 0u &&
-        st->jpeg_dedup_mode == mode &&
-        y_pa == st->last_graded_y &&
-        uv_pa == st->last_graded_uv) {
-        st->jpeg_skips++;
-        return;
-    }
-
-    uint8_t *restrict y_base  = (uint8_t *)(uintptr_t)y_va;
-    uint8_t *restrict uv_base = (uint8_t *)(uintptr_t)uv_va;
-
-    /* Invalidate D-cache on cacheable VA before CPU reads DMA-written ISP NV16 pixels */
-    z52_mem_dcache_inv(y_base, plane);
-    z52_mem_dcache_inv(uv_base, plane);
-
-    /* Fast cached in-place NV16 (4:2:2, full-range BT.601 [Cb, Cr]) tetrahedral 3D LUT bake */
-    for (uint32_t row = 0u; row < h; row++) {
-        uint8_t *restrict yr  = y_base  + (uint64_t)row * stride;
-        uint8_t *restrict uvr = uv_base + (uint64_t)row * uvstride;
-        for (uint32_t x = 0u; x < w; x += 2u) {
-            uint8_t  y0  = yr[x];
-            uint8_t  y1  = yr[x + 1u];
-            uint32_t cb  = uvr[x];
-            uint32_t cr  = uvr[x + 1u];
-            uint32_t cbi = cb >> 4;
-            uint32_t cbf = cb & 15u;
-            uint32_t cri = cr >> 4;
-            uint32_t crf = cr & 15u;
-
-            const uint8_t *cbcr_base = lut + (cbi * 17u + cri) * 3u;
-
-            uint8_t oy0, cb0, cr0;
-            uint8_t oy1, cb1, cr1;
-            photo_lut_tetra_17(cbcr_base, y0, cbf, crf, &oy0, &cb0, &cr0);
-            photo_lut_tetra_17(cbcr_base, y1, cbf, crf, &oy1, &cb1, &cr1);
-
-            yr[x]       = oy0;
-            yr[x + 1u]  = oy1;
-            uvr[x]      = (uint8_t)(((uint32_t)cb0 + (uint32_t)cb1 + 1u) >> 1);
-            uvr[x + 1u] = (uint8_t)(((uint32_t)cr0 + (uint32_t)cr1 + 1u) >> 1);
-        }
-    }
-
-    /* Clean & invalidate D-cache so 0x15E20000/0x15E21000 JPEG DMA reads graded pixels
-     * and no stale L1/L2 lines persist across subsequent ISP DMA writes. */
-    z52_mem_dcache_clean_inv(y_base, plane);
-    z52_mem_dcache_clean_inv(uv_base, plane);
-
-    st->last_graded_y   = y_pa;
-    st->last_graded_uv  = uv_pa;
-    st->jpeg_dedup_mode = mode;
-    st->jpeg_dedup_ttl  = Z52_PHOTO_LUT_DEDUP_TICKS;
-    st->last_jpeg_w     = w;
-    st->last_jpeg_h     = h;
-    st->jpeg_bakes++;
+    st->jpeg_bakes  = z52_isp_mipu_still_apply_count();
 }
 
 /* ---- Native Menu callbacks ---- */
@@ -589,10 +373,17 @@ void z52_photo_lut_menu_pick(uint32_t mode) {
         st->osd_painted = 0u;
     } else {
         z52_gate_arm_from_menu();
-        const uint8_t *lut = photo_lut_get_table(st, mode);
-        if (lut != NULL) {
-            /* Pre-fit immediately while in menu so LiveView exit applies on frame 0 */
-            z52_isp_mipu_set_zlut(lut, z52_core_ram()->lv.lut_gen, Z52_MIPU_SHOOT_PHOTO_ONLY);
+        uint32_t strength = st->strength;
+        if (strength > Z52_PHOTO_LUT_STRENGTH_MAX) {
+            strength = Z52_PHOTO_LUT_STRENGTH_100;
+        }
+        uint32_t base_prof = Z52_MIPU_BASE_STOCK;
+        const z52_mipu_grade_t *grade = photo_lut_get_grade(st, mode, strength, &base_prof);
+        if (grade != NULL) {
+            /* Publish pre-fitted grade immediately while in menu so LiveView exit applies on frame 0 */
+            uint32_t grade_key = (z52_core_ram()->lv.lut_gen << 2) | (strength & 3u);
+            z52_isp_mipu_set_base_profile(base_prof);
+            z52_isp_mipu_set_grade(grade, grade_key, Z52_MIPU_SHOOT_PHOTO_ONLY);
         } else {
             z52_isp_mipu_clear();
         }
@@ -638,4 +429,95 @@ const char *z52_photo_lut_menu_short_label(uint32_t idx) {
     }
     const char *p = (const char *)(uintptr_t)&st->slot_shorts[idx - 1u][0];
     return (p[0] != '\0') ? p : NULL;
+}
+
+uint32_t z52_photo_lut_strength_menu_get(void) {
+    volatile z52_photo_lut_state_t *st = z52_photo_lut_state();
+    photo_lut_init_if_needed(st);
+    uint32_t s = st->strength;
+    return (s <= Z52_PHOTO_LUT_STRENGTH_MAX) ? s : Z52_PHOTO_LUT_STRENGTH_100;
+}
+
+void z52_photo_lut_strength_menu_pick(uint32_t idx) {
+    if (idx > Z52_PHOTO_LUT_STRENGTH_MAX) {
+        idx = Z52_PHOTO_LUT_STRENGTH_100;
+    }
+    volatile z52_photo_lut_state_t *st = z52_photo_lut_state();
+    photo_lut_init_if_needed(st);
+    st->strength      = idx;
+    st->last_strength = idx;
+    st->tick_div      = 0u;
+    z52_core_ram()->lv.lut_gen++;
+    if (st->mode != Z52_PHOTO_LUT_MODE_OFF) {
+        uint32_t base_prof = Z52_MIPU_BASE_STOCK;
+        const z52_mipu_grade_t *grade = photo_lut_get_grade(st, st->mode, idx, &base_prof);
+        if (grade != NULL) {
+            uint32_t grade_key = (z52_core_ram()->lv.lut_gen << 2) | (idx & 3u);
+            z52_isp_mipu_set_base_profile(base_prof);
+            z52_isp_mipu_set_grade(grade, grade_key, Z52_MIPU_SHOOT_PHOTO_ONLY);
+        }
+    }
+    photo_lut_dmb_ishst();
+}
+
+/* The native picker also lists unpopulated card slots. Keep the last valid
+ * selection when OK is pressed on an empty slot. */
+void z52_photo_lut_select_slot(uint32_t row) {
+    if (row > Z52_PHOTO_LUT_SLOTS) return;
+    if (row && !(z52_photo_lut_state()->loaded_mask & (1u << (row - 1u)))) return;
+    z52_photo_lut_menu_pick(row);
+}
+
+/* ---- LiveView HUD Picture Control -> [PC] LUT Icon Replacement (Slot 43) ---- */
+
+void z52_photo_lut_png_asset_after(uint64_t *regs) {
+    (void)regs;
+    int32_t  idx    = -1;
+    uint64_t idx_va = 0ULL;
+    uint64_t out_va = 0ULL;
+    z52_disp_va_png_get_captured(&idx, &idx_va, &out_va);
+    if (!out_va || idx < 0 || idx > 0xFFFF) {
+        return;
+    }
+
+    uint16_t uid = (uint16_t)idx;
+    const uint16_t *sol_tbl = (const uint16_t *)(uintptr_t)FW_HUD_PC_SOLID_TBL_VA;
+    const uint16_t *out_tbl = (const uint16_t *)(uintptr_t)FW_HUD_PC_OUTLINE_TBL_VA;
+    int is_solid = 0;
+    int is_outline = 0;
+    for (uint32_t i = 0u; i < FW_HUD_PC_ICON_COUNT; i++) {
+        if (sol_tbl[i] == uid) {
+            is_solid = 1;
+            break;
+        }
+        if (out_tbl[i] == uid) {
+            is_outline = 1;
+            break;
+        }
+    }
+    if (!is_solid && !is_outline) {
+        return;
+    }
+
+    /* Always bypass Nikon's decoded-PNG cache for Picture Control HUD icons so
+     * toggling Photo LUT ON/OFF immediately swaps [PC] LUT <-> stock [PC] SD/NL. */
+    if (idx_va) {
+        *(volatile int32_t *)(uintptr_t)idx_va = -1;
+    }
+
+    uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
+    if (shoot_mode != 0u) {
+        return;
+    }
+    volatile z52_isp_mipu_ram_t *mipu = z52_isp_mipu_ram();
+    if (mipu->magic != Z52_ISP_MIPU_MAGIC || mipu->active == 0u) {
+        return;
+    }
+
+    const uint8_t *png = is_solid ? k_z52_png_pc_lut_solid : k_z52_png_pc_lut_outline;
+    uint32_t       sz  = is_solid ? (uint32_t)sizeof(k_z52_png_pc_lut_solid)
+                                  : (uint32_t)sizeof(k_z52_png_pc_lut_outline);
+    *(volatile uint16_t *)(uintptr_t)(out_va + 0x00u) = FW_PNG_ASSET_FLAGS_GRAY8;
+    *(volatile uint32_t *)(uintptr_t)(out_va + 0x04u) = sz;
+    *(volatile uint64_t *)(uintptr_t)(out_va + 0x10u) = (uint64_t)(uintptr_t)png;
 }

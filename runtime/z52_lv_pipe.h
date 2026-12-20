@@ -29,6 +29,7 @@
 #define Z52_LV_OWNER_FC         1u
 #define Z52_LV_OWNER_LOG_LUT    2u
 #define Z52_LV_OWNER_PHOTO_LUT  3u
+#define Z52_LV_OWNER_PHOTO_FX   4u
 
 #define Z52_LV_CACHE_MAGIC      0x5A354C56u  /* "Z5LV" */
 #define Z52_LV_GUARD_SLOTS      8u

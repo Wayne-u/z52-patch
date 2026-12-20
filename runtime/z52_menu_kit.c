@@ -228,6 +228,15 @@ static uint64_t z52_menu_sub_entry_domain(
         fw_text_bind(title, Z52_SLOT_SUB_TITLE);
         fw_widget_show(title, 1u);
     }
+    if (desc->kind == Z52_MENU_KIND_PANEL) {
+        if (fw_entry_guard() != 1u) {
+            uint64_t w = (uint64_t)(uintptr_t)window;
+            *(volatile uint16_t *)(uintptr_t)(w + 0x32u) = 0u;
+            *(volatile uint16_t *)(uintptr_t)(w + 0x58u) = 0u;
+            fw_set_cursor(window, desc->opt_item_base);
+        }
+        return 0ULL;
+    }
     uint32_t active_id = desc->opt_item_base + clamped_value(desc);
     if (fw_entry_guard() != 1u) {
         uint64_t w = (uint64_t)(uintptr_t)window;
@@ -333,6 +342,23 @@ void z52_menu_pick_custom(struct z52_nav *n) {
 
     if (desc->on_pick) {
         desc->on_pick(row);
+    }
+    if (desc->kind == Z52_MENU_KIND_PANEL) {
+        for (uint32_t i = 0u; i < desc->option_count; i++) {
+            const char *lbl = desc->get_option_label ? desc->get_option_label(i) : NULL;
+            if (!lbl || lbl[0] == '\0') {
+                lbl = desc->options[i];
+            }
+            z52_menu_set_label(lbl, Z52_SLOT_SUB_OPT_BASE + i);
+            void *row_w = fw_widget_find(desc->opt_item_base + i, (uint8_t *)n->window + 0x18);
+            if (row_w) {
+                fw_text_bind(row_w, 0u);
+                fw_text_bind(row_w, Z52_SLOT_SUB_OPT_BASE + i);
+            }
+        }
+        /* Same redraw sequence as cursor movement, without moving the cursor. */
+        fw_menu_draw_list((uint8_t *)n->window + 0x18, fw_menu_list_predicate);
+        fw_menu_present(fw_menu_frame_predicate, 3u, 7u);
     }
     z52_menu_refresh_all_texts();
 }

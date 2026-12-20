@@ -111,6 +111,10 @@ FW_FUNCS: dict[str, int] = {
     "fw_row_enable":            0x403FE3DC,  # Enable/disable menu row widget
     "fw_entry_guard":           0x403B89FC,  # Sub-page entry cursor guard
     "fw_set_cursor":            0x403BA890,  # Set cursor position on menu item
+    "fw_menu_draw_list":         0x403A71E4,  # window + 0x18, predicate (403BBED4)
+    "fw_menu_list_predicate":    0x403FC9E8,
+    "fw_menu_present":           0x403FCA78,  # predicate, 3, 7 (403BBEF0)
+    "fw_menu_frame_predicate":   0x403FCA14,
     "fw_set_mark":              0x403BA900,  # Set active checkmark on menu item
     "fw_parent_guard":          0x403BC8F4,  # Stock parent transition guard
     "fw_event_guard_2ae":       0x403BC8EC,  # Stock guard for event code 0x2AE
@@ -136,11 +140,13 @@ FW_FUNCS: dict[str, int] = {
     "fw_avcc_copy":       0x40CE6680,
     "fw_settings_save":   0x40D6F958,
     "fw_prop_set_batch":  0x403F8D74,  # FSFR OK @ 0x4057B5B0
-    # EXPEED 7 ISP MIPU_LV LiveView-only color parameter builders (zero Still Capture overlap)
+    # EXPEED 7 ISP MIPU_LV LiveView & MIPU Still Capture color parameter builders
     "fw_mipu_lv_s1_single": 0x4102B80C,  # MIPU_LV Stage-1 single-pipe M1 CMAT builder
     "fw_mipu_lv_s1_dual":   0x4102B910,  # MIPU_LV Stage-1 dual-pipe M1 CMAT builder
     "fw_mipu_lv_s2_single": 0x4102BCFC,  # MIPU_LV Stage-2 single-pipe RGB65+CPXS builder
     "fw_mipu_lv_s2_dual":   0x4102BE14,  # MIPU_LV Stage-2 dual-pipe RGB65+CPXS builder
+    "fw_mipu_still_s1":     0x4102C9D4,  # MIPU Main Still Stage-1 M1 CMAT builder
+    "fw_mipu_still_s2":     0x4102CC88,  # MIPU Main Still Stage-2 RGB65+CPXS builder
 
     # SD Card File I/O API (A:\ Slot 1, B:\ Slot 2; IPC wrappers around 0x402E3CD4)
     "fw_fs_open":         0x402E3E94,  # int32_t (path, flags, attr) -> fd >= 0
@@ -247,6 +253,10 @@ FW_HOOKS: dict[
     "mipu_lv_s1_dual":   (0x40E5F724, FW_FUNCS["fw_mipu_lv_s1_dual"]),
     "mipu_lv_s2_single": (0x40E5F8FC, FW_FUNCS["fw_mipu_lv_s2_single"]),
     "mipu_lv_s2_dual":   (0x40E5F8E0, FW_FUNCS["fw_mipu_lv_s2_dual"]),
+    "mipu_still_fe_s1":  (0x40E62114, FW_FUNCS["fw_mipu_still_s1"]),
+    "mipu_still_fe_s2":  (0x40E622B4, FW_FUNCS["fw_mipu_still_s2"]),
+    "mipu_still_be_s1":  (0x40E7538C, FW_FUNCS["fw_mipu_still_s1"]),
+    "mipu_still_be_s2":  (0x40E75544, FW_FUNCS["fw_mipu_still_s2"]),
     # Verified Still / Pre-Release Capture P1..P6b physical sites (docs/archive/raw_precapture/D0_STATIC_CLOSURE.md §4)
     "tdec_e_rel":        (0x40E765DC, FW_FUNCS["fw_tdec_e_rel_fallthrough"], "b_cond_skip", FW_FUNCS["fw_tdec_e_rel_skip"], 0xF94362E0),
     "frame_dtor_e":      (0x40E719F0, FW_FUNCS["fw_frame_dtor_e_fallthrough"], "b_cond_skip", FW_FUNCS["fw_frame_dtor_e_skip"], 0xF9436260),
@@ -291,6 +301,14 @@ FW_DATA = SimpleNamespace(
     # SNOR-persisted RAM settings words (1-byte-in-4-byte; bits 0..7 stock, 8..31 patch)
     PERSIST_WORD_VA=0x0A03EA2374,   # Item 0x0F0B
     PERSIST_WORD2_VA=0x0A03EA23C8,  # Item 0x0F20 (Photo/Video 8-slot LUT persistence)
+
+    # UI window stack (C1.20 403E6FCC -> 403F63A4), read by QEMU tooling.
+    UI_STACK_PTR_VA=0x0A0341AEA8,
+    SYS_PA_BASE=0x0A00000000,
+    SYS_PA_LIMIT=0x0A40000000,
+    SHOOT_MODE_VA=0x0A03EB4A24,
+    DISP_DIRECT_CTRL=0x100,
+    DISP_DIRECT_Y=0x210,
 
     # Photo Shooting Menu (Page ID 0x01A) & Photo Leaf Sub-page 0x0BC descriptors
     PHOTO_PAGE_VA=0x0A028D0780,
@@ -481,7 +499,7 @@ FW_DATA = SimpleNamespace(
     JPEG_KICK_SITE_1=0x40C9C8E4,
     JPEG_KICK_FN=0x40C0D800,
 
-    # EXPEED 7 ISP MIPU_LV LiveView-only Color Parameter Builder Hooks
+    # EXPEED 7 ISP MIPU_LV LiveView & MIPU Still Capture Color Parameter Builder Hooks
     MIPU_LV_S1_SINGLE_SITE=0x40E5F74C,
     MIPU_LV_S1_SINGLE_FN=0x4102B80C,
     MIPU_LV_S1_DUAL_SITE=0x40E5F724,
@@ -490,6 +508,12 @@ FW_DATA = SimpleNamespace(
     MIPU_LV_S2_SINGLE_FN=0x4102BCFC,
     MIPU_LV_S2_DUAL_SITE=0x40E5F8E0,
     MIPU_LV_S2_DUAL_FN=0x4102BE14,
+    MIPU_STILL_FE_S1_SITE=0x40E62114,
+    MIPU_STILL_FE_S2_SITE=0x40E622B4,
+    MIPU_STILL_BE_S1_SITE=0x40E7538C,
+    MIPU_STILL_BE_S2_SITE=0x40E75544,
+    MIPU_STILL_S1_FN=0x4102C9D4,
+    MIPU_STILL_S2_FN=0x4102CC88,
 
     # EXPEED 7 TENC N-RAW Compression Factor Tables (.data, 9 x u32)
     TENC_FACTOR_TBL0_VA=0x0A02AF52C0,

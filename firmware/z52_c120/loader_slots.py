@@ -46,7 +46,23 @@ LOADER_SLOT_DEFS: tuple[dict[str, object], ...] = (
         "orig_sym": "fw_nraw_rate_row",
         "hooks": ("nraw_rate_0", "nraw_rate_1", "nraw_rate_2"),
     },
-    # Sparse holes: 3, 4 (merged into slot 2 nraw_rate)
+    # ---- Still Capture MIPU Main (0x15100000) Stage-1/Stage-2 Slots (IDs 3, 4, 7, 9) ----
+    {
+        "id": 3,
+        "name": "mipu_still_fe_s1",
+        "mode": "single",
+        "tramp_kind": "call",
+        "orig_sym": "fw_mipu_still_s1",
+        "hooks": ("mipu_still_fe_s1",),
+    },
+    {
+        "id": 4,
+        "name": "mipu_still_fe_s2",
+        "mode": "single",
+        "tramp_kind": "call",
+        "orig_sym": "fw_mipu_still_s2",
+        "hooks": ("mipu_still_fe_s2",),
+    },
     {
         "id": 5,
         "name": "lv_window_0",
@@ -63,7 +79,14 @@ LOADER_SLOT_DEFS: tuple[dict[str, object], ...] = (
         "orig_sym": "fw_og_active_geom",
         "hooks": ("og_active_0", "og_active_1", "og_active_2"),
     },
-    # Sparse hole: 7 (merged into slot 6 og_active)
+    {
+        "id": 7,
+        "name": "mipu_still_be_s1",
+        "mode": "single",
+        "tramp_kind": "call",
+        "orig_sym": "fw_mipu_still_s1",
+        "hooks": ("mipu_still_be_s1",),
+    },
     {
         "id": 8,
         "name": "og_coded",
@@ -72,7 +95,15 @@ LOADER_SLOT_DEFS: tuple[dict[str, object], ...] = (
         "orig_sym": "fw_og_coded_geom",
         "hooks": ("og_coded_0", "og_coded_1"),
     },
-    # Sparse holes: 9 (merged into slot 8 og_coded), 10 (merged into slot 6 og_active)
+    {
+        "id": 9,
+        "name": "mipu_still_be_s2",
+        "mode": "single",
+        "tramp_kind": "call",
+        "orig_sym": "fw_mipu_still_s2",
+        "hooks": ("mipu_still_be_s2",),
+    },
+    # Sparse hole: 10 (merged into slot 6 og_active)
     {
         "id": 11,
         "name": "og_reduced",

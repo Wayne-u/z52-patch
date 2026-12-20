@@ -17,16 +17,20 @@
  *       * LiveView Stage 2 (RGB65 3x65 + 32-sector CPXS HSL) in 0x40E5F76C:
  *           - Single-pipe : 0x40E5F8FC -> BL 0x4102BCFC -> 0x410EB484 -> 0x410EC578 -> 0x410F328C
  *           - Dual-pipe   : 0x40E5F8E0 -> BL 0x4102BE14 -> 0x410EB488 -> 0x410EC64C -> 0x410F75A8/817C
- *       * Still Capture uses completely separate callers & builders (NEVER touched):
- *           - Stage 1 : 0x40E62114 / 0x40E7538C -> BL 0x4102C9D4 -> 0x410EB480 -> 0x410EC220
- *           - Stage 2 : 0x40E622B4 / 0x40E75544 -> BL 0x4102CC88 -> 0x410EB48C -> 0x410EC778
+ *       * Still Capture (MIPU Main @ 0x15100000) parameter builders (verified against 0x40E4DDF0 & 0x40E4FE50):
+ *           - Frontend Stage 1 : 0x40E62114 -> BL 0x4102C9D4 -> 0x410EB480 -> 0x410EC220 -> 0x410EE0A4
+ *           - Frontend Stage 2 : 0x40E622B4 -> BL 0x4102CC88 -> 0x410EB48C -> 0x410EC778 -> 0x410F328C
+ *           - Backend  Stage 1 : 0x40E7538C -> BL 0x4102C9D4 (Regular BE 0x40E75664 & TDEC C15/C30 0x40E76448)
+ *           - Backend  Stage 2 : 0x40E75544 -> BL 0x4102CC88 (x0[0] = R, M = [R+0x710], HEIF = [M+0x2FC])
  *
- *   - Hardware descriptor uploaders (verified in 0x40E4DFAC..0x40E4E258 & 0x40E4FBCC..0x40E50054):
- *       * Stage 1 primary color sub-block = out_s1 + 0x1D8 (dual secondary = out_s1_b + 0x014)
+ *   - Hardware descriptor uploaders (verified in 0x40E4DDF0..0x40E4E258 & 0x40E4FBCC..0x40E50054):
+ *       * Stage 1 primary color sub-block = out_s1 + 0x1D8 (LV single/dual-A & Still; dual-B = out_s1_b + 0x014)
  *           +0x012 : M1 linear 3x3 CMAT (9 x int16_t, Q10, row-sum = 1024)
  *           +0x070 : M2 post-gamma RGB->YCbCr 3x3 (9 x int16_t, Q9)
- *       * Stage 2 primary color sub-block = out_s2 + 0x0794, dirty flags = out_s2 + 0x3C6D
+ *       * Stage 2 LV primary color sub-block = out_s2 + 0x0794, dirty flags = out_s2 + 0x3C6D
  *         (dual secondary color sub-block = out_s2_b + 0x0000, dirty flags = out_s2_b + 0x34D0)
+ *       * Stage 2 Still color sub-block = out_s2 + 0x087C, dirty flags = out_s2 + 0x3D5A (struct 0x3D80 B)
+ *         (uploaded by identical 0x40E4FE50 at 0x40E4E1A8..0x40E4E1B8):
  *           +0x0040..+0x02C0 (stride 0x80) : 6 x 32 int16_t CPXS HSL (Q8, flags [1,3,5,7,9,11])
  *           +0x09DE / +0x0A60 / +0x0AE2    : 3 x 65 uint16_t RGB65 R/G/B (0..4095, flags [14,15,16])
  */
@@ -46,20 +50,36 @@
 #define FW_MIPU_LV_S2_DUAL_SITE       0x40E5F8E0ULL /* BL 0x4102BE14 (LV Stage 2 dual-pipe) */
 #define FW_MIPU_LV_S2_DUAL_FN         0x4102BE14ULL
 
+/* Still Capture ISP (MIPU Main @ 0x15100000) Color Parameter Builder BL Sites & Callees */
+#define FW_MIPU_STILL_FE_S1_SITE      0x40E62114ULL /* BL 0x4102C9D4 (Still Frontend Stage 1) */
+#define FW_MIPU_STILL_FE_S2_SITE      0x40E622B4ULL /* BL 0x4102CC88 (Still Frontend Stage 2) */
+#define FW_MIPU_STILL_BE_S1_SITE      0x40E7538CULL /* BL 0x4102C9D4 (Still Backend Stage 1: Regular + TDEC) */
+#define FW_MIPU_STILL_BE_S2_SITE      0x40E75544ULL /* BL 0x4102CC88 (Still Backend Stage 2: Regular + TDEC) */
+#define FW_MIPU_STILL_S1_FN           0x4102C9D4ULL
+#define FW_MIPU_STILL_S2_FN           0x4102CC88ULL
+
 /* Stage 1 output struct offsets (out_s1 -> color sub-block -> M1/M2) */
-#define FW_MIPU_S1_PRIMARY_COL_OFF    0x01D8u       /* Single-pipe & dual-pipe A color block */
+#define FW_MIPU_S1_PRIMARY_COL_OFF    0x01D8u       /* Single-pipe, dual-pipe A, & Still color block */
 #define FW_MIPU_S1_SECOND_COL_OFF     0x0014u       /* Dual-pipe B color block */
 #define FW_MIPU_S1_M1_OFF             0x0012u       /* 9 x int16_t Q10 linear CMAT */
 #define FW_MIPU_S1_M2_OFF             0x0070u       /* 9 x int16_t Q9 RGB->YCbCr matrix */
 #define FW_MIPU_S1_MIN_BYTES          0x0300u
 
 /* Stage 2 output struct offsets (out_s2 -> color sub-block & dirty flags) */
-#define FW_MIPU_S2_PRIMARY_COL_OFF    0x0794u       /* Single-pipe & dual-pipe A color block */
-#define FW_MIPU_S2_PRIMARY_FLG_OFF    0x3C6Du       /* 22-byte upload flag array (primary) */
+#define FW_MIPU_S2_PRIMARY_COL_OFF    0x0794u       /* LV single-pipe & dual-pipe A color block */
+#define FW_MIPU_S2_PRIMARY_FLG_OFF    0x3C6Du       /* 22-byte upload flag array (LV primary) */
 #define FW_MIPU_S2_PRIMARY_MIN_BYTES  0x3C90u
-#define FW_MIPU_S2_SECOND_COL_OFF     0x0000u       /* Dual-pipe B color block */
-#define FW_MIPU_S2_SECOND_FLG_OFF     0x34D0u       /* 22-byte upload flag array (secondary) */
+#define FW_MIPU_S2_SECOND_COL_OFF     0x0000u       /* LV dual-pipe B color block */
+#define FW_MIPU_S2_SECOND_FLG_OFF     0x34D0u       /* 22-byte upload flag array (LV secondary) */
 #define FW_MIPU_S2_SECOND_MIN_BYTES   0x34F0u
+#define FW_MIPU_S2_STILL_COL_OFF      0x087Cu       /* Still Capture color block (verified 0x40E4E1AC) */
+#define FW_MIPU_S2_STILL_FLG_OFF      0x3D5Au       /* 22-byte upload flag array (Still, verified 0x40E4E1A8) */
+#define FW_MIPU_S2_STILL_MIN_BYTES    0x3D80u       /* Full Still S2 struct size (verified 0x40E7262C) */
+
+/* Still Backend metadata offsets (R = *(u64*)x0 at 0x40E75544, M = *(u64*)(R + 0x710)) */
+#define FW_MIPU_STILL_R_META_OFF      0x0710u
+#define FW_MIPU_STILL_M_CAT_OFF       0x0000u       /* u32: capture category (0=Normal, 3=HSFC+) */
+#define FW_MIPU_STILL_M_HEIF_OFF      0x02FCu       /* u32: non-zero = 10-bit HEIF/HLG */
 
 /* CPXS 32-sector per-hue HSL matrix offsets inside s2_col (6 x 32 int16_t, Q8) */
 #define FW_MIPU_S2_CPXS_A_OFF         0x0040u       /* Cb -> Cb (identity 256), flag [1] */
@@ -93,5 +113,18 @@
 
 /* Stock .data 65-point identity ramp (0, 64, ..., 4095) for verification */
 #define FW_MIPU_STOCK_RGB65_ID_VA     0x0A029C8D28ULL
+
+/* Picture Control ID offsets inside S1/S2 input parameter blocks (verified 0x410EE0A4/0x410F328C):
+ *   - S1 (LV single/dual & Still FE/BE): pc_s1 = *(u64*)(x0 + 0x08), u32 pc_id @ pc_s1 + 0x118
+ *   - S2 (LV single/dual)              : pc_s2 = *(u64*)(x0 + 0x30), u8  pc_id @ pc_s2 + 0x46
+ *   - S2 (Still FE/BE)                 : pc_s2 = *(u64*)(x0 + 0x28), u8  pc_id @ pc_s2 + 0x46
+ *   - Table 0x0A02AD6860 (0x410EE188)  : ID 1 = Neutral (clean sRGB + 1.0x color), ID 7 = Flat */
+#define FW_MIPU_S1_IN_PC_PTR_OFF      0x0008u
+#define FW_MIPU_S1_PC_ID_OFF          0x0118u
+#define FW_MIPU_LV_S2_IN_PC_PTR_OFF   0x0030u
+#define FW_MIPU_STILL_S2_IN_PC_PTR_OFF 0x0028u
+#define FW_MIPU_S2_PC_ID_OFF          0x0046u
+#define FW_MIPU_PC_ID_NEUTRAL         1u
+#define FW_MIPU_PC_ID_FLAT            7u
 
 #endif /* Z52_ISP_MIPU_ADDRS_H */

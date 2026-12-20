@@ -11,9 +11,6 @@ from pathlib import Path
 
 from features.core.gate.feature import GateFeature
 from features.photo.photo_lut.feature import (
-    JPEG_KICK_CALL_PRIMARY_VA,
-    JPEG_KICK_CALL_SECONDARY_VA,
-    JPEG_KICK_CALLEE_VA,
     MIPU_LV_S1_DUAL_CALL_VA,
     MIPU_LV_S1_DUAL_CALLEE_VA,
     MIPU_LV_S1_SINGLE_CALL_VA,
@@ -22,20 +19,33 @@ from features.photo.photo_lut.feature import (
     MIPU_LV_S2_DUAL_CALLEE_VA,
     MIPU_LV_S2_SINGLE_CALL_VA,
     MIPU_LV_S2_SINGLE_CALLEE_VA,
+    MIPU_STILL_BE_S1_CALL_VA,
+    MIPU_STILL_BE_S2_CALL_VA,
+    MIPU_STILL_FE_S1_CALL_VA,
+    MIPU_STILL_FE_S2_CALL_VA,
+    MIPU_STILL_S1_CALLEE_VA,
+    MIPU_STILL_S2_CALLEE_VA,
     PHOTO_LUT_OPTIONS,
     PHOTO_LUT_SHORT_OPTIONS,
     PhotoLutFeature,
 )
+from tools import photo_lut_eval as photo_eval
 from tools.cube2zlut import (
     BUILTIN_PRESETS,
     GRID_SIZE,
     TABLE_BYTES,
     ZLUT_FILE_SIZE_V3,
+    ZLUT_FILE_SIZE_V4,
+    ZLUT_FLAG_MIPU_PREFIT,
     ZLUT_FLAG_PHOTO,
     ZLUT_FLAG_VA_PREFIT,
+    ZLUT_FLAG_VIDEO,
     ZLUT_HDR_SIZE_V3,
+    ZLUT_HDR_SIZE_V4,
     ZLUT_MAGIC,
+    ZLUT_V4_PAYLOAD_SIZE,
     ZLUT_VERSION_V3,
+    ZLUT_VERSION_V4,
     bake_rgb_fn_to_ycbcr17,
     cube_to_ycbcr17,
     eval_ycbcr17_fixed,
@@ -77,6 +87,26 @@ def _make_identity_cube_text(size: int, title: str = "Identity") -> str:
             for r in range(size):
                 lines.append(f"{r / denom:.6f} {g / denom:.6f} {b / denom:.6f}")
     return "\n".join(lines) + "\n"
+
+
+class TestPhotoLutEval(unittest.TestCase):
+    def test_v3_tetra_matches_reference_vectors(self) -> None:
+        # Different fractional orderings, tied coordinates and the last grid cell.
+        points = [(18, 71, 141), (18, 77, 135), (23, 66, 141), (23, 77, 130),
+                  (29, 66, 135), (29, 71, 130), (128, 128, 128), (255, 254, 254)]
+        table = photo_eval.nodes(BUILTIN_PRESETS[0][1], 1)
+        actual = [tuple(map(photo_eval.code, photo_eval.tetra(table, p, 1))) for p in points]
+        # Captured from photo_lut_tetra_17 using the built-in Cine Teal table.
+        self.assertEqual(actual, [
+            (20, 97, 115), (22, 102, 113), (23, 91, 116), (27, 101, 110),
+            (29, 90, 111), (30, 95, 108), (131, 122, 131), (249, 243, 253),
+        ])
+
+    def test_chroma_rounding_order(self) -> None:
+        a, b = (10, 120.6, 128), (20, 120.1, 129)
+        self.assertEqual(photo_eval.nv16(a, b), ((10, 120, 129), (20, 120, 129)))
+        rounded = [tuple(map(photo_eval.code, p)) for p in (a, b)]
+        self.assertEqual(photo_eval.nv16(*rounded)[0][1], 121)
 
 
 class TestCube2Zlut(unittest.TestCase):
@@ -131,13 +161,43 @@ class TestCube2Zlut(unittest.TestCase):
             hdr_path = td_path / "id.h"
             cube_path.write_text(cube_text, encoding="utf-8")
 
-            # Default v3 (64 B header + 14,739 B 17^3 table + 448 B host pre-fitted DISP VA bundle)
+            # Photo -> .ZPLUT v4 (64 B header + 4 x 800 B host pre-fitted MIPU 2A grades)
+            zplut_v4_path = td_path / "id_v4.zplut"
+            rc_v4 = cube2zlut_main([
+                str(cube_path),
+                "-o", str(zplut_v4_path),
+                "--title", "Portra Gold",
+                "--short-name", "Portra",
+                "--kind", "photo",
+                "--base-profile", "flat",
+            ])
+            self.assertEqual(rc_v4, 0)
+            raw_v4 = zplut_v4_path.read_bytes()
+            self.assertEqual(len(raw_v4), ZLUT_FILE_SIZE_V4)
+            parsed_v4 = unpack_zlut(raw_v4)
+            self.assertEqual(parsed_v4.version, ZLUT_VERSION_V4)
+            self.assertEqual(parsed_v4.hdr_size, ZLUT_HDR_SIZE_V4)
+            self.assertEqual(parsed_v4.name, "Portra Gold")
+            self.assertEqual(parsed_v4.short_name, "Portra")
+            self.assertEqual(parsed_v4.base_profile, 2)  # flat
+            self.assertEqual(parsed_v4.flags, ZLUT_FLAG_PHOTO | ZLUT_FLAG_MIPU_PREFIT)
+            self.assertEqual(len(parsed_v4.grades), 4)
+            self.assertEqual(parsed_v4.crc32, zlib.crc32(raw_v4[64 : 64 + ZLUT_V4_PAYLOAD_SIZE]) & 0xFFFFFFFF)
+            self.assertLessEqual(parsed_v4.de00_mean, 0.25)
+
+            # Corrupt v4 payload CRC must be rejected
+            bad_v4 = bytearray(raw_v4)
+            bad_v4[64 + 100] ^= 0x55
+            with self.assertRaisesRegex(ValueError, "CRC32 mismatch"):
+                unpack_zlut(bytes(bad_v4))
+
+            # Video -> .ZLUT v3 (64 B header + 14,739 B 17^3 table + 448 B host pre-fitted DISP VA bundle)
             rc_v3 = cube2zlut_main([
                 str(cube_path),
                 "-o", str(zlut_v3_path),
                 "--title", "Portra Gold",
                 "--short-name", "Portra",
-                "--kind", "photo",
+                "--kind", "video",
             ])
             self.assertEqual(rc_v3, 0)
             raw_v3 = zlut_v3_path.read_bytes()
@@ -147,7 +207,7 @@ class TestCube2Zlut(unittest.TestCase):
             self.assertEqual(parsed_v3.hdr_size, ZLUT_HDR_SIZE_V3)
             self.assertEqual(parsed_v3.name, "Portra Gold")
             self.assertEqual(parsed_v3.short_name, "Portra")
-            self.assertEqual(parsed_v3.flags, ZLUT_FLAG_PHOTO | ZLUT_FLAG_VA_PREFIT)
+            self.assertEqual(parsed_v3.flags, ZLUT_FLAG_VIDEO | ZLUT_FLAG_VA_PREFIT)
             self.assertEqual(parsed_v3.crc32, zlib.crc32(raw_v3[64 : 64 + TABLE_BYTES]) & 0xFFFFFFFF)
 
             # Corrupt table CRC must be rejected
@@ -169,10 +229,12 @@ class TestCube2Zlut(unittest.TestCase):
             self.assertEqual([it["slot"] for it in photo_items], list(range(1, 9)))
             crcs = set()
             for it in photo_items:
+                self.assertTrue(str(it["rel_path"]).endswith(".ZPLUT"))
                 zf = unpack_zlut(Path(str(it["path"])).read_bytes())
-                self.assertEqual(zf.version, ZLUT_VERSION_V3)
+                self.assertEqual(zf.version, ZLUT_VERSION_V4)
                 self.assertTrue(bool(zf.flags & ZLUT_FLAG_PHOTO))
-                self.assertTrue(bool(zf.flags & ZLUT_FLAG_VA_PREFIT))
+                self.assertTrue(bool(zf.flags & ZLUT_FLAG_MIPU_PREFIT))
+                self.assertEqual(len(zf.grades), 4)
                 self.assertEqual(zf.name, it["name"])
                 self.assertEqual(zf.short_name, it["short_name"])
                 crcs.add(zf.crc32)
@@ -218,28 +280,30 @@ class TestPhotoLutFeature(unittest.TestCase):
         self.assertEqual(len(PHOTO_LUT_OPTIONS), 9)
         self.assertEqual(len(PHOTO_LUT_SHORT_OPTIONS), 9)
         self.assertEqual(PHOTO_LUT_OPTIONS[0], "OFF")
-        self.assertEqual(PHOTO_LUT_OPTIONS[4], "4: (Empty)")
-        self.assertEqual(PHOTO_LUT_OPTIONS[8], "8: (Empty)")
-
         items = feat.menu_items()
-        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[1].options, ("25%", "50%", "75%", "100%"))
         mi = items[0]
         self.assertEqual(mi.id, "photo_lut")
         self.assertEqual(mi.target, "photo")
+        self.assertEqual(mi.kind, "choice")
         self.assertEqual(mi.options, PHOTO_LUT_OPTIONS)
         self.assertEqual(mi.short_options, PHOTO_LUT_SHORT_OPTIONS)
         self.assertEqual(mi.get_fn, "z52_photo_lut_menu_get")
-        self.assertEqual(mi.pick_fn, "z52_photo_lut_menu_pick")
+        self.assertEqual(mi.pick_fn, "z52_photo_lut_select_slot")
         self.assertEqual(mi.on_open_fn, "z52_photo_lut_menu_on_open")
         self.assertEqual(mi.get_option_label_fn, "z52_photo_lut_menu_option_label")
         self.assertEqual(mi.get_short_label_fn, "z52_photo_lut_menu_short_label")
 
         hooks = feat.hooks()
-        self.assertEqual(len(hooks), 10)
-        mipu_hooks = hooks[:8]
-        jpeg_hooks = hooks[8:]
+        self.assertEqual(len(hooks), 18)
+        lv_hooks = hooks[:8]
+        still_hooks = hooks[8:16]
+        hud_hooks = hooks[16:]
+        self.assertEqual(len(hud_hooks), 2)
+        self.assertTrue(all(h.fn == "z52_photo_lut_png_asset_after" and h.stage == "after" for h in hud_hooks))
         self.assertEqual(
-            [(h.target_va, h.orig_callee, h.stage) for h in mipu_hooks],
+            [(h.target_va, h.orig_callee, h.stage) for h in lv_hooks],
             [
                 (MIPU_LV_S1_SINGLE_CALL_VA, MIPU_LV_S1_SINGLE_CALLEE_VA, "before"),
                 (MIPU_LV_S1_SINGLE_CALL_VA, MIPU_LV_S1_SINGLE_CALLEE_VA, "after"),
@@ -251,11 +315,19 @@ class TestPhotoLutFeature(unittest.TestCase):
                 (MIPU_LV_S2_DUAL_CALL_VA, MIPU_LV_S2_DUAL_CALLEE_VA, "after"),
             ],
         )
-        self.assertEqual([h.target_va for h in jpeg_hooks], [JPEG_KICK_CALL_PRIMARY_VA, JPEG_KICK_CALL_SECONDARY_VA])
-        for h in jpeg_hooks:
-            self.assertEqual(h.orig_callee, JPEG_KICK_CALLEE_VA)
-            self.assertEqual(h.stage, "before")
-            self.assertEqual(h.fn, "z52_photo_lut_pre_jpeg")
+        self.assertEqual(
+            [(h.target_va, h.orig_callee, h.stage) for h in still_hooks],
+            [
+                (MIPU_STILL_FE_S1_CALL_VA, MIPU_STILL_S1_CALLEE_VA, "before"),
+                (MIPU_STILL_FE_S1_CALL_VA, MIPU_STILL_S1_CALLEE_VA, "after"),
+                (MIPU_STILL_FE_S2_CALL_VA, MIPU_STILL_S2_CALLEE_VA, "before"),
+                (MIPU_STILL_FE_S2_CALL_VA, MIPU_STILL_S2_CALLEE_VA, "after"),
+                (MIPU_STILL_BE_S1_CALL_VA, MIPU_STILL_S1_CALLEE_VA, "before"),
+                (MIPU_STILL_BE_S1_CALL_VA, MIPU_STILL_S1_CALLEE_VA, "after"),
+                (MIPU_STILL_BE_S2_CALL_VA, MIPU_STILL_S2_CALLEE_VA, "before"),
+                (MIPU_STILL_BE_S2_CALL_VA, MIPU_STILL_S2_CALLEE_VA, "after"),
+            ],
+        )
 
     def test_struct_offset_parity_with_z52_ctl(self) -> None:
         layout = _parse_c_struct_layout(
@@ -337,19 +409,7 @@ class TestPhotoLutFeature(unittest.TestCase):
                     if (sh_flags & 4) and sh_type == 1 and sh_size > 0:
                         text_bytes += obj_bytes[sh_off : sh_off + sh_size]
 
-                if src.name == "photo_lut.c":
-                    # Verify real AArch64 D-cache maintenance instructions are emitted in .text
-                    # (Still JPEG pre-encode uses dc ivac + dc civac + dsb sy; LiveView NV12 uses dc cvac in z52_lv_pipe.c)
-                    insns = [
-                        struct.unpack_from("<I", text_bytes, off)[0]
-                        for off in range(0, len(text_bytes) - 3, 4)
-                    ]
-                    has_dc_ivac = any((w & 0xFFFFFFE0) == 0xD5087620 for w in insns)
-                    has_dc_civac = any((w & 0xFFFFFFE0) == 0xD50B7E20 for w in insns)
-                    has_dsb_sy = any(w == 0xD5033F9F for w in insns)
-                    self.assertTrue(has_dc_ivac, "photo_lut.o missing AArch64 `dc ivac`")
-                    self.assertTrue(has_dc_civac, "photo_lut.o missing AArch64 `dc civac`")
-                    self.assertTrue(has_dsb_sy, "photo_lut.o missing AArch64 `dsb sy`")
+                self.assertGreater(len(text_bytes), 0, f"{src.name} has empty .text")
 
     def test_dry_run_aarch64_build_and_9opt_menu_codegen(self) -> None:
         stock_bin = ROOT / "origin_bin" / "Z5_2_0120.bin"
@@ -369,27 +429,32 @@ class TestPhotoLutFeature(unittest.TestCase):
         self.assertTrue(report["dry_run"])
         self.assertIn("photo_lut", report["ram_slots"])
         self.assertEqual(report["ram_slots"]["photo_lut"]["size"], 512)
-        self.assertEqual(len(report["menu_items"]), 1)
+        self.assertEqual(len(report["menu_items"]), 2)
         self.assertEqual(len(report["menu_items"][0]["options"]), 9)
-        self.assertEqual(len(report["hook_chains"]), 8)
+        self.assertEqual(len(report["hook_chains"]), 12)
         self.assertEqual(
             [c["target_va"] for c in report["hook_chains"]],
             [
                 0x402BF514,
                 0x402D5C28,
-                JPEG_KICK_CALL_PRIMARY_VA,
-                JPEG_KICK_CALL_SECONDARY_VA,
+                0x4033626C,
+                0x40336404,
                 MIPU_LV_S1_DUAL_CALL_VA,
                 MIPU_LV_S1_SINGLE_CALL_VA,
                 MIPU_LV_S2_DUAL_CALL_VA,
                 MIPU_LV_S2_SINGLE_CALL_VA,
+                MIPU_STILL_FE_S1_CALL_VA,
+                MIPU_STILL_FE_S2_CALL_VA,
+                MIPU_STILL_BE_S1_CALL_VA,
+                MIPU_STILL_BE_S2_CALL_VA,
             ],
         )
-        # Verify dynamic callbacks & 9 option rows emitted into z52_menu_gen.h
+        # Verify dynamic panel callbacks emitted into z52_menu_gen.h
         self.assertIn("z52_photo_lut_menu_on_open", menu_gen_h)
         self.assertIn("z52_photo_lut_menu_option_label", menu_gen_h)
         self.assertIn("z52_photo_lut_menu_short_label", menu_gen_h)
         self.assertIn("z52_menu_items_item_0[9][11]", menu_gen_h)
+        self.assertIn("z52_menu_items_item_1[4][11]", menu_gen_h)
 
 
 @unittest.skipUnless(shutil.which("clang"), "clang is required for C runtime behavioral tests")
@@ -421,6 +486,7 @@ extern uint32_t g_mock_persist_word2;
 extern uint32_t g_mock_save_settings_calls;
 extern uint32_t g_mock_shoot_mode;
 extern uint32_t g_mock_disp_va_state;
+extern uint32_t g_mock_be_active_cnt;
 
 #define FW_DRAM_BASE       ((uint64_t)(uintptr_t)&g_mock_dram[0])
 #define FW_DRAM_LIMIT      ((uint64_t)(uintptr_t)(&g_mock_dram[0] + sizeof(g_mock_dram)))
@@ -434,6 +500,7 @@ extern uint32_t g_mock_disp_va_state;
 #define FW_PERSIST_WORD2_VA ((uint64_t)(uintptr_t)&g_mock_persist_word2)
 #define FW_SHOOT_MODE_VA    ((uint64_t)(uintptr_t)&g_mock_shoot_mode)
 #define FW_DISP_VA_STATE_VA ((uint64_t)(uintptr_t)&g_mock_disp_va_state)
+#define FW_STILL_BE_ACTIVE_CNT_VA ((uint64_t)(uintptr_t)&g_mock_be_active_cnt)
 
 static inline void fw_save_settings(void) { g_mock_save_settings_calls++; }
 #endif
@@ -546,6 +613,26 @@ static inline void z52_mem_dcache_clean_inv(const void *addr, uint64_t len) {
                 (RUNTIME_DIR / "z52_isp_mipu.h").read_text(encoding="utf-8"),
                 encoding="utf-8",
             )
+            (mock_inc / "z52_disp_va.h").write_text(
+                r"""
+#ifndef Z52_DISP_VA_H
+#define Z52_DISP_VA_H
+#include <stdint.h>
+#define FW_PNG_ASSET_FLAGS_GRAY8 0x0100u
+#define FW_HUD_PC_ICON_COUNT     2u
+static const uint16_t g_mock_pc_sol[2] = { 1133u, 1135u };
+static const uint16_t g_mock_pc_out[2] = { 1725u, 1727u };
+#define FW_HUD_PC_SOLID_TBL_VA   ((uint64_t)(uintptr_t)&g_mock_pc_sol[0])
+#define FW_HUD_PC_OUTLINE_TBL_VA ((uint64_t)(uintptr_t)&g_mock_pc_out[0])
+static inline void z52_disp_va_png_get_captured(int32_t *idx, uint64_t *idx_va, uint64_t *out_va) {
+    if (idx) *idx = -1;
+    if (idx_va) *idx_va = 0ULL;
+    if (out_va) *out_va = 0ULL;
+}
+#endif
+""",
+                encoding="utf-8",
+            )
 
             # Reuse exact CRC-8 / Word 1 & Word 2 logic from runtime/z52_persist.h
             (mock_inc / "z52_persist.h").write_text(
@@ -571,7 +658,13 @@ static inline void z52_mem_dcache_clean_inv(const void *addr, uint64_t len) {
 #define Z52_ZLUT_VA_BUNDLE_MAGIC 0x56414654u
 #define Z52_ZLUT_V3_HDR_SIZE     64u
 #define Z52_ZLUT_V3_FILE_SIZE    15251u
+#define Z52_ZLUT_V4_HDR_SIZE     64u
+#define Z52_ZLUT_V4_GRADE_SIZE   800u
+#define Z52_ZLUT_V4_GRADE_COUNT  4u
+#define Z52_ZLUT_V4_PAYLOAD_SIZE 3200u
+#define Z52_ZLUT_V4_FILE_SIZE    3264u
 #define Z52_ZLUT_FLAG_VA_PREFIT  (1u << 2)
+#define Z52_ZLUT_FLAG_MIPU_PREFIT (1u << 3)
 #define Z52_ZLUT_NAME_MAX      32u
 #define Z52_ZLUT_SHORT_MAX     8u
 #define Z52_LUT_KIND_PHOTO     0u
@@ -787,6 +880,7 @@ uint32_t       g_mock_persist_word2 = 0x00000077u; /* stock byte 0x77 */
 uint32_t       g_mock_save_settings_calls = 0u;
 uint32_t       g_mock_shoot_mode = 0u;             /* 0=Photo, 1=Video */
 uint32_t       g_mock_disp_va_state = 0u;          /* 0=LiveView */
+uint32_t       g_mock_be_active_cnt = 0u;          /* 0=Idle, >0=BE_RECPC burst active */
 uint8_t        g_mock_photo_state[512];
 uint8_t        g_mock_isp_mipu_state[4096];
 z52_core_ram_t g_mock_core_ram;
@@ -973,6 +1067,9 @@ int main(void) {
     assert(st->slot_crc[0] != 0u && st->slot_crc[1] != 0u && st->slot_crc[2] != 0u);
     assert(st->slot_crc[3] == 0u);
 
+    z52_photo_lut_select_slot(4);
+    assert(st->mode == 0 && st->persist_saves == 0);
+
     /* 2. Stage .ZLUT v3 override on Slot 1 ("SwapRB"), named Slot 4 ("GreenTint"), unnamed Slot 5 */
     make_const_zlut(g_vfs_slot_raw[0], &g_vfs_slot_len[0], 111u, 120u, 130u, "SwapRB", "SwapRB");
     g_vfs_slot_src[0] = Z52_LUT_SRC_QEMU_VFS;
@@ -1058,6 +1155,59 @@ int main(void) {
     assert(st->osd_painted == 0u);
     assert(g_mock_core_ram.lv.photo_lut_va == 0ULL);
 
+    /* 7. Non-destructive Auto Base Profile (Neutral ID=1) & Burst Consistency Guard */
+    z52_photo_lut_menu_pick(1u); /* Builtin Slot 1 has v4 base_profile = Neutral (1) */
+    g_mock_shoot_mode = 0u;
+    g_mock_disp_va_state = 0u;
+    g_mock_be_active_cnt = 0u;
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->active == 1u);
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_NEUTRAL);
+
+    /* Simulate LV S1 & Still BE S2 with user Picture Control = Vivid (3) */
+    {
+        uint8_t *in_s1 = &g_mock_dram[0x4000];
+        uint8_t *pc_s1 = &g_mock_dram[0x4200];
+        uint8_t *in_s2 = &g_mock_dram[0x4600];
+        uint8_t *pc_s2 = &g_mock_dram[0x4800];
+        memset(in_s1, 0, 0x100);
+        memset(pc_s1, 0, 0x200);
+        memset(in_s2, 0, 0x100);
+        memset(pc_s2, 0, 0x100);
+        *(uint64_t *)(in_s1 + FW_MIPU_S1_IN_PC_PTR_OFF) = (uint64_t)(uintptr_t)pc_s1;
+        *(uint32_t *)(pc_s1 + FW_MIPU_S1_PC_ID_OFF)     = 3u; /* Vivid */
+        uint64_t regs_s1[8] = { (uint64_t)(uintptr_t)in_s1, 0, 0, 0, 0, 0, 0, 0 };
+        uint32_t ov0 = z52_isp_mipu_ram()->base_override_count;
+        z52_isp_mipu_s1_single_before(regs_s1);
+        assert(*(uint32_t *)(pc_s1 + FW_MIPU_S1_PC_ID_OFF) == FW_MIPU_PC_ID_NEUTRAL);
+        z52_isp_mipu_s1_single_after(regs_s1);
+        assert(*(uint32_t *)(pc_s1 + FW_MIPU_S1_PC_ID_OFF) == 3u); /* Restored! */
+        assert(z52_isp_mipu_ram()->base_override_count == ov0 + 1u);
+
+        *(uint64_t *)(in_s2 + FW_MIPU_STILL_S2_IN_PC_PTR_OFF) = (uint64_t)(uintptr_t)pc_s2;
+        *(uint8_t  *)(pc_s2 + FW_MIPU_S2_PC_ID_OFF)           = 3u; /* Vivid */
+        uint64_t regs_s2[8] = { (uint64_t)(uintptr_t)in_s2, 0, 0, 0, 0, 0, 0, 0 };
+        z52_isp_mipu_still_be_s2_before(regs_s2);
+        assert(*(uint8_t *)(pc_s2 + FW_MIPU_S2_PC_ID_OFF) == (uint8_t)FW_MIPU_PC_ID_NEUTRAL);
+        z52_isp_mipu_still_be_s2_after(regs_s2);
+        assert(*(uint8_t *)(pc_s2 + FW_MIPU_S2_PC_ID_OFF) == 3u); /* Restored! */
+        assert(z52_isp_mipu_ram()->base_override_count == ov0 + 2u);
+    }
+
+    /* Burst / Pre-capture freeze: while BE_RECPC active > 0, mode/OFF change is deferred */
+    {
+        uint32_t gen_before = z52_isp_mipu_ram()->grade_gen;
+        g_mock_be_active_cnt = 4u;
+        st->mode = 0u; /* Attempt to turn OFF mid-burst */
+        z52_photo_lut_tick();
+        assert(z52_isp_mipu_ram()->active == 1u);
+        assert(z52_isp_mipu_ram()->grade_gen == gen_before);
+        /* Once burst drains, OFF takes effect immediately */
+        g_mock_be_active_cnt = 0u;
+        z52_photo_lut_tick();
+        assert(z52_isp_mipu_ram()->active == 0u);
+    }
+
     /* Test JPEG PA dedup TTL & reset on mode switch / tick expiry via low-address mmap below */
     printf("HOST_BEHAVIOR_CORE_OK\n");
     return 0;
@@ -1117,6 +1267,7 @@ uint32_t       g_mock_persist_word2 = 0u;
 uint32_t       g_mock_save_settings_calls = 0u;
 uint32_t       g_mock_shoot_mode = 0u;
 uint32_t       g_mock_disp_va_state = 0u;
+uint32_t       g_mock_be_active_cnt = 0u;
 uint8_t        g_mock_photo_state[512];
 uint8_t        g_mock_isp_mipu_state[4096];
 z52_core_ram_t g_mock_core_ram;
@@ -1147,15 +1298,28 @@ uint32_t z52_lut_crc32(const uint8_t *buf, uint32_t len) {
 int32_t z52_lut_load_slot(uint32_t kind, uint32_t slot, z52_lut_meta_t *out_meta) {
     (void)kind;
     if (slot == 4u) {
-        /* Slot 4 imported: constant Y=180, Cb=90, Cr=200 */
+        /* Slot 4 imported: valid 3,264 B .ZPLUT v4 pack (4 x 800 B grades) */
         uint8_t *dst = z52_lut_photo_slot_ptr(4u);
-        for (uint32_t i = 0u; i < Z52_ZLUT_TABLE_BYTES; i += 3u) {
-            dst[i] = 180u; dst[i + 1u] = 90u; dst[i + 2u] = 200u;
+        memset(dst, 0, Z52_ZLUT_V4_FILE_SIZE);
+        for (uint32_t g = 0u; g < Z52_ZLUT_V4_GRADE_COUNT; g++) {
+            z52_mipu_grade_t *gp = (z52_mipu_grade_t *)(dst + Z52_ZLUT_V4_HDR_SIZE + g * Z52_ZLUT_V4_GRADE_SIZE);
+            gp->cmat[0] = 1024; gp->cmat[4] = 1024; gp->cmat[8] = 1024;
+            for (uint32_t ch = 0u; ch < 3u; ch++) {
+                for (uint32_t k = 0u; k < 65u; k++) {
+                    gp->rgb65[ch][k] = (k == 64u) ? 4095u : (uint16_t)(k << 6);
+                }
+            }
+            for (uint32_t s = 0u; s < 32u; s++) {
+                gp->cpxs[0][s] = 256;
+                gp->cpxs[3][s] = 256;
+            }
+            gp->flags = Z52_MIPU_GRADE_VALID;
         }
         if (out_meta) {
             memset(out_meta, 0, sizeof(*out_meta));
-            out_meta->version = 2u; out_meta->source = Z52_LUT_SRC_QEMU_VFS;
-            out_meta->has_name = 1u; out_meta->crc32 = z52_lut_crc32(dst, Z52_ZLUT_TABLE_BYTES);
+            out_meta->version = 4u; out_meta->source = Z52_LUT_SRC_QEMU_VFS;
+            out_meta->has_name = 1u;
+            out_meta->crc32 = z52_lut_crc32(dst + Z52_ZLUT_V4_HDR_SIZE, Z52_ZLUT_V4_PAYLOAD_SIZE);
             snprintf(out_meta->name, 32u, "Custom4"); snprintf(out_meta->short_name, 8u, "Cust4");
         }
         return Z52_LUT_OK;
@@ -1204,11 +1368,6 @@ int main(void) {
     uint8_t *osd_a_lcd  = low + 0x30000u;
     uint8_t *osd_c_evf  = low + 0x40000u;
     uint8_t *osd_a_evf  = low + 0x50000u;
-    uint8_t *jpeg_y     = low + 0x60000u; /* 16B aligned */
-    uint8_t *jpeg_uv    = low + 0x70000u; /* 16B aligned */
-    uint64_t *jpeg_desc = (uint64_t *)(low + 0x80000u);
-    jpeg_desc[0] = 0ULL;
-    jpeg_desc[1] = FW_JPEG0_MMIO;
 
     const uint32_t W = 32u, H = 32u;
     memset(lv_y, 128u, W * H);
@@ -1230,14 +1389,24 @@ int main(void) {
     volatile z52_photo_lut_state_t *st = z52_photo_lut_state();
     z52_photo_lut_menu_pick(4u); /* Imported Custom4 (Y=180, Cb=90, Cr=200) */
 
-    /* 1. First tick publishes active Slot 4 to 0%-CPU EXPEED 7 ISP MIPU_LV (lv.photo_lut_va MUST stay 0!) */
+    /* 1. First tick publishes active Slot 4 (100% strength grade[3]) directly to EXPEED 7 ISP MIPU */
     g_osd_flush_calls = 0u;
     z52_photo_lut_tick();
     assert(st->osd_painted == 1u);
+    assert(st->strength == Z52_PHOTO_LUT_STRENGTH_100);
     assert(g_mock_core_ram.lv.photo_lut_va == 0ULL);
     assert(z52_isp_mipu_ram()->active == 1u);
-    assert(z52_isp_mipu_ram()->fitted_src_va == (uint64_t)(uintptr_t)z52_lut_photo_slot_ptr(4u));
+    assert(z52_isp_mipu_ram()->fit_count == 0u); /* Zero on-camera fitting for .ZPLUT v4! */
+    assert(z52_isp_mipu_ram()->fitted_src_va ==
+           (uint64_t)(uintptr_t)(z52_lut_photo_slot_ptr(4u) + Z52_ZLUT_V4_HDR_SIZE + 3u * Z52_ZLUT_V4_GRADE_SIZE));
     assert(g_osd_flush_calls == 0u); /* 0%-CPU HW ISP MIPU_LV never touches Format 6 OSD */
+
+    /* 1b. Strength switch (50% = grade[1]) updates fitted_src_va immediately with zero on-camera fitting */
+    z52_photo_lut_strength_menu_pick(Z52_PHOTO_LUT_STRENGTH_50);
+    assert(z52_photo_lut_strength_menu_get() == Z52_PHOTO_LUT_STRENGTH_50);
+    assert(z52_isp_mipu_ram()->fitted_src_va ==
+           (uint64_t)(uintptr_t)(z52_lut_photo_slot_ptr(4u) + Z52_ZLUT_V4_HDR_SIZE + 1u * Z52_ZLUT_V4_GRADE_SIZE));
+    z52_photo_lut_strength_menu_pick(Z52_PHOTO_LUT_STRENGTH_100);
 
     /* 2. Mode switch to Video clears MIPU_LV hardware grade cleanly */
     g_mock_shoot_mode = 1u;
@@ -1251,60 +1420,117 @@ int main(void) {
     assert(g_mock_core_ram.lv.photo_lut_va == 0ULL);
     assert(z52_isp_mipu_ram()->active == 1u);
 
-    /* 5. Still JPEG pre-encode NV16 bake + PA dedup fix + D-cache inv & clean_inv */
-    wr32(g_mock_jpeg0, 0x0000u, 0x31u);
-    wr32(g_mock_jpeg0, 0x0410u, 16u);
-    wr32(g_mock_jpeg0, 0x0414u, 16u);
-    wr32(g_mock_jpeg0, 0x0418u, 16u);
-    wr32(g_mock_jpeg0, 0x041Cu, 16u);
-    wr32(g_mock_jpeg0, 0x0430u, (uint32_t)((uint64_t)(uintptr_t)jpeg_y >> 4));
-    wr32(g_mock_jpeg0, 0x0434u, (uint32_t)((uint64_t)(uintptr_t)jpeg_uv >> 4));
-    uint64_t regs[8] = { (uint64_t)(uintptr_t)jpeg_desc, 0, 0, 0, 0, 0, 0, 0 };
-
-    /* Shot #1 Kick #1: MUST bake and invoke dcache inv + clean_inv */
-    memset(jpeg_y, 64u, 16u * 16u);
-    memset(jpeg_uv, 128u, 16u * 16u);
-    g_dcache_inv_calls = 0u;
-    g_dcache_clean_inv_calls = 0u;
-    z52_photo_lut_pre_jpeg(regs);
-    assert(st->jpeg_bakes == 1u);
-    assert(st->jpeg_skips == 0u);
-    assert(g_dcache_inv_calls == 2u);
-    assert(g_dcache_clean_inv_calls == 2u);
-    assert(jpeg_y[0] == 180u && jpeg_uv[0] == 90u && jpeg_uv[1] == 200u);
-
-    /* Shot #1 Kick #2 (same shot preflight/encode on same PA, 0 ticks elapsed): MUST dedup! */
-    z52_photo_lut_pre_jpeg(regs);
-    assert(st->jpeg_bakes == 1u);
-    assert(st->jpeg_skips == 1u);
-
-    /* Shot #2 reusing EXACT SAME (y_pa, uv_pa) after TTL ticks expire: MUST bake! */
-    memset(jpeg_y, 50u, 16u * 16u);
-    memset(jpeg_uv, 128u, 16u * 16u);
-    for (uint32_t t = 0u; t < Z52_PHOTO_LUT_DEDUP_TICKS; t++) {
-        z52_photo_lut_tick();
-    }
-    z52_photo_lut_pre_jpeg(regs);
-    assert(st->jpeg_bakes == 2u);
-    assert(jpeg_y[0] == 180u && jpeg_uv[0] == 90u && jpeg_uv[1] == 200u);
-
-    /* Shot #3 reusing EXACT SAME (y_pa, uv_pa) after mode switch (0 ticks elapsed): MUST bake! */
+    /* 3. Pure 2A Still Capture MIPU Main (0x15100000) Stage-1 & Stage-2 hardware grading */
     z52_photo_lut_menu_pick(1u); /* Built-in Cine Teal */
-    memset(jpeg_y, 208u, 16u * 16u);
-    memset(jpeg_uv, 128u, 16u * 16u);
-    z52_photo_lut_pre_jpeg(regs);
-    assert(st->jpeg_bakes == 3u);
-    assert(jpeg_y[0] != 208u || jpeg_uv[0] != 128u || jpeg_uv[1] != 128u);
+    g_mock_shoot_mode = 0u;
+    g_mock_disp_va_state = 0u;
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->active == 1u);
 
-    /* Shot #4 on empty Slot 7: MUST pass through completely untouched! */
-    z52_photo_lut_menu_pick(7u);
-    memset(jpeg_y, 77u, 16u * 16u);
-    memset(jpeg_uv, 123u, 16u * 16u);
-    z52_photo_lut_pre_jpeg(regs);
-    assert(st->jpeg_bakes == 3u);
-    assert(jpeg_y[0] == 77u && jpeg_uv[0] == 123u);
+    /* Allocate mock Still S1 (0x400 B), Still S2 (0x3D80 B), Backend R (0x800 B), Metadata M (0x400 B) */
+    uint8_t *still_s1 = low + 0x60000u;
+    uint8_t *still_s2 = low + 0x62000u;
+    uint8_t *still_r  = low + 0x68000u;
+    uint8_t *still_m  = low + 0x69000u;
+    memset(still_s1, 0, 0x400u);
+    memset(still_s2, 0, FW_MIPU_S2_STILL_MIN_BYTES);
+    memset(still_r,  0, 0x800u);
+    memset(still_m,  0, 0x400u);
+    *(uint64_t *)(still_r + FW_MIPU_STILL_R_META_OFF) = (uint64_t)(uintptr_t)still_m;
+    *(uint32_t *)(still_m + FW_MIPU_STILL_M_CAT_OFF)  = 3u; /* HSFC+ category */
+    *(uint32_t *)(still_m + FW_MIPU_STILL_M_HEIF_OFF) = 0u; /* SDR JPEG */
 
-    /* Photo mode HW LV isolation: Video mode & Playback clear MIPU_LV cleanly, lv.photo_lut_va stays 0 */
+    /* Populate stock identity M1 (Q10), RGB65 (12-bit ramp), and CPXS (Q8 identity) */
+    int16_t *m1_ptr = (int16_t *)(still_s1 + FW_MIPU_S1_PRIMARY_COL_OFF + FW_MIPU_S1_M1_OFF);
+    m1_ptr[0] = 1024; m1_ptr[4] = 1024; m1_ptr[8] = 1024;
+
+    uint8_t *s2_col = still_s2 + FW_MIPU_S2_STILL_COL_OFF;
+    uint8_t *s2_flg = still_s2 + FW_MIPU_S2_STILL_FLG_OFF;
+    for (uint32_t ch = 0u; ch < 3u; ch++) {
+        uint16_t *c = (uint16_t *)(s2_col + FW_MIPU_S2_RGB65_R_OFF + ch * FW_MIPU_S2_RGB65_CH_STRIDE);
+        for (uint32_t k = 0u; k < FW_MIPU_S2_RGB65_POINTS; k++) {
+            c[k] = (k == 64u) ? 4095u : (uint16_t)(k << 6);
+        }
+        s2_flg[FW_MIPU_FLG_RGB65_R + ch] = 1u;
+    }
+    int16_t *cpxs_a = (int16_t *)(s2_col + FW_MIPU_S2_CPXS_A_OFF);
+    int16_t *cpxs_d = (int16_t *)(s2_col + FW_MIPU_S2_CPXS_D_OFF);
+    for (uint32_t s = 0u; s < FW_MIPU_S2_CPXS_SECTORS; s++) {
+        cpxs_a[s] = 256;
+        cpxs_d[s] = 256;
+    }
+    s2_flg[FW_MIPU_FLG_CPXS_A] = 1u;
+    s2_flg[FW_MIPU_FLG_CPXS_D] = 1u;
+
+    uint64_t s1_out_arr[2] = { 0ULL, (uint64_t)(uintptr_t)still_s1 };
+    uint64_t s2_out_arr[2] = { (uint64_t)(uintptr_t)still_s2, 0ULL };
+    uint64_t be_in_arr[2]  = { (uint64_t)(uintptr_t)still_r, 0ULL };
+    uint64_t regs_s1[8] = { 0ULL, (uint64_t)(uintptr_t)s1_out_arr, 0, 0, 0, 0, 0, 0 };
+    uint64_t regs_s2[8] = { (uint64_t)(uintptr_t)be_in_arr, (uint64_t)(uintptr_t)s2_out_arr, 0, 0, 0, 0, 0, 0 };
+
+    /* Shot #1 (Backend SDR, full 2A): M1 + RGB65 + CPXS applied, row sums stay 1024 */
+    z52_isp_mipu_still_be_s1_before(regs_s1);
+    z52_isp_mipu_still_be_s1_after(regs_s1);
+    assert(z52_isp_mipu_ram()->still_be_s1_hits == 1u);
+    assert(z52_isp_mipu_ram()->still_s1_apply_count == 1u);
+    assert(m1_ptr[0] + m1_ptr[1] + m1_ptr[2] == 1024);
+    assert(m1_ptr[3] + m1_ptr[4] + m1_ptr[5] == 1024);
+    assert(m1_ptr[6] + m1_ptr[7] + m1_ptr[8] == 1024);
+    assert(m1_ptr[0] != 1024);
+
+    z52_isp_mipu_still_be_s2_before(regs_s2);
+    z52_isp_mipu_still_be_s2_after(regs_s2);
+    assert(z52_isp_mipu_ram()->still_be_s2_hits == 1u);
+    assert(z52_isp_mipu_ram()->still_s2_apply_count == 1u);
+    assert(z52_isp_mipu_ram()->still_last_cat == 3u);
+    assert(z52_isp_mipu_ram()->still_last_heif == 0u);
+    assert(s2_flg[FW_MIPU_FLG_RGB65_R] == 1u && s2_flg[FW_MIPU_FLG_CPXS_A] == 1u);
+    z52_photo_lut_tick();
+    assert(st->jpeg_bakes == 1u);
+
+    /* Shot #2 (Backend HEIF M+0x2FC=1): MUST bypass and cleanly restore stock RGB65 & CPXS with dirty flags=1 */
+    memset(s2_flg, 0, 22u);
+    *(uint32_t *)(still_m + FW_MIPU_STILL_M_HEIF_OFF) = 1u;
+    z52_isp_mipu_still_be_s2_before(regs_s2);
+    z52_isp_mipu_still_be_s2_after(regs_s2);
+    assert(z52_isp_mipu_ram()->still_bypass_count == 1u);
+    assert(z52_isp_mipu_ram()->still_restore_count == 1u);
+    assert(z52_isp_mipu_ram()->still_pipe.was_applied == 0u);
+    assert(s2_flg[FW_MIPU_FLG_RGB65_R] == 1u && s2_flg[FW_MIPU_FLG_CPXS_A] == 1u);
+    assert(((uint16_t *)(s2_col + FW_MIPU_S2_RGB65_R_OFF))[32] == (32u << 6));
+    assert(cpxs_a[0] == 256 && cpxs_d[0] == 256);
+
+    /* Shot #3 (Frontend RGB65-only staged mode): RGB65 applied, CPXS & M1 untouched */
+    *(uint32_t *)(still_m + FW_MIPU_STILL_M_HEIF_OFF) = 0u;
+    z52_isp_mipu_set_still_mask(Z52_MIPU_STILL_EN_RGB65_ONLY);
+    memset(m1_ptr, 0, 18u);
+    m1_ptr[0] = 1024; m1_ptr[4] = 1024; m1_ptr[8] = 1024;
+    memset(s2_flg, 0, 22u);
+    z52_isp_mipu_still_fe_s1_before(regs_s1);
+    z52_isp_mipu_still_fe_s1_after(regs_s1);
+    assert(z52_isp_mipu_ram()->still_fe_s1_hits == 1u);
+    assert(m1_ptr[0] == 1024); /* M1 disabled in RGB65-only mode */
+    z52_isp_mipu_still_fe_s2_before(regs_s2);
+    z52_isp_mipu_still_fe_s2_after(regs_s2);
+    assert(z52_isp_mipu_ram()->still_fe_s2_hits == 1u);
+    assert(z52_isp_mipu_ram()->still_s2_apply_count == 2u);
+    assert(s2_flg[FW_MIPU_FLG_RGB65_R] == 1u);
+    assert(s2_flg[FW_MIPU_FLG_CPXS_A] == 0u); /* CPXS disabled in RGB65-only mode */
+
+    /* Shot #4 (OFF / Playback): clean stock restore on Still MIPU */
+    z52_isp_mipu_set_still_mask(Z52_MIPU_STILL_EN_ALL);
+    z52_photo_lut_menu_pick(0u); /* OFF */
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->active == 0u);
+    memset(s2_flg, 0, 22u);
+    z52_isp_mipu_still_fe_s2_before(regs_s2);
+    z52_isp_mipu_still_fe_s2_after(regs_s2);
+    assert(z52_isp_mipu_ram()->still_restore_count == 2u);
+    assert(z52_isp_mipu_ram()->still_pipe.was_applied == 0u);
+    assert(s2_flg[FW_MIPU_FLG_RGB65_R] == 1u);
+    assert(((uint16_t *)(s2_col + FW_MIPU_S2_RGB65_R_OFF))[32] == (32u << 6));
+
+    /* Photo mode HW LV isolation: Video mode & Playback clear MIPU cleanly, lv.photo_lut_va stays 0 */
     z52_photo_lut_menu_pick(1u);
     g_mock_shoot_mode = 0u;
     g_mock_disp_va_state = 0u;
@@ -1325,29 +1551,6 @@ int main(void) {
     assert(z52_isp_mipu_ram()->active == 0u);
     g_mock_disp_va_state = 0u;
 
-    /* JPEG pre-encode isolation: MUST NOT bake in Video mode or Playback, and MUST NOT clobber LV last_w/last_h */
-    g_mock_core_ram.osd.active_mask = 0u;
-    st->last_w = 1024u;
-    st->last_h = 768u;
-    uint32_t bakes_iso = st->jpeg_bakes;
-    /* Video mode -> skip */
-    g_mock_shoot_mode = 1u;
-    g_mock_disp_va_state = 0u;
-    z52_photo_lut_pre_jpeg(regs);
-    assert(st->jpeg_bakes == bakes_iso);
-    /* Playback mode -> skip */
-    g_mock_shoot_mode = 0u;
-    g_mock_disp_va_state = 2u;
-    z52_photo_lut_pre_jpeg(regs);
-    assert(st->jpeg_bakes == bakes_iso);
-    /* Photo mode + LiveView -> bake and preserve LV last_w/last_h (1024x768) */
-    g_mock_disp_va_state = 0u;
-    st->jpeg_dedup_ttl = 0u;
-    z52_photo_lut_pre_jpeg(regs);
-    assert(st->jpeg_bakes == bakes_iso + 1u);
-    assert(st->last_w == 1024u && st->last_h == 768u);
-    assert(st->last_jpeg_w == 16u && st->last_jpeg_h == 16u);
-
     munmap(low, 1024u * 1024u);
     printf("HOST_DMA_BEHAVIOR_OK\n");
     return 0;
@@ -1367,6 +1570,7 @@ int main(void) {
                 "z52_mem.h",
                 "z52_isp_mipu_addrs.h",
                 "z52_isp_mipu.h",
+                "z52_disp_va.h",
                 "z52_osd.h",
             ):
                 (dma_inc / fname).write_text((mock_inc / fname).read_text(encoding="utf-8"), encoding="utf-8")

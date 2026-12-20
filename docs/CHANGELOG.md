@@ -8,16 +8,19 @@
 
 | 项 | 值 |
 | --- | --- |
-| 提交 | `5922707`（2026-12-19） |
-| 常驻 Loader | ABI v2，`loader_id = 0x4aef27e1`，47 / 64 逻辑槽，91 个物理调用点 |
-| 动态补丁 | `full` 预设含全部 9 个模块，`data = 0 B, bss = 0 B` |
-| 功能区 State RAM | `full` 用到 `+0xCEC0`，距 `+0xD000` 余 320 B |
-| 验证 | 宿主 `selftest.py` 通过；无头 QEMU 启动与取景冒烟通过；实机已确认全部模块与本版 HUD 改动 |
+| 提交 | 工作区（2026-12-20，基于 `75dd137`） |
+| 常驻 Loader | ABI v2，`loader_id = 0x89ac8530`，51 / 64 逻辑槽，95 个物理调用点 |
+| 动态补丁 | `full` 预设含全部 10 个模块，`data = 0 B, bss = 0 B`，8 个周期任务，80 个动态钩子回调，9 项原生菜单 |
+| 功能区 State RAM | `full` 用到 `+0xCF40`，距 `+0xD000` 余 192 B（Still MIPU 与自动底色复用 `+0xD000` 驱动专属页，0 功能区增量） |
+| 验证 | 宿主 `selftest.py`（104 项，跳过 3 项）通过；无头 QEMU Loader v2 注入 `WL.PATCH`（`8T/80H`、`photo_lut` 自动 `Neutral` 底色 98 次无损覆写 + 强度切换 + OFF 恢复、照片 LUT 列表、柔光及颗粒实体 OK 原地刷新、照片双效果徽标和视频切换）通过；实机待测菜单面板、HUD 徽标、实时预览与成片 |
 
 ## Loader v2
 
 | 日期 | 提交 | `loader_id` | 结论 |
 | --- | --- | --- | --- |
+| 2026-12-20 | 工作区 | `0x89ac8530` | QEMU 工具增加窗口栈、光标、子页事件、画面稳定和取景换帧检查。无头验证照片拍摄页 → 图像品质 → 父页 → 照片取景，全程未确认画质选项。 |
+| 2026-12-20 | 工作区 | `0x89ac8530` | 照片菜单分为 LUT 直选、强度、柔光和颗粒。后两项随效果开启监看，颗粒固定动态。照片效果徽标独立绘制在 Assist 下方，照片 LUT 仍用槽 43 的 Picture Control 图标。 |
+| 2026-12-20 | 工作区 | `0x89ac8530` | 新增 Still MIPU 槽 3 `mipu_still_fe_s1`、4 `mipu_still_fe_s2`、7 `mipu_still_be_s1`、9 `mipu_still_be_s2`（51 槽 / 95 点）。`z52_isp_mipu` 扩展支持静照 `MIPU`（`0x15100000`）2A 硬件调色（`M1` + `RGB65` + `CPXS`、HEIF 旁路与原厂恢复），实机已验证单拍、连拍、预拍正常。照片 LUT 切换至独立后缀 `.ZPLUT`（v4，3,264 B，与视频 `.ZLUT` v3 分离），电脑端从浮点 `.cube` 直接拟合 25/50/75/100% 四档硬件参数，新增 `Photo LUT strength` 菜单，机内零拟合切换，`WL.PATCH` 缩减至 225 KB |
 | 2026-12-19 | `5922707` | `0x4aef27e1` | 新增槽 43 `png_asset_get`、44 `hud_assist_vis_set`、63 `hud_assist_slot45_commit`。False color 与 Video Log LUT 移到视频拍摄菜单 `0x105` 首屏。`0x113`、`0x105` 与 LiveView HUD 统一使用原生 `6.0K`/`4.0K` 图标（`P★` 为 3:2 OpenGate）。HUD 显示 `S·LOG3`/`LOG3G10` 与 `(FC)`/`(LUT)` 徽标。修复首次进菜单标题空白（[P-UI-04](PITFALLS.md#p-ui-04-首次进入菜单时标题空白)） |
 | 2026-12-18 | `0df1cbc` | 同上一行 | `raw_precapture` 并入 `full` 预设 |
 | 2026-12-18 | `1d5e951` | `0x04154f3f` | Loader 启动不再轮询 SD，等待原厂卡初始化标志（[P-LDR-04](PITFALLS.md#p-ldr-04-首次加载时的-sd-探测)）。退出 C15/C30 时 HUD 按原厂有效画质恢复。修复快速关开机后释放模式栏不弹和视频预设回退（[P-PWR-02](PITFALLS.md#p-pwr-02-快速关开机后释放模式栏不弹)、[P-PWR-03](PITFALLS.md#p-pwr-03-关机后视频预设回退)），中间候选 key_idle、key_bank 未单独发布 |

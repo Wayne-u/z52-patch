@@ -162,6 +162,11 @@
 #define FW_HUD_SET_SLOT_VIS_VA          0x4041B1DCULL   /* void (u32 slot, u32 vis) */
 #define FW_HUD_GET_SLOT_VIS_VA          0x404197F4ULL   /* u32 (u32 slot) */
 
+/* ---- Stock Z5 II C1.20 LiveView HUD Picture Control Icon Tables (0x429BE3DC/530) ---- */
+#define FW_HUD_PC_SOLID_TBL_VA          0x429BE3DCULL /* 170 x u16: 64x32 solid white PC HUD icons */
+#define FW_HUD_PC_OUTLINE_TBL_VA        0x429BE530ULL /* 170 x u16: 68x36 outline black PC HUD icons */
+#define FW_HUD_PC_ICON_COUNT            170u
+
 /* ---- Stock Z5 II C1.20 Decoded PNG Bitmap Cache (0x402fbbcc -> 0x0A02FBA6B8 + 0x10) ---- */
 #define FW_PNG_CACHE_LIST_VA            0x0A02FBA6C8ULL /* Linked list of {u32 icon_id, ...} */
 

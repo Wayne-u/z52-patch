@@ -29,16 +29,40 @@ TABLE_BYTES = GRID_SIZE * GRID_SIZE * GRID_SIZE * 3  # 14,739 bytes
 ZLUT_MAGIC = b"ZLUT"
 ZLUT_MAGIC_U32 = 0x54554C5A
 ZLUT_VERSION_V3 = 3
+ZLUT_VERSION_V4 = 4
 ZLUT_VERSION = ZLUT_VERSION_V3
 ZLUT_HDR_SIZE_V3 = 64
+ZLUT_HDR_SIZE_V4 = 64
 ZLUT_VA_BUNDLE_SIZE = 448
 ZLUT_VA_BUNDLE_MAGIC = 0x56414654  # "VAFT"
 ZLUT_FILE_SIZE_V3 = ZLUT_HDR_SIZE_V3 + TABLE_BYTES + ZLUT_VA_BUNDLE_SIZE  # 15,251 bytes
+ZLUT_MIPU_GRADE_SIZE = 800  # sizeof(z52_mipu_grade_t)
+ZLUT_V4_GRADE_COUNT = 4     # 25%, 50%, 75%, 100%
+ZLUT_V4_STRENGTHS = (0.25, 0.50, 0.75, 1.00)
+ZLUT_V4_PAYLOAD_SIZE = ZLUT_MIPU_GRADE_SIZE * ZLUT_V4_GRADE_COUNT  # 3,200 bytes
+ZLUT_FILE_SIZE_V4 = ZLUT_HDR_SIZE_V4 + ZLUT_V4_PAYLOAD_SIZE        # 3,264 bytes
 ZLUT_CS_YCBCR_BT601_FULL = 1
 
 ZLUT_FLAG_PHOTO = 1 << 0
 ZLUT_FLAG_VIDEO = 1 << 1
 ZLUT_FLAG_VA_PREFIT = 1 << 2
+ZLUT_FLAG_MIPU_PREFIT = 1 << 3
+
+ZLUT_BASE_PROFILES: dict[str, int] = {
+    "any": 0,
+    "neutral": 1,
+    "flat": 2,
+    "standard": 3,
+    "custom_log": 4,
+}
+ZLUT_BASE_PROFILE_NAMES: dict[int, str] = {v: k for k, v in ZLUT_BASE_PROFILES.items()}
+
+MIPU_GRADE_VALID = 1 << 0
+MIPU_GRADE_MONO = 1 << 1
+_MIPU_GRADE_STRUCT = struct.Struct("<9hH195HH192hI")
+assert _MIPU_GRADE_STRUCT.size == ZLUT_MIPU_GRADE_SIZE
+_ZLUT_V4_HDR_STRUCT = struct.Struct("<4sHHBBHI32s8sIHH")
+assert _ZLUT_V4_HDR_STRUCT.size == ZLUT_HDR_SIZE_V4
 
 ZLUT_NAME_FIELD_LEN = 32
 ZLUT_NAME_MAX_CHARS = 31
@@ -63,7 +87,7 @@ class CubeLut:
 
 @dataclass(frozen=True)
 class ZlutFile:
-    """Parsed .ZLUT v3 binary container."""
+    """Parsed .ZLUT v3 (Video/DISP) or v4 (Photo 2A MIPU hardware grade pack) container."""
 
     version: int
     grid: int
@@ -76,6 +100,11 @@ class ZlutFile:
     reserved: int
     table: bytes
     va_bundle: bytes = b""
+    base_profile: int = 0
+    de00_mean: float = 0.0
+    de00_p95: float = 0.0
+    de00_skin: float = 0.0
+    grades: tuple[bytes, ...] = ()
 
 
 def clamp01(x: float) -> float:
@@ -403,15 +432,142 @@ def pack_zlut_v3(
     return header + table + va_bundle
 
 
+def pack_zlut_v4(
+    grades: tuple[bytes, ...] | list[bytes],
+    *,
+    name: str = "",
+    short_name: str | None = None,
+    base_profile: int | str = "any",
+    flags: int = ZLUT_FLAG_PHOTO | ZLUT_FLAG_MIPU_PREFIT,
+    de00_mean: float = 0.0,
+    de00_p95: float = 0.0,
+    de00_skin: float = 0.0,
+) -> bytes:
+    """Pack 4 pre-fitted 800B EXPEED 7 MIPU grades (25/50/75/100%) into .ZLUT v4 (3,264 B)."""
+    if len(grades) != ZLUT_V4_GRADE_COUNT:
+        raise ValueError(f"Expected {ZLUT_V4_GRADE_COUNT} MIPU grades, got {len(grades)}")
+    for idx, g in enumerate(grades):
+        if len(g) != ZLUT_MIPU_GRADE_SIZE:
+            raise ValueError(f"Grade #{idx} size {len(g)} != {ZLUT_MIPU_GRADE_SIZE}")
+    if isinstance(base_profile, str):
+        key = base_profile.lower()
+        if key not in ZLUT_BASE_PROFILES:
+            raise ValueError(f"Unknown base_profile: {base_profile!r}")
+        bp_id = ZLUT_BASE_PROFILES[key]
+    else:
+        bp_id = int(base_profile)
+        if bp_id not in ZLUT_BASE_PROFILE_NAMES:
+            raise ValueError(f"Invalid base_profile id: {bp_id}")
+
+    payload = b"".join(grades)
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+    clean_name = _sanitize_ascii_str(name, ZLUT_NAME_MAX_CHARS)
+    clean_short = (
+        _sanitize_ascii_str(short_name, ZLUT_SHORT_MAX_CHARS)
+        if short_name is not None
+        else derive_short_name(clean_name)
+    )
+    name_bytes = clean_name.encode("ascii").ljust(ZLUT_NAME_FIELD_LEN, b"\x00")
+    short_bytes = clean_short.encode("ascii").ljust(ZLUT_SHORT_FIELD_LEN, b"\x00")
+    de_m = max(0, min(65535, int(round(de00_mean * 100.0))))
+    de_p = max(0, min(65535, int(round(de00_p95 * 100.0))))
+    de_s = max(0, min(65535, int(round(de00_skin * 100.0))))
+    header = _ZLUT_V4_HDR_STRUCT.pack(
+        ZLUT_MAGIC,
+        ZLUT_VERSION_V4,
+        ZLUT_HDR_SIZE_V4,
+        ZLUT_V4_GRADE_COUNT,
+        bp_id,
+        de_m,
+        crc,
+        name_bytes,
+        short_bytes,
+        (flags | ZLUT_FLAG_PHOTO | ZLUT_FLAG_MIPU_PREFIT) & 0xFFFFFFFF,
+        de_p,
+        de_s,
+    )
+    assert len(header) == ZLUT_HDR_SIZE_V4
+    return header + payload
+
+
 def unpack_zlut(raw: bytes) -> ZlutFile:
-    """Parse and validate a .ZLUT v3 (15,251 B) binary container."""
-    if len(raw) != ZLUT_FILE_SIZE_V3:
-        raise ValueError(f"Invalid .ZLUT v3 size: {len(raw)} B (expected {ZLUT_FILE_SIZE_V3})")
-    magic, version, grid, cs, hdr_size, crc = struct.unpack_from("<4sHHHHI", raw, 0)
+    """Parse and validate a .ZLUT v3 (15,251 B) or .ZLUT v4 (3,264 B) binary container."""
+    if len(raw) < 8:
+        raise ValueError(f"Truncated .ZLUT file: {len(raw)} B")
+    magic, version = struct.unpack_from("<4sH", raw, 0)
     if magic != ZLUT_MAGIC:
         raise ValueError(f"Bad .ZLUT magic: {magic!r}")
+
+    if version == ZLUT_VERSION_V4:
+        if len(raw) != ZLUT_FILE_SIZE_V4:
+            raise ValueError(f"Invalid .ZLUT v4 size: {len(raw)} B (expected {ZLUT_FILE_SIZE_V4})")
+        (
+            _m,
+            ver,
+            hdr_size,
+            grade_count,
+            base_profile,
+            de_m,
+            crc,
+            name_raw,
+            short_raw,
+            flags,
+            de_p,
+            de_s,
+        ) = _ZLUT_V4_HDR_STRUCT.unpack_from(raw, 0)
+        if hdr_size != ZLUT_HDR_SIZE_V4 or grade_count != ZLUT_V4_GRADE_COUNT:
+            raise ValueError(f"Invalid v4 header: hdr_size={hdr_size} grade_count={grade_count}")
+        if (flags & (ZLUT_FLAG_PHOTO | ZLUT_FLAG_MIPU_PREFIT)) != (ZLUT_FLAG_PHOTO | ZLUT_FLAG_MIPU_PREFIT):
+            raise ValueError(f"Invalid v4 flags: {flags:#x}")
+        payload = raw[ZLUT_HDR_SIZE_V4:]
+        actual_crc = zlib.crc32(payload) & 0xFFFFFFFF
+        if actual_crc != crc:
+            raise ValueError(f".ZLUT v4 CRC32 mismatch: header={crc:#010x} actual={actual_crc:#010x}")
+        grades = tuple(
+            payload[i * ZLUT_MIPU_GRADE_SIZE : (i + 1) * ZLUT_MIPU_GRADE_SIZE]
+            for i in range(ZLUT_V4_GRADE_COUNT)
+        )
+        for idx, gb in enumerate(grades):
+            unp = _MIPU_GRADE_STRUCT.unpack(gb)
+            cmat = unp[0:9]
+            rgb65 = unp[10:205]
+            cpxs = unp[206:398]
+            gflags = unp[398]
+            if (gflags & MIPU_GRADE_VALID) == 0:
+                raise ValueError(f"v4 grade #{idx} missing VALID flag")
+            for r in range(3):
+                if sum(cmat[r * 3 : r * 3 + 3]) != 1024:
+                    raise ValueError(f"v4 grade #{idx} M1 row {r} sum != 1024")
+            if any(v > 4095 for v in rgb65):
+                raise ValueError(f"v4 grade #{idx} RGB65 out of 12-bit range")
+            if any(v < -1024 or v > 1024 for v in cpxs[:128]) or any(v < -512 or v > 512 for v in cpxs[128:]):
+                raise ValueError(f"v4 grade #{idx} CPXS out of range")
+        name = name_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        short_name = short_raw.split(b"\x00", 1)[0].decode("ascii", errors="replace")
+        return ZlutFile(
+            version=ver,
+            grid=0,
+            cs=0,
+            hdr_size=hdr_size,
+            crc32=crc,
+            name=name,
+            short_name=short_name,
+            flags=flags,
+            reserved=0,
+            table=payload,
+            va_bundle=b"",
+            base_profile=base_profile,
+            de00_mean=de_m / 100.0,
+            de00_p95=de_p / 100.0,
+            de00_skin=de_s / 100.0,
+            grades=grades,
+        )
+
     if version != ZLUT_VERSION_V3:
-        raise ValueError(f"Unsupported .ZLUT version: {version} (expected {ZLUT_VERSION_V3})")
+        raise ValueError(f"Unsupported .ZLUT version: {version} (expected 3 or 4)")
+    if len(raw) != ZLUT_FILE_SIZE_V3:
+        raise ValueError(f"Invalid .ZLUT v3 size: {len(raw)} B (expected {ZLUT_FILE_SIZE_V3})")
+    _magic, version, grid, cs, hdr_size, crc = struct.unpack_from("<4sHHHHI", raw, 0)
     if grid != GRID_SIZE:
         raise ValueError(f"Unsupported .ZLUT grid size: {grid} (expected {GRID_SIZE})")
     if cs != ZLUT_CS_YCBCR_BT601_FULL:
@@ -445,6 +601,505 @@ def unpack_zlut(raw: bytes) -> ZlutFile:
         reserved=reserved,
         table=table,
         va_bundle=va_bundle,
+    )
+
+
+# ---- Offline EXPEED 7 Photo MIPU 2A Float-RGB Fitter (.ZPLUT / .ZLUT v4) ----
+
+_MIPU_SKIN_ANCHORS: tuple[tuple[float, float, float], ...] = (
+    (0.45, 0.32, 0.26),  # dark skin
+    (0.76, 0.59, 0.51),  # light skin
+    (0.62, 0.45, 0.37),  # medium warm skin
+    (0.84, 0.69, 0.60),  # bright fair skin
+    (0.55, 0.39, 0.31),  # tan skin
+    (0.70, 0.52, 0.43),  # golden skin
+    (0.80, 0.63, 0.56),  # rosy skin
+    (0.36, 0.25, 0.20),  # deep skin
+)
+
+_MIPU_CC24_SRGB: tuple[tuple[float, float, float], ...] = (
+    (0.451, 0.322, 0.267), (0.761, 0.588, 0.510), (0.384, 0.478, 0.616), (0.341, 0.424, 0.263),
+    (0.522, 0.502, 0.694), (0.404, 0.741, 0.667), (0.839, 0.494, 0.173), (0.314, 0.357, 0.651),
+    (0.757, 0.353, 0.388), (0.369, 0.235, 0.424), (0.616, 0.737, 0.251), (0.878, 0.639, 0.180),
+    (0.220, 0.239, 0.588), (0.275, 0.580, 0.286), (0.686, 0.212, 0.235), (0.906, 0.780, 0.122),
+    (0.733, 0.337, 0.584), (0.031, 0.522, 0.631), (0.953, 0.953, 0.949), (0.784, 0.784, 0.784),
+    (0.627, 0.627, 0.627), (0.478, 0.478, 0.478), (0.333, 0.333, 0.333), (0.204, 0.204, 0.204),
+)
+
+_MIPU_COS32 = tuple(math.cos((s + 0.5) * 2.0 * math.pi / 32.0) for s in range(32))
+_MIPU_SIN32 = tuple(math.sin((s + 0.5) * 2.0 * math.pi / 32.0) for s in range(32))
+
+
+def _srgb_eotf(x: float) -> float:
+    x = clamp01(x)
+    return x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
+
+
+def _srgb_oetf(y: float) -> float:
+    y = clamp01(y)
+    return 12.92 * y if y <= 0.0031308 else 1.055 * (y ** (1.0 / 2.4)) - 0.055
+
+
+def _eval_rgb65_f(curve: list[int], x: float) -> float:
+    pos = clamp01(x) * 64.0
+    idx = int(pos)
+    if idx >= 64:
+        return curve[64] / 4095.0
+    f = pos - idx
+    return (curve[idx] + f * (curve[idx + 1] - curve[idx])) / 4095.0
+
+
+def _invert_rgb65_f(curve: list[int], y: float) -> float:
+    tgt = clamp01(y) * 4095.0
+    if tgt <= curve[0]:
+        return 0.0
+    if tgt >= curve[64]:
+        return 1.0
+    for i in range(64):
+        y0, y1 = float(curve[i]), float(curve[i + 1])
+        if y0 <= tgt <= y1:
+            span = y1 - y0
+            return (i + ((tgt - y0) / span if span > 0.5 else 0.0)) / 64.0
+    best = min(range(65), key=lambda k: abs(curve[k] - tgt))
+    return best / 64.0
+
+
+def _solve_3x3(a: list[list[float]], b: list[float]) -> list[float] | None:
+    m = [row[:] + [rhs] for row, rhs in zip(a, b)]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(m[r][col]))
+        if abs(m[piv][col]) < 1e-10:
+            return None
+        m[col], m[piv] = m[piv], m[col]
+        d = m[col][col]
+        for j in range(col, 4):
+            m[col][j] /= d
+        for r in range(3):
+            if r == col:
+                continue
+            fac = m[r][col]
+            for j in range(col, 4):
+                m[r][j] -= fac * m[col][j]
+    return [m[0][3], m[1][3], m[2][3]]
+
+
+def _rgb_to_ycbcr_f(r: float, g: float, b: float) -> tuple[float, float, float]:
+    r, g, b = clamp01(r), clamp01(g), clamp01(b)
+    y = (0.299 * r + 0.587 * g + 0.114 * b) * 255.0
+    cb = 128.0 + (-0.168736 * r - 0.331264 * g + 0.500000 * b) * 255.0
+    cr = 128.0 + (0.500000 * r - 0.418688 * g - 0.081312 * b) * 255.0
+    return (y, cb, cr)
+
+
+def _mipu_forward_rgb(
+    r: float,
+    g: float,
+    b: float,
+    cmat: list[int],
+    rgb65: list[list[int]],
+    cpxs: list[list[int]],
+) -> tuple[float, float, float]:
+    """Exact quantized EXPEED 7 MIPU hardware forward model: M1 -> OETF -> RGB65 -> YCbCr -> CPXS -> RGB."""
+    lr, lg, lb = _srgb_eotf(r), _srgb_eotf(g), _srgb_eotf(b)
+    mr = clamp01((cmat[0] * lr + cmat[1] * lg + cmat[2] * lb) / 1024.0)
+    mg = clamp01((cmat[3] * lr + cmat[4] * lg + cmat[5] * lb) / 1024.0)
+    mb = clamp01((cmat[6] * lr + cmat[7] * lg + cmat[8] * lb) / 1024.0)
+    gr = _eval_rgb65_f(rgb65[0], _srgb_oetf(mr))
+    gg = _eval_rgb65_f(rgb65[1], _srgb_oetf(mg))
+    gb = _eval_rgb65_f(rgb65[2], _srgb_oetf(mb))
+    y, cb, cr = _rgb_to_ycbcr_f(gr, gg, gb)
+    u, v = cb - 128.0, cr - 128.0
+    if u * u + v * v > 1e-6:
+        ang = math.atan2(v, u)
+        if ang < 0.0:
+            ang += 2.0 * math.pi
+        sec = int(ang * (32.0 / (2.0 * math.pi))) & 31
+        cb2 = 128.0 + (cpxs[0][sec] * u + cpxs[1][sec] * v) / 256.0
+        cr2 = 128.0 + (cpxs[2][sec] * u + cpxs[3][sec] * v) / 256.0
+        y2 = y + (cpxs[4][sec] * u + cpxs[5][sec] * v) / 256.0
+    else:
+        y2, cb2, cr2 = y, cb, cr
+    return ycbcr_to_rgb(max(0.0, min(255.0, y2)), max(0.0, min(255.0, cb2)), max(0.0, min(255.0, cr2)))
+
+
+def _fit_cpxs_6dof(
+    cmat: list[int],
+    rgb65: list[list[int]],
+    cpxs_samples: list[tuple[float, float, float, float, float, float, float]],
+) -> list[list[int]]:
+    """Fit full 6-DOF per-sector CPXS (a,b,c,d,e,f) in Q8 with similarity-regularized ridge + circular smoothing.
+
+    `cpxs_samples` holds pre-evaluated `(r, g, b, wt, yt, ut, vt)` tuples.
+    """
+    sum_r2 = [0.0] * 32
+    sum_dot = [0.0] * 32
+    sum_cross = [0.0] * 32
+    sum_dy_r = [0.0] * 32
+    # Full 2x2 normal equations per sector for (u, v) -> (ut, vt, dy)
+    s_uu = [0.0] * 32
+    s_uv = [0.0] * 32
+    s_vv = [0.0] * 32
+    s_uut = [0.0] * 32
+    s_vut = [0.0] * 32
+    s_uvt = [0.0] * 32
+    s_vvt = [0.0] * 32
+    s_udy = [0.0] * 32
+    s_vdy = [0.0] * 32
+
+    for r, g, b, wt, yt, ut, vt in cpxs_samples:
+        lr, lg, lb = _srgb_eotf(r), _srgb_eotf(g), _srgb_eotf(b)
+        mr = clamp01((cmat[0] * lr + cmat[1] * lg + cmat[2] * lb) / 1024.0)
+        mg = clamp01((cmat[3] * lr + cmat[4] * lg + cmat[5] * lb) / 1024.0)
+        mb = clamp01((cmat[6] * lr + cmat[7] * lg + cmat[8] * lb) / 1024.0)
+        gr = _eval_rgb65_f(rgb65[0], _srgb_oetf(mr))
+        gg = _eval_rgb65_f(rgb65[1], _srgb_oetf(mg))
+        gb = _eval_rgb65_f(rgb65[2], _srgb_oetf(mb))
+        yh, cbh, crh = _rgb_to_ycbcr_f(gr, gg, gb)
+        u, v = cbh - 128.0, crh - 128.0
+        r2 = u * u + v * v
+        if r2 < 36.0:
+            continue
+        ang = math.atan2(v, u)
+        if ang < 0.0:
+            ang += 2.0 * math.pi
+        fsec = ang * (32.0 / (2.0 * math.pi)) - 0.5
+        s0 = int(math.floor(fsec)) & 31
+        s1 = (s0 + 1) & 31
+        frac = fsec - math.floor(fsec)
+        dot = u * ut + v * vt
+        cross = u * vt - v * ut
+        dy = yt - yh
+        rad = math.sqrt(r2)
+        for sec, sw in ((s0, wt * (1.0 - frac)), (s1, wt * frac)):
+            sum_r2[sec] += sw * r2
+            sum_dot[sec] += sw * dot
+            sum_cross[sec] += sw * cross
+            sum_dy_r[sec] += sw * dy * rad
+            s_uu[sec] += sw * u * u
+            s_uv[sec] += sw * u * v
+            s_vv[sec] += sw * v * v
+            s_uut[sec] += sw * u * ut
+            s_vut[sec] += sw * v * ut
+            s_uvt[sec] += sw * u * vt
+            s_vvt[sec] += sw * v * vt
+            s_udy[sec] += sw * u * dy
+            s_vdy[sec] += sw * v * dy
+
+    # 1. Compute smooth 2D similarity prior (p, q, ky) per sector
+    p_arr = [1.0] * 32
+    q_arr = [0.0] * 32
+    ky_arr = [0.0] * 32
+    reg_sim = 120.0
+    for sec in range(32):
+        denom = sum_r2[sec] + reg_sim
+        p_arr[sec] = max(-2.5, min(2.5, (sum_dot[sec] + reg_sim) / denom))
+        q_arr[sec] = max(-2.5, min(2.5, sum_cross[sec] / denom))
+        ky_arr[sec] = max(-1.5, min(1.5, sum_dy_r[sec] / (sum_r2[sec] + 400.0)))
+
+    # 2. Solve full 6-DOF affine (a,b,c,d,e,f) regularized toward the similarity prior
+    a_arr = [1.0] * 32
+    b_arr = [0.0] * 32
+    c_arr = [0.0] * 32
+    d_arr = [1.0] * 32
+    e_arr = [0.0] * 32
+    f_arr = [0.0] * 32
+    reg_aff = 600.0
+    reg_y = 900.0
+    for sec in range(32):
+        p0, q0 = p_arr[sec], q_arr[sec]
+        e0 = ky_arr[sec] * _MIPU_COS32[sec]
+        f0 = ky_arr[sec] * _MIPU_SIN32[sec]
+        m00 = s_uu[sec] + reg_aff
+        m01 = s_uv[sec]
+        m11 = s_vv[sec] + reg_aff
+        det = m00 * m11 - m01 * m01
+        if det > 1e-6:
+            inv = 1.0 / det
+            rhs_u0 = s_uut[sec] + reg_aff * p0
+            rhs_u1 = s_vut[sec] + reg_aff * (-q0)
+            a_arr[sec] = max(-3.5, min(3.5, (m11 * rhs_u0 - m01 * rhs_u1) * inv))
+            b_arr[sec] = max(-3.5, min(3.5, (-m01 * rhs_u0 + m00 * rhs_u1) * inv))
+            rhs_v0 = s_uvt[sec] + reg_aff * q0
+            rhs_v1 = s_vvt[sec] + reg_aff * p0
+            c_arr[sec] = max(-3.5, min(3.5, (m11 * rhs_v0 - m01 * rhs_v1) * inv))
+            d_arr[sec] = max(-3.5, min(3.5, (-m01 * rhs_v0 + m00 * rhs_v1) * inv))
+        else:
+            a_arr[sec], b_arr[sec], c_arr[sec], d_arr[sec] = p0, -q0, q0, p0
+
+        my00 = s_uu[sec] + reg_y
+        my11 = s_vv[sec] + reg_y
+        dety = my00 * my11 - m01 * m01
+        if dety > 1e-6:
+            invy = 1.0 / dety
+            ry0 = s_udy[sec] + reg_y * e0
+            ry1 = s_vdy[sec] + reg_y * f0
+            e_arr[sec] = max(-1.8, min(1.8, (my11 * ry0 - m01 * ry1) * invy))
+            f_arr[sec] = max(-1.8, min(1.8, (-m01 * ry0 + my00 * ry1) * invy))
+        else:
+            e_arr[sec], f_arr[sec] = e0, f0
+
+    # 3. Single pass circular (1, 4, 1)/6 smoothing for smooth sector boundaries without washing out hue precision
+    def _smooth(arr: list[float]) -> list[float]:
+        return [(arr[(i - 1) & 31] + 4.0 * arr[i] + arr[(i + 1) & 31]) / 6.0 for i in range(32)]
+
+    a_arr, b_arr = _smooth(a_arr), _smooth(b_arr)
+    c_arr, d_arr = _smooth(c_arr), _smooth(d_arr)
+    e_arr, f_arr = _smooth(e_arr), _smooth(f_arr)
+
+    return [
+        [max(-1024, min(1024, int(round(v * 256.0)))) for v in a_arr],
+        [max(-1024, min(1024, int(round(v * 256.0)))) for v in b_arr],
+        [max(-1024, min(1024, int(round(v * 256.0)))) for v in c_arr],
+        [max(-1024, min(1024, int(round(v * 256.0)))) for v in d_arr],
+        [max(-512, min(512, int(round(v * 256.0)))) for v in e_arr],
+        [max(-512, min(512, int(round(v * 256.0)))) for v in f_arr],
+    ]
+
+
+def _precomp_rgb65_neutral(
+    cmat: list[int],
+    rgb65: list[list[int]],
+    cpxs: list[list[int]],
+    neutral_targets: list[tuple[float, float, float]],
+) -> None:
+    """Damped neutral-axis RGB65 pre-compensation to eliminate CPXS split-tone drift."""
+    for _ in range(6):
+        for k in range(65):
+            t = k / 64.0
+            hr, hg, hb = _mipu_forward_rgb(t, t, t, cmat, rgb65, cpxs)
+            tr, tg, tb = neutral_targets[k]
+            rgb65[0][k] = max(0, min(4095, int(round(rgb65[0][k] + 0.65 * (tr - hr) * 4095.0))))
+            rgb65[1][k] = max(0, min(4095, int(round(rgb65[1][k] + 0.65 * (tg - hg) * 4095.0))))
+            rgb65[2][k] = max(0, min(4095, int(round(rgb65[2][k] + 0.65 * (tb - hb) * 4095.0))))
+
+
+def fit_rgb_fn_to_mipu_grade(
+    rgb_fn: Callable[[float, float, float], tuple[float, float, float]],
+    *,
+    strength: float = 1.0,
+) -> tuple[bytes, float, float, float]:
+    """Directly fit a floating-point RGB->RGB LUT into an 800 B EXPEED 7 MIPU 2A grade.
+
+    Uses full 6-DOF per-sector CPXS + direct perceptual CIEDE2000 M1 coordinate refinement.
+    Returns `(grade_bytes, mean_de00, p95_de00, skin_de00)` validated on an independent held-out set.
+    """
+    s_mix = clamp01(strength)
+
+    def target_fn(r: float, g: float, b: float) -> tuple[float, float, float]:
+        tr, tg, tb = rgb_fn(r, g, b)
+        if s_mix >= 0.9999:
+            return (clamp01(tr), clamp01(tg), clamp01(tb))
+        return (
+            clamp01(r + s_mix * (tr - r)),
+            clamp01(g + s_mix * (tg - g)),
+            clamp01(b + s_mix * (tb - b)),
+        )
+
+    # 1. Neutral 65-point RGB65 curves & monochrome detection
+    neutral_targets = [target_fn(k / 64.0, k / 64.0, k / 64.0) for k in range(65)]
+    rgb65: list[list[int]] = [[0] * 65 for _ in range(3)]
+    for k, (nr, ng, nb) in enumerate(neutral_targets):
+        rgb65[0][k] = max(0, min(4095, int(round(nr * 4095.0))))
+        rgb65[1][k] = max(0, min(4095, int(round(ng * 4095.0))))
+        rgb65[2][k] = max(0, min(4095, int(round(nb * 4095.0))))
+
+    avg_curve = [max(0, min(4095, int(round((rgb65[0][k] + rgb65[1][k] + rgb65[2][k]) / 3.0)))) for k in range(65)]
+    sat_probes = (
+        (0.85, 0.15, 0.15), (0.15, 0.85, 0.15), (0.15, 0.15, 0.85),
+        (0.85, 0.85, 0.15), (0.15, 0.85, 0.85), (0.85, 0.15, 0.85),
+    )
+    max_chroma = 0.0
+    for pr, pg, pb in sat_probes:
+        or_, og, ob = target_fn(pr, pg, pb)
+        oy, ocb, ocr = _rgb_to_ycbcr_f(or_, og, ob)
+        nt = clamp01(oy / 255.0)
+        n_r, n_g, n_b = _eval_rgb65_f(rgb65[0], nt), _eval_rgb65_f(rgb65[1], nt), _eval_rgb65_f(rgb65[2], nt)
+        _, ncb, ncr = _rgb_to_ycbcr_f(n_r, n_g, n_b)
+        max_chroma = max(max_chroma, abs(ocb - ncb), abs(ocr - ncr))
+    is_mono = max_chroma <= 5.0
+
+    # 2. Initial linear 3x3 M1 (Q10, exact row-sum = 1024)
+    cmat = [1024, 0, 0, 0, 1024, 0, 0, 0, 1024]
+    if is_mono:
+        cmat = [306, 601, 117, 306, 601, 117, 306, 601, 117]
+    else:
+        ata = [[0.0, 0.0, 0.0] for _ in range(3)]
+        atb = [[0.0, 0.0, 0.0] for _ in range(3)]
+        m1_samples: list[tuple[float, float, float, float]] = []
+        for ir in range(7):
+            for ig in range(7):
+                for ib in range(7):
+                    m1_samples.append((ir / 6.0, ig / 6.0, ib / 6.0, 1.0))
+        for sr, sg, sb in _MIPU_SKIN_ANCHORS:
+            m1_samples.append((sr, sg, sb, 2.5))
+        for r, g, b, w in m1_samples:
+            tr, tg, tb = target_fn(r, g, b)
+            ty = 0.299 * tr + 0.587 * tg + 0.114 * tb
+            if ty <= 0.03 or ty >= 0.97:
+                continue
+            nt = _invert_rgb65_f(avg_curve, ty)
+            nr, ng, nb = _eval_rgb65_f(rgb65[0], nt), _eval_rgb65_f(rgb65[1], nt), _eval_rgb65_f(rgb65[2], nt)
+            na = (nr + ng + nb) / 3.0
+            dr, dg, db = clamp01(tr - (nr - na)), clamp01(tg - (ng - na)), clamp01(tb - (nb - na))
+            xr = [_srgb_eotf(r), _srgb_eotf(g), _srgb_eotf(b)]
+            yr = [
+                _srgb_eotf(_invert_rgb65_f(avg_curve, dr)),
+                _srgb_eotf(_invert_rgb65_f(avg_curve, dg)),
+                _srgb_eotf(_invert_rgb65_f(avg_curve, db)),
+            ]
+            for i in range(3):
+                for j in range(3):
+                    ata[i][j] += w * xr[i] * xr[j]
+                    atb[i][j] += w * xr[i] * yr[j]
+        reg = 0.20
+        for i in range(3):
+            ata[i][i] += reg
+            atb[i][i] += reg
+        for row in range(3):
+            sol = _solve_3x3(ata, [atb[0][row], atb[1][row], atb[2][row]])
+            if sol is None:
+                continue
+            q = [max(-4096, min(4096, int(round(v * 1024.0)))) for v in sol]
+            diff = 1024 - sum(q)
+            q[row] = max(-4096, min(4096, q[row] + diff))
+            cmat[row * 3 : row * 3 + 3] = q
+
+    # 3. Full 6-DOF 32-sector CPXS HSL + perceptual CIEDE2000 M1 refinement
+    cpxs = [
+        [256] * 32, [0] * 32,
+        [0] * 32, [256] * 32,
+        [0] * 32, [0] * 32,
+    ]
+    if not is_mono:
+        cpxs_samples: list[tuple[float, float, float, float, float, float, float]] = []
+        for ir in range(9):
+            for ig in range(9):
+                for ib in range(9):
+                    r, g, b = ir / 8.0, ig / 8.0, ib / 8.0
+                    yt, cbt, crt = _rgb_to_ycbcr_f(*target_fn(r, g, b))
+                    cpxs_samples.append((r, g, b, 1.0, yt, cbt - 128.0, crt - 128.0))
+        for sr, sg, sb in _MIPU_SKIN_ANCHORS:
+            yt, cbt, crt = _rgb_to_ycbcr_f(*target_fn(sr, sg, sb))
+            cpxs_samples.append((sr, sg, sb, 3.5, yt, cbt - 128.0, crt - 128.0))
+
+        cpxs = _fit_cpxs_6dof(cmat, rgb65, cpxs_samples)
+
+        # Compact perceptual evaluation set (4^3 cube + 8 skin anchors) for direct M1 CIEDE2000 refinement
+        opt_pts: list[tuple[float, float, float, tuple[float, float, float], float]] = []
+        for ir in range(4):
+            for ig in range(4):
+                for ib in range(4):
+                    r, g, b = (ir + 0.5) / 4.0, (ig + 0.5) / 4.0, (ib + 0.5) / 4.0
+                    opt_pts.append((r, g, b, _srgb_to_lab(target_fn(r, g, b)), 1.0))
+        for sr, sg, sb in _MIPU_SKIN_ANCHORS:
+            opt_pts.append((sr, sg, sb, _srgb_to_lab(target_fn(sr, sg, sb)), 2.5))
+
+        def _eval_obj(cm: list[int], cx: list[list[int]]) -> float:
+            tot = 0.0
+            for r, g, b, lab_ref, w in opt_pts:
+                got = _mipu_forward_rgb(r, g, b, cm, rgb65, cx)
+                tot += w * _ciede2000(lab_ref, _srgb_to_lab(got))
+            return tot
+
+        best_loss = _eval_obj(cmat, cpxs)
+        # Coordinate descent on the 6 off-diagonal M1 entries (keeping exact row-sum = 1024)
+        off_pairs = ((0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1))
+        for step in (48, 24, 12, 6):
+            improved = False
+            for row, col in off_pairs:
+                diag_idx = row * 3 + row
+                off_idx = row * 3 + col
+                for delta in (step, -step):
+                    cand_off = cmat[off_idx] + delta
+                    cand_diag = cmat[diag_idx] - delta
+                    if abs(cand_off) > 2048 or abs(cand_diag) > 3072:
+                        continue
+                    old_o, old_d = cmat[off_idx], cmat[diag_idx]
+                    cmat[off_idx], cmat[diag_idx] = cand_off, cand_diag
+                    loss = _eval_obj(cmat, cpxs)
+                    if loss + 1e-4 < best_loss:
+                        best_loss = loss
+                        improved = True
+                        break
+                    cmat[off_idx], cmat[diag_idx] = old_o, old_d
+            if improved:
+                # Re-fit 6-DOF CPXS to the improved M1
+                cpxs = _fit_cpxs_6dof(cmat, rgb65, cpxs_samples)
+                best_loss = _eval_obj(cmat, cpxs)
+
+        # Final damped neutral-axis RGB65 pre-compensation
+        _precomp_rgb65_neutral(cmat, rgb65, cpxs, neutral_targets)
+
+    gflags = MIPU_GRADE_VALID | (MIPU_GRADE_MONO if is_mono else 0)
+    flat_rgb65 = rgb65[0] + rgb65[1] + rgb65[2]
+    flat_cpxs = [v for row in cpxs for v in row]
+    grade_bytes = _MIPU_GRADE_STRUCT.pack(*cmat, 0, *flat_rgb65, 0, *flat_cpxs, gflags)
+
+    # 5. Held-out CIEDE2000 validation (off-grid 6^3 + 24 ColorChecker patches)
+    val_errs: list[float] = []
+    for ir in range(6):
+        for ig in range(6):
+            for ib in range(6):
+                r, g, b = (ir + 0.5) / 6.0, (ig + 0.5) / 6.0, (ib + 0.5) / 6.0
+                ref = target_fn(r, g, b)
+                got = _mipu_forward_rgb(r, g, b, cmat, rgb65, cpxs)
+                val_errs.append(_ciede2000(_srgb_to_lab(ref), _srgb_to_lab(got)))
+    for pr, pg, pb in _MIPU_CC24_SRGB:
+        ref = target_fn(pr, pg, pb)
+        got = _mipu_forward_rgb(pr, pg, pb, cmat, rgb65, cpxs)
+        val_errs.append(_ciede2000(_srgb_to_lab(ref), _srgb_to_lab(got)))
+    skin_errs: list[float] = []
+    for sr, sg, sb in _MIPU_SKIN_ANCHORS:
+        ref = target_fn(sr, sg, sb)
+        got = _mipu_forward_rgb(sr, sg, sb, cmat, rgb65, cpxs)
+        skin_errs.append(_ciede2000(_srgb_to_lab(ref), _srgb_to_lab(got)))
+
+    val_errs.sort()
+    mean_de00 = sum(val_errs) / len(val_errs)
+    p95_de00 = val_errs[int(round(0.95 * (len(val_errs) - 1)))]
+    skin_de00 = sum(skin_errs) / len(skin_errs)
+    return grade_bytes, mean_de00, p95_de00, skin_de00
+
+
+def fit_rgb_fn_to_zlut_v4(
+    rgb_fn: Callable[[float, float, float], tuple[float, float, float]],
+    *,
+    name: str = "",
+    short_name: str | None = None,
+    base_profile: int | str = "any",
+) -> tuple[bytes, float, float, float]:
+    """Fit all 4 strength tiers (25/50/75/100%) and pack a .ZPLUT (.ZLUT v4) container."""
+    grades: list[bytes] = []
+    mean_100 = p95_100 = skin_100 = 0.0
+    for s in ZLUT_V4_STRENGTHS:
+        gb, m_de, p_de, s_de = fit_rgb_fn_to_mipu_grade(rgb_fn, strength=s)
+        grades.append(gb)
+        mean_100, p95_100, skin_100 = m_de, p_de, s_de
+    blob = pack_zlut_v4(
+        grades,
+        name=name,
+        short_name=short_name,
+        base_profile=base_profile,
+        de00_mean=mean_100,
+        de00_p95=p95_100,
+        de00_skin=skin_100,
+    )
+    return blob, mean_100, p95_100, skin_100
+
+
+def fit_cube_to_zlut_v4(
+    cube: CubeLut,
+    *,
+    name: str | None = None,
+    short_name: str | None = None,
+    base_profile: int | str = "any",
+) -> tuple[bytes, float, float, float]:
+    """Fit a parsed Adobe .cube directly in floating-point RGB into a .ZPLUT (.ZLUT v4) pack."""
+    return fit_rgb_fn_to_zlut_v4(
+        lambda r, g, b: eval_cube_rgb(cube, r, g, b),
+        name=name if name is not None else cube.title,
+        short_name=short_name,
+        base_profile=base_profile,
     )
 
 
@@ -1254,36 +1909,54 @@ TEST_PACK_VIDEO_PRESETS: tuple[
 
 
 def generate_test_pack(out_dir: Path) -> list[dict[str, object]]:
-    """Generate 8 Photo + 7 Video distinct .ZLUT v3 files under <out_dir>/Z52/LUTS/{PHOTO,VIDEO}/."""
+    """Generate 8 Photo (.ZPLUT v4) + 7 Video (.ZLUT v3) distinct files under <out_dir>/Z52/LUTS/{PHOTO,VIDEO}/."""
     root = Path(out_dir)
     results: list[dict[str, object]] = []
 
-    for kind, flag, presets in (
-        ("photo", ZLUT_FLAG_PHOTO, TEST_PACK_PHOTO_PRESETS),
-        ("video", ZLUT_FLAG_VIDEO, TEST_PACK_VIDEO_PRESETS),
-    ):
-        subdir = "PHOTO" if kind == "photo" else "VIDEO"
-        for slot, title, short_name, fn in presets:
-            rel_path = f"Z52/LUTS/{subdir}/LUT{slot:02d}.ZLUT"
-            dst = root / rel_path
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            table = bake_rgb_fn_to_ycbcr17(fn)
-            crc = zlib.crc32(table) & 0xFFFFFFFF
-            va_bundle, _, _ = fit_rgb_fn_to_va_bundle(fn, crc, input_log="sdr")
-            blob = pack_zlut_v3(table, va_bundle, name=title, short_name=short_name, flags=flag | ZLUT_FLAG_VA_PREFIT)
-            dst.write_bytes(blob)
-            results.append(
-                {
-                    "kind": kind,
-                    "slot": slot,
-                    "rel_path": rel_path,
-                    "path": str(dst),
-                    "name": title,
-                    "short_name": short_name,
-                    "size": len(blob),
-                    "crc32": f"{crc:#010x}",
-                }
-            )
+    for slot, title, short_name, fn in TEST_PACK_PHOTO_PRESETS:
+        rel_path = f"Z52/LUTS/PHOTO/LUT{slot:02d}.ZPLUT"
+        dst = root / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        blob, mean_de, _, _ = fit_rgb_fn_to_zlut_v4(fn, name=title, short_name=short_name, base_profile="neutral")
+        crc = zlib.crc32(blob[ZLUT_HDR_SIZE_V4:]) & 0xFFFFFFFF
+        dst.write_bytes(blob)
+        results.append(
+            {
+                "kind": "photo",
+                "version": ZLUT_VERSION_V4,
+                "slot": slot,
+                "rel_path": rel_path,
+                "path": str(dst),
+                "name": title,
+                "short_name": short_name,
+                "size": len(blob),
+                "crc32": f"{crc:#010x}",
+                "de00_mean": round(mean_de, 2),
+            }
+        )
+
+    for slot, title, short_name, fn in TEST_PACK_VIDEO_PRESETS:
+        rel_path = f"Z52/LUTS/VIDEO/LUT{slot:02d}.ZLUT"
+        dst = root / rel_path
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        table = bake_rgb_fn_to_ycbcr17(fn)
+        crc = zlib.crc32(table) & 0xFFFFFFFF
+        va_bundle, _, _ = fit_rgb_fn_to_va_bundle(fn, crc, input_log="sdr")
+        blob = pack_zlut_v3(table, va_bundle, name=title, short_name=short_name, flags=ZLUT_FLAG_VIDEO | ZLUT_FLAG_VA_PREFIT)
+        dst.write_bytes(blob)
+        results.append(
+            {
+                "kind": "video",
+                "version": ZLUT_VERSION_V3,
+                "slot": slot,
+                "rel_path": rel_path,
+                "path": str(dst),
+                "name": title,
+                "short_name": short_name,
+                "size": len(blob),
+                "crc32": f"{crc:#010x}",
+            }
+        )
     return results
 
 
@@ -1296,8 +1969,11 @@ def _format_c_array_rows(data: bytes, indent: str = "        ", cols: int = 18) 
 
 
 def emit_builtin_header(out_path: Path) -> None:
-    """Generate features/photo/photo_lut/photo_lut_tables.h with the 3 built-in 17^3 LUTs."""
-    tables = [bake_rgb_fn_to_ycbcr17(fn) for _, fn in BUILTIN_PRESETS]
+    """Generate features/photo/photo_lut/photo_lut_tables.h with 3 pre-fitted .ZPLUT (.ZLUT v4) packs."""
+    packs = [
+        fit_rgb_fn_to_zlut_v4(fn, name=name, base_profile="neutral")[0]
+        for name, fn in BUILTIN_PRESETS
+    ]
     lines: list[str] = [
         "/* Auto-generated by tools/cube2zlut.py --gen-builtin. Do not edit by hand. */",
         "#ifndef Z52_PHOTO_LUT_TABLES_H",
@@ -1305,17 +1981,17 @@ def emit_builtin_header(out_path: Path) -> None:
         "",
         "#include <stdint.h>",
         "",
-        f"#define Z52_PHOTO_LUT_GRID_SIZE  {GRID_SIZE}u",
-        f"#define Z52_PHOTO_LUT_TABLE_SIZE {TABLE_BYTES}u",
-        f"#define Z52_PHOTO_LUT_COUNT      {len(BUILTIN_PRESETS)}u",
+        f"#define Z52_PHOTO_LUT_V4_PACK_SIZE {ZLUT_FILE_SIZE_V4}u",
+        f"#define Z52_PHOTO_LUT_COUNT        {len(BUILTIN_PRESETS)}u",
         "",
-        "/* 17^3 YCbCr->YCbCr lookup tables (index 0=Cine Teal, 1=Kodak Warm, 2=B&W High) */",
-        f"static const uint8_t k_z52_photo_luts[{len(BUILTIN_PRESETS)}][{TABLE_BYTES}] = {{",
+        "/* Host pre-fitted .ZPLUT (.ZLUT v4) packs: 64B header + 4x800B MIPU grades (25/50/75/100%).",
+        " * Index 0=Cine Teal, 1=Kodak Warm, 2=B&W High. */",
+        f"static const uint8_t k_z52_photo_v4_packs[{len(BUILTIN_PRESETS)}][{ZLUT_FILE_SIZE_V4}] = {{",
     ]
-    for idx, ((name, _), tbl) in enumerate(zip(BUILTIN_PRESETS, tables)):
+    for idx, ((name, _), pack) in enumerate(zip(BUILTIN_PRESETS, packs)):
         lines.append(f"    /* [{idx}] Mode {idx + 1}: {name} */")
         lines.append("    {")
-        lines.extend(_format_c_array_rows(tbl))
+        lines.extend(_format_c_array_rows(pack))
         lines.append("    },")
     lines.append("};")
     lines.append("")
@@ -1339,8 +2015,10 @@ def emit_single_c_header(table: bytes, out_path: Path, symbol: str = "k_z52_cust
 
 
 def _resolve_slot_output_path(output: Path | None, slot: int, kind: str) -> Path:
-    subdir = "VIDEO" if kind == "video" else "PHOTO"
-    rel = Path("Z52") / "LUTS" / subdir / f"LUT{slot:02d}.ZLUT"
+    if kind == "video":
+        rel = Path("Z52") / "LUTS" / "VIDEO" / f"LUT{slot:02d}.ZLUT"
+    else:
+        rel = Path("Z52") / "LUTS" / "PHOTO" / f"LUT{slot:02d}.ZPLUT"
     if output is None:
         return rel
     if output.is_dir() or output.suffix == "":
@@ -1392,7 +2070,13 @@ def main(argv: list[str] | None = None) -> int:
         "--kind",
         choices=("photo", "video"),
         default=None,
-        help="Target LUT kind (sets flags bit0=photo / bit1=video and directory for --slot)",
+        help="Target LUT kind: photo -> .ZPLUT (v4 2A MIPU pack), video -> .ZLUT (v3 DISP VA pack)",
+    )
+    parser.add_argument(
+        "--base-profile",
+        choices=tuple(ZLUT_BASE_PROFILES.keys()),
+        default="neutral",
+        help="Target Picture Control base profile stored in .ZPLUT v4 header (default: neutral)",
     )
     parser.add_argument("--symbol", default="k_z52_custom_lut", help="C array symbol name when writing .h")
     parser.add_argument(
@@ -1418,6 +2102,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.inspect is not None:
         zf = unpack_zlut(args.inspect.read_bytes())
+        if zf.version == ZLUT_VERSION_V4:
+            bp = ZLUT_BASE_PROFILE_NAMES.get(zf.base_profile, str(zf.base_profile))
+            print(
+                f"{args.inspect}: v4 (.ZPLUT) grades={len(zf.grades)} base={bp} "
+                f"crc32={zf.crc32:#010x} flags={zf.flags:#x} name={zf.name!r} short={zf.short_name!r} "
+                f"dE00_mean={zf.de00_mean:.2f} dE00_p95={zf.de00_p95:.2f} dE00_skin={zf.de00_skin:.2f}"
+            )
+            return 0
         extra = ""
         if zf.version == ZLUT_VERSION_V3 and len(zf.va_bundle) == ZLUT_VA_BUNDLE_SIZE:
             _, _, prof, de_q8 = struct.unpack_from("<IIII", zf.va_bundle, 0)
@@ -1431,7 +2123,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.gen_builtin:
         target = args.output or DEFAULT_BUILTIN_HEADER
         emit_builtin_header(target)
-        print(f"Generated {target} ({len(BUILTIN_PRESETS)} x {TABLE_BYTES} B)")
+        print(f"Generated {target} ({len(BUILTIN_PRESETS)} x {ZLUT_FILE_SIZE_V4} B .ZPLUT v4 packs)")
         return 0
 
     if args.gen_test_pack is not None:
@@ -1459,22 +2151,35 @@ def main(argv: list[str] | None = None) -> int:
         out_path = args.output
         effective_kind = kind
 
+    if out_path.suffix.lower() in (".zplut", ".zpl"):
+        effective_kind = effective_kind or "photo"
+
     cube = parse_cube_file(args.input)
-    table = cube_to_ycbcr17(cube)
     title = args.title if args.title is not None else cube.title
     short_name = args.short_name if args.short_name is not None else derive_short_name(title)
 
-    if effective_kind == "photo":
-        flags = ZLUT_FLAG_PHOTO
-    elif effective_kind == "video":
-        flags = ZLUT_FLAG_VIDEO
-    else:
-        flags = ZLUT_FLAG_PHOTO | ZLUT_FLAG_VIDEO
-
     if out_path.suffix.lower() == ".h":
+        table = cube_to_ycbcr17(cube)
         emit_single_c_header(table, out_path, symbol=args.symbol, title=title)
         print(f"Converted {args.input} ({cube.size}^3 '{title}') -> {out_path} ({len(table)} B C header)")
+    elif effective_kind == "photo":
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        blob, mean_de, p95_de, skin_de = fit_cube_to_zlut_v4(
+            cube,
+            name=title,
+            short_name=short_name,
+            base_profile=args.base_profile,
+        )
+        out_path.write_bytes(blob)
+        print(
+            f"Converted {args.input} ({cube.size}^3 '{cube.title}') -> {out_path} "
+            f"({len(blob)} B, v4 .ZPLUT name={_sanitize_ascii_str(title, ZLUT_NAME_MAX_CHARS)!r} "
+            f"short={_sanitize_ascii_str(short_name, ZLUT_SHORT_MAX_CHARS)!r} "
+            f"base={args.base_profile} dE00_mean={mean_de:.2f} p95={p95_de:.2f} skin={skin_de:.2f})"
+        )
     else:
+        table = cube_to_ycbcr17(cube)
+        flags = ZLUT_FLAG_VIDEO if effective_kind == "video" else (ZLUT_FLAG_PHOTO | ZLUT_FLAG_VIDEO)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         table_crc = zlib.crc32(table) & 0xFFFFFFFF
         va_bundle, best_prof, mean_de00 = fit_cube_to_va_bundle(cube, table_crc, input_log=args.input_log)

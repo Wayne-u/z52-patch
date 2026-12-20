@@ -47,13 +47,25 @@
 #define Z52_ZLUT_VA_BUNDLE_SIZE   448u         /* sizeof(z52_va_bundle_t), placed at slot +0x3C00 */
 #define Z52_ZLUT_VA_BUNDLE_MAGIC  0x56414654u  /* "VAFT" */
 #define Z52_ZLUT_V3_HDR_SIZE      64u
-#define Z52_ZLUT_V3_FILE_SIZE     15251u       /* 64 + 14739 + 448 */
+#define Z52_ZLUT_V3_FILE_SIZE     15251u       /* 64 + 14739 + 448 (Video .ZLUT v3) */
+#define Z52_ZLUT_V4_HDR_SIZE      64u
+#define Z52_ZLUT_V4_GRADE_SIZE    800u         /* sizeof(z52_mipu_grade_t) */
+#define Z52_ZLUT_V4_GRADE_COUNT   4u           /* 25%, 50%, 75%, 100% */
+#define Z52_ZLUT_V4_PAYLOAD_SIZE  (Z52_ZLUT_V4_GRADE_SIZE * Z52_ZLUT_V4_GRADE_COUNT) /* 3,200 B */
+#define Z52_ZLUT_V4_FILE_SIZE     (Z52_ZLUT_V4_HDR_SIZE + Z52_ZLUT_V4_PAYLOAD_SIZE)  /* 3,264 B (Photo .ZPLUT v4) */
 #define Z52_ZLUT_NAME_MAX         32u
 #define Z52_ZLUT_SHORT_MAX        8u
 
 #define Z52_ZLUT_FLAG_PHOTO       (1u << 0)
 #define Z52_ZLUT_FLAG_VIDEO       (1u << 1)
 #define Z52_ZLUT_FLAG_VA_PREFIT   (1u << 2)    /* v3: includes 448B host pre-fitted DISP VA bundle */
+#define Z52_ZLUT_FLAG_MIPU_PREFIT (1u << 3)    /* v4: includes 4x800B host pre-fitted MIPU 2A grades */
+
+#define Z52_ZLUT_BASE_ANY         0u
+#define Z52_ZLUT_BASE_NEUTRAL     1u
+#define Z52_ZLUT_BASE_FLAT        2u
+#define Z52_ZLUT_BASE_STANDARD    3u
+#define Z52_ZLUT_BASE_CUSTOM_LOG  4u
 
 /* ---- LUT Kind, Source & Status Codes ---- */
 #define Z52_LUT_KIND_PHOTO        0u
@@ -232,7 +244,7 @@ static inline void z52_lut_trilinear_17(
 /* Compute IEEE 802.3 CRC32 over `len` bytes. */
 uint32_t z52_lut_crc32(const uint8_t *buf, uint32_t len);
 
-/* Validate an in-memory .ZLUT v3 (15,251 B) buffer and verify CRC32 and VA bundle bounds.
+/* Validate an in-memory .ZLUT v3 (15,251 B, Video) buffer and verify CRC32 and VA bundle bounds.
  * On Z52_LUT_OK, sets `*out_table` to the 14,739B payload inside `raw` and fills `*out_meta`. */
 int32_t  z52_lut_parse_zlut(
     const uint8_t  *raw,
@@ -240,8 +252,16 @@ int32_t  z52_lut_parse_zlut(
     const uint8_t **out_table,
     z52_lut_meta_t *out_meta);
 
-/* Probe QSD2 -> QSD1 -> A:\ -> B:\ (with FAT32 .ZLT / ~1.ZLU / .ZLU fallbacks) for
- * Photo slot 1..8 or Video slot 2..8, verify in scratch, and commit to the fixed DRAM pool.
+/* Validate an in-memory .ZPLUT (.ZLUT v4, 3,264 B, Photo 2A) buffer, CRC32, and all 4 MIPU grades.
+ * On Z52_LUT_OK, sets `*out_grades` to the 3,200B payload (4 x 800B z52_mipu_grade_t) and fills `*out_meta`. */
+int32_t  z52_lut_parse_zlut_v4(
+    const uint8_t  *raw,
+    uint32_t        raw_len,
+    const uint8_t **out_grades,
+    z52_lut_meta_t *out_meta);
+
+/* Probe QSD2 -> QSD1 -> A:\ -> B:\ for Photo (.ZPLUT/.ZPL v4) slot 1..8 or
+ * Video (.ZLUT/.ZLT v3) slot 2..8, verify in scratch, and commit to the fixed DRAM pool.
  * Corrupt/bad-CRC files never overwrite an already-loaded live slot. */
 int32_t  z52_lut_load_slot(uint32_t kind, uint32_t slot, z52_lut_meta_t *out_meta);
 

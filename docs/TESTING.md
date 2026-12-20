@@ -118,7 +118,7 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 | --- | ---: | ---: | --- |
 | 常规方向键 (`up`/`down`/`left`/`right`) | `0.36s` | `0.25s`（`0.24–0.30s`） | 低于 `0.35s` 易漏键 |
 | `ok` / 进入子页 (`right`) | `0.38s` | `0.50–0.80s` | 给子页渲染留足虚拟时间 |
-| `menu` 首次唤醒 | `0.45s` | `0.90s` | 配合状态计数重试最多 5 次 |
+| `menu` 首次唤醒 | `0.45s` | `0.90s` | 先确认窗口和截图，避免重复开关 |
 
 ### Z5 II QEMU 菜单坐标、光标记忆与纯方向键 C15 导航速查
 
@@ -128,11 +128,11 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
    - 菜单已打开判据：`rgb(15, 350) < (60, 60, 60)`（深灰/黑色侧栏背景）；
    - 左侧标签栏 `x = 15` 黄色选中高亮条的 `y` 坐标依次为：照片 `45`、视频 `145`、自定义设定 `245`、回放 `345`、设定 `445`、网络 `545`、我的菜单 `645`。
 2. **光标记忆规则**：
-   - `0x01A` 照片拍摄、自定义设定分类与 `0x297` 设定菜单在同一次会话内**记住上次停留行**（例如 `0x01A` 初始在行 `0` 重置，进过行 `6` 画质模式后，下次重开仍停在行 `6`）；
+   - `0x01A` 照片拍摄、自定义设定分类与 `0x297` 设定菜单在同一次会话内**记住上次停留行**（例如 `0x01A` 初始在行 `0` 重置，进入画质模式再返回后，下次重开可能仍停在该项）；
    - 离开 `d3` 预拍设置页前，若直接按 `menu` 关闭菜单，下次重开会直接恢复到 `d3` 内页——须先按 **`left × 2`** 退回 `d` 分类再关菜单；
    - `f1`（自定义 `i` 菜单 12 宫格）须按 **`MENU`** 保存并退出（按 `left` 只是左移格子）。
-3. **精确行位表（从 0 起算）**：
-   - **`0x01A` 照片拍摄**：`0`=重置、`1`=存储文件夹（无卡灰显）、`2`=文件命名、`3`=插槽 2 作用、`4`=影像区域、`5`=色调模式、`6`=图像品质（`0x02D`）；
+3. **从顶部起算的可见位置（从 0 起算，用于手动按键）**：
+   - **`0x01A` 照片拍摄**：`0`=重置、`1`=存储文件夹（无卡灰显）、`2`=文件命名、`3`=插槽 2 作用、`4`=影像区域、`5`=色调模式、`6`=图像品质（`0x02D`）。注意隐藏行，C1.20 原厂表中插槽 2 作用的索引为 6，图像品质为 9。自动导航使用表索引；
    - **`0x02D` 图像品质（13 项循环回绕列表！）**：`0=RAW+FINE★`、`6=RAW`、`10=NORMAL`（默认）、`12=BASIC`。**严禁盲目多按 `up` 试图顶到第 0 项**（会循环绕回尾部），必须按精确差值移动（`10→0`：`up × 10`；`0→6`：`down × 6`；`6→10`：`down × 4`）；
    - **自定义设定分类**：`0`=重置、`1=a`、`2=b`、`3=c`、`4=d`（进入 `d → row 2` 即 `d3` 预拍选项：预拍 `OFF/0.3s/0.5s/1s`，正拍 `MAX/1s/2s/3s`）、`5=e`、`6=f`（进入 `f → row 0` 即 `f1` 自定义 `i` 菜单；槽 0 默认 `Picture Control`，向下 `down × 24` 为 `レリーズモード` 释放模式，`down × 23` 为 `d3`）；
    - **`0x297` 设定菜单**：从顶部 `up × 1` 回绕至最底行「固件版本」；从最底行 `up × 3` 为「无存储卡时释放快门（`カードなし時レリーズ`）」（合成 `qemu/snor_user_z52.bin` 默认已是 `OK` / 允许释放）；`up × 13` 为「照相机声音」（`up × 12` 为静音模式，见坑 10）。
@@ -156,7 +156,7 @@ z52ctl=(python3 tools/z52_ctl.py --manifest build/full/manifest.json)
 | `loader_state` | `0x0A165FF000` | `+0x00 magic (0x5A353244)`, `+0x04 abi_version (2)`, `+0x08 loaded`, `+0x1C tick_count`, `+0x20 hook_count`, `+0x2C last_status`, `+0x34 done`, `+0x38 loader_id`, `+0x3C active_slots` | 验证 Loader v2 状态机（`NO_FILE / BAD_ABI / BAD_ID / BAD_CRC / SKIPPED / OK`）与注册数 |
 
 - **四大同步模式**：
-  1. **打开视频主菜单**：循环按 `menu` 直到 `menu_state.video_entry_cnt > 0`（同时证明 `.data` 菜单钩子已生效，尤其适用于 `WL.PATCH` 动态加载后的首测）。
+  1. **打开视频主菜单**：按一次 `menu` 后核对当前页，进入视频页时检查 `menu_state.video_entry_cnt` 增量及页号 `0x105`（同时证明 `.data` 菜单钩子已生效，尤其适用于 `WL.PATCH` 动态加载后的首测）。
   2. **叶级子页 `OK` 确认返回（`ok_and_wait_parent`）**：按 `ok` 前记录 `before_ent = video_entry_cnt`，轮询直至 `video_entry_cnt > before_ent`（自动等完尼康原生 OK 确认闪烁与 pop-back），再等待 `~0.4s` 稳定。
   3. **`0x111` 视频文件类型切换提示框**：选中原厂 N-RAW 按 `ok` 后，尼康原生会弹出约 **2–3s 信息提示框**（"画面尺寸/帧频可能会改变"）再返回父页；需轮询 `video_entry_cnt > before_ent` 最多 `9s`，超时则补按一次 `ok` 关闭提示框。
   4. **未知行位探测（如 `0x2D5` 照相机声音）**：按 `right` 前记录 `open_custom_cnt`，若未递增则 `left + down` 尝试下一行，避免依赖脆弱行号。
@@ -203,9 +203,45 @@ q = Z52Qmp(RUN_DIR / "qmp.sock")
 inject_mailbox(b"Z52/WL.PATCH", Path("build/sd_card/Z52/WL.PATCH").read_bytes())
 q.cmd("cont")
 print(q.wait_loader("OK"))
-q.key("menu", hold=0.45, delay=0.9)
-q.snap(Path("/tmp/menu.png"))
+q.press_and_verify("menu", lambda: q.menu_state() is not None,
+                   hold=0.45, out_png=Path("/tmp/menu.png"))
 ```
+
+### 按状态导航和截图
+
+从仓库根目录使用 [qemu_harness.py](../tools/qemu_harness.py)。全程复用一个 QMP 连接。下例适用于启动后的照片取景、上次菜单停在照片拍摄页的 C1.20。若打开的是其他页，检查 `menu.png` 和 `q.menu_state()`，先定位到所需父页，再执行路径。示例只查看当前图像品质。
+
+```python
+from pathlib import Path
+from tools.qemu_harness import RUN_DIR, Z52Qmp
+
+q = Z52Qmp(RUN_DIR / "qmp.sock")
+try:
+    q.wait_liveview(mode=0, timeout=22)
+    q.press_and_verify("menu", lambda: q.menu_state() is not None,
+                       hold=0.45, out_png=Path("/tmp/menu.png"))
+    print(q.wait_menu_page(0x01A))
+    print(q.navigate_menu([(0x01A, 9), (0x02D, None)],
+                          out_png=Path("/tmp/quality.png")))
+    q.press_and_verify("left", lambda: (s := q.menu_state()) is not None
+                       and s.page == 0x01A and s.row == 9,
+                       out_png=Path("/tmp/parent.png"))
+    q.wait_cursor(0x01A, 9)
+    q.key("half", hold=0.50, delay=0.10)
+    q.wait_liveview(mode=0)
+finally:
+    q.s.close()
+```
+
+| 接口 | 完成条件和边界 |
+| --- | --- |
+| `menu_state()`、`wait_menu_page(page)`、`wait_cursor(page, row)` | 按 `0x403E6FCC → 0x403F63A4` 读取窗口栈顶。高 16 位是页号，窗口 `+0x32` 和 `+0x58` 的两个半字相加是绝对行。等待接口要求连续两次相同。无有效菜单窗口时快照为 `None`。共享叶页用 `items_va` 区分选项表。 |
+| `navigate_menu(path)` | 起点是已打开的第一层，逐次按上下键并重新读行。允许越过隐藏行，遇越界、回绕或跨过目标就停。进入下一层前核对当前行事件表的右键 `0x2B2` 目标，动态分派或无法核实时停止。末项行号可为 `None`，保持原选择。不会在终点确认。 |
+| `press_and_verify(key, verify)` | 条件应从假变真。按一次，检查状态和相对按键前的画面变化。面板原地切换可用 `before = q.read_words(MENU_VA, 8)[4]` 记录选择次数，条件检查计数改变和同版 manifest 对应的参数值。不要仅判断仍处于同一页。 |
+| `wait_screen_stable(out_png, ...)` | 默认每 0.25 秒取样，连续 3 帧 RGB 一致。可传 `verify`、`before=上一帧` 和 `region=(x,y,w,h)`，比较区域内像素并保存完整帧。单独调用且不传基准时只能证明静止。动态颗粒、闪烁图标、时间码应避开，取景改用连续 `snap` 检查。 |
+| `wait_liveview(mode)` | 照片 0、视频 1，省略接受任一模式。显示状态为 0/1 且同模式同显示单元的 DISP Direct Input Y 地址变化两次。可传 `counter_va` 改看同版已启用功能的 32 位取景帧计数。静态图、休眠或未启用功能不能凭一张截图证明换帧。 |
+
+每次画面等待默认超时 12 秒，取景默认 15 秒。TCG 忙时可调大 `timeout`。画面等待超时会写同名 `.timeout.png`，未指定输出时写 `RUN_DIR/last_timeout.png`。先检查错误中的状态、末帧和当前连接上的 `query-status`，结合 Loader 的 `probe_ticks` 和功能帧数区分暂停、漏键和重绘延迟。不要直接重复提交。确认截图要同时查看标题、当前行和数值，尤其注意灰色过渡帧与错误层级。
 
 ## 复核 ROM 调用点
 

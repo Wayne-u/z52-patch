@@ -206,15 +206,108 @@ int32_t z52_lut_parse_zlut(
     return Z52_LUT_OK;
 }
 
+int32_t z52_lut_parse_zlut_v4(
+    const uint8_t  *raw,
+    uint32_t        raw_len,
+    const uint8_t **out_grades,
+    z52_lut_meta_t *out_meta) {
+    if (!raw || !out_grades || raw_len != Z52_ZLUT_V4_FILE_SIZE) {
+        return Z52_LUT_ERR_BAD_HDR;
+    }
+
+    uint32_t magic       = rd_le32(raw + 0u);
+    uint16_t version     = rd_le16(raw + 4u);
+    uint16_t hdr_size    = rd_le16(raw + 6u);
+    uint8_t  grade_count = raw[8u];
+    uint32_t hdr_crc     = rd_le32(raw + 12u);
+    uint32_t flags       = rd_le32(raw + 0x38u);
+
+    if (magic != Z52_ZLUT_MAGIC || version != 4u || hdr_size != Z52_ZLUT_V4_HDR_SIZE ||
+        grade_count != Z52_ZLUT_V4_GRADE_COUNT ||
+        (flags & (Z52_ZLUT_FLAG_PHOTO | Z52_ZLUT_FLAG_MIPU_PREFIT)) !=
+            (Z52_ZLUT_FLAG_PHOTO | Z52_ZLUT_FLAG_MIPU_PREFIT)) {
+        return Z52_LUT_ERR_BAD_HDR;
+    }
+
+    const uint8_t *payload = raw + Z52_ZLUT_V4_HDR_SIZE;
+    uint32_t calc_crc = z52_lut_crc32(payload, Z52_ZLUT_V4_PAYLOAD_SIZE);
+    if (calc_crc != hdr_crc) {
+        return Z52_LUT_ERR_BAD_CRC;
+    }
+
+    /* Bounds-check all 4 pre-fitted 800B z52_mipu_grade_t entries */
+    for (uint32_t g = 0u; g < Z52_ZLUT_V4_GRADE_COUNT; g++) {
+        const uint8_t *gp = payload + g * Z52_ZLUT_V4_GRADE_SIZE;
+        uint32_t gflags = rd_le32(gp + 0x31Cu);
+        if ((gflags & 1u) == 0u) {
+            return Z52_LUT_ERR_BAD_HDR;
+        }
+        /* M1: 9 x int16_t at +0x000, [-4096..4096], exact row-sum = 1024 */
+        for (uint32_t r = 0u; r < 3u; r++) {
+            int32_t sum = 0;
+            for (uint32_t c = 0u; c < 3u; c++) {
+                int16_t q = (int16_t)rd_le16(gp + (r * 3u + c) * 2u);
+                if (q < -4096 || q > 4096) {
+                    return Z52_LUT_ERR_BAD_HDR;
+                }
+                sum += (int32_t)q;
+            }
+            if (sum != 1024) {
+                return Z52_LUT_ERR_BAD_HDR;
+            }
+        }
+        /* RGB65: 3 x 65 uint16_t at +0x014, [0..4095] */
+        for (uint32_t k = 0u; k < 195u; k++) {
+            uint16_t v = rd_le16(gp + 0x014u + k * 2u);
+            if (v > 4095u) {
+                return Z52_LUT_ERR_BAD_HDR;
+            }
+        }
+        /* CPXS: 6 x 32 int16_t at +0x19C, rows 0..3 in [-1024..1024], rows 4..5 in [-512..512] */
+        for (uint32_t k = 0u; k < 192u; k++) {
+            int16_t v = (int16_t)rd_le16(gp + 0x19Cu + k * 2u);
+            int32_t lim = (k < 128u) ? 1024 : 512;
+            if ((int32_t)v < -lim || (int32_t)v > lim) {
+                return Z52_LUT_ERR_BAD_HDR;
+            }
+        }
+    }
+
+    z52_lut_meta_t meta;
+    uint8_t *mraw = (uint8_t *)&meta;
+    for (uint32_t i = 0u; i < sizeof(meta); i++) {
+        mraw[i] = 0u;
+    }
+    meta.version = 4u;
+    meta.crc32   = calc_crc;
+    meta.flags   = flags;
+    if (sanitize_ascii(raw + 0x10u, Z52_ZLUT_NAME_MAX, meta.name, Z52_ZLUT_NAME_MAX - 1u) > 0u) {
+        meta.has_name = 1u;
+    }
+    (void)sanitize_ascii(raw + 0x30u, Z52_ZLUT_SHORT_MAX, meta.short_name, 6u);
+
+    *out_grades = payload;
+    if (out_meta) {
+        *out_meta = meta;
+    }
+    return Z52_LUT_OK;
+}
+
 static void build_slot_path(char *out, uint32_t kind, uint32_t slot, uint32_t variant) {
-    /* Builds:
-     *   Photo: Z52\LUTS\PHOTO\LUT0<k>.ZLUT | .ZLT | ~1.ZLU | .ZLU
-     *   Video: Z52\LUTS\VIDEO\LUT0<k>.ZLUT | .ZLT | ~1.ZLU | .ZLU
+    /* Separated extensions to prevent Photo/Video LUT confusion:
+     *   Photo (v4): Z52\LUTS\PHOTO\LUT0<k>.ZPLUT | .ZPL | ~1.ZPL | .ZPLU
+     *   Video (v3): Z52\LUTS\VIDEO\LUT0<k>.ZLUT  | .ZLT | ~1.ZLU | .ZLU
      */
     const char *prefix = (kind == Z52_LUT_KIND_PHOTO)
         ? "Z52\\LUTS\\PHOTO\\LUT0"
         : "Z52\\LUTS\\VIDEO\\LUT0";
-    static const char *const k_suffix[4] = {
+    static const char *const k_photo_suffix[4] = {
+        ".ZPLUT",
+        ".ZPL",
+        "~1.ZPL",
+        ".ZPLU",
+    };
+    static const char *const k_video_suffix[4] = {
         ".ZLUT",
         ".ZLT",
         "~1.ZLU",
@@ -226,7 +319,9 @@ static void build_slot_path(char *out, uint32_t kind, uint32_t slot, uint32_t va
         p++;
     }
     out[p++] = (char)('0' + slot);
-    const char *suf = k_suffix[variant & 3u];
+    const char *suf = (kind == Z52_LUT_KIND_PHOTO)
+        ? k_photo_suffix[variant & 3u]
+        : k_video_suffix[variant & 3u];
     while (*suf != '\0') {
         out[p++] = *suf++;
     }
@@ -297,22 +392,32 @@ int32_t z52_lut_load_slot(uint32_t kind, uint32_t slot, z52_lut_meta_t *out_meta
     }
 
     /* 3. Validate header + IEEE CRC32 in scratch BEFORE touching live slot memory */
-    const uint8_t *table_ptr = NULL;
+    const uint8_t *payload_ptr = NULL;
     z52_lut_meta_t meta;
-    int32_t prc = z52_lut_parse_zlut(scratch, got_len, &table_ptr, &meta);
+    int32_t prc = (kind == Z52_LUT_KIND_PHOTO)
+        ? z52_lut_parse_zlut_v4(scratch, got_len, &payload_ptr, &meta)
+        : z52_lut_parse_zlut(scratch, got_len, &payload_ptr, &meta);
     if (prc != Z52_LUT_OK) {
         __atomic_store_n(lock_word, 0u, __ATOMIC_RELEASE);
         return prc;
     }
 
-    /* 4. Commit verified 14,739-byte 17^3 table + 448-byte host pre-fitted DISP VA bundle */
-    for (uint32_t i = 0u; i < Z52_ZLUT_TABLE_BYTES; i++) {
-        dst[i] = table_ptr[i];
-    }
-    uint8_t *va_dst = dst + 0x3C00u;
-    const uint8_t *va_src = table_ptr + Z52_ZLUT_TABLE_BYTES;
-    for (uint32_t i = 0u; i < Z52_ZLUT_VA_BUNDLE_SIZE; i++) {
-        va_dst[i] = va_src[i];
+    /* 4. Commit verified payload to fixed DRAM pool slot */
+    if (kind == Z52_LUT_KIND_PHOTO) {
+        /* Copy complete 3,264 B .ZPLUT v4 pack (64B header + 4x800B MIPU grades) */
+        for (uint32_t i = 0u; i < Z52_ZLUT_V4_FILE_SIZE; i++) {
+            dst[i] = scratch[i];
+        }
+    } else {
+        /* Video v3: 14,739B 17^3 table + 448B host pre-fitted DISP VA bundle at +0x3C00 */
+        for (uint32_t i = 0u; i < Z52_ZLUT_TABLE_BYTES; i++) {
+            dst[i] = payload_ptr[i];
+        }
+        uint8_t *va_dst = dst + 0x3C00u;
+        const uint8_t *va_src = payload_ptr + Z52_ZLUT_TABLE_BYTES;
+        for (uint32_t i = 0u; i < Z52_ZLUT_VA_BUNDLE_SIZE; i++) {
+            va_dst[i] = va_src[i];
+        }
     }
     __asm__ volatile("dmb ishst" ::: "memory");
     __atomic_store_n(lock_word, 0u, __ATOMIC_RELEASE);

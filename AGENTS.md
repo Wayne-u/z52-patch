@@ -62,3 +62,10 @@ llvm-readelf-21 -S "$obj" && llvm-objdump-21 -t "$obj" | grep -F '*UND*'
 
 - NC/WB 区间与校验见 [MMU 表](docs/reference/FIRMWARE_FORMAT.md#mmu-与-dma)；DISP Q10 限 −2048…2047（Log Mode-1 / SDR Mode-0）；照片预览仅用 MIPU_LV；伪色仅处理 fmt 3/4 并保留裁剪与 8 槽去重。
 - QEMU 默认 `~/z52-qemu-build`，QMP 单客户端，GDB 写后立即 `cont`，连拍用 `screendump`，状态查询传同版 manifest。
+
+### QEMU 菜单导航与截图
+
+- 使用 [QEMU 操作手册](docs/TESTING.md#按状态导航和截图) 和 `tools/qemu_harness.py` 的同一个 `Z52Qmp` 连接。先用 `wait_liveview` 检查实际模式和换帧；切换拨杆、退出菜单、唤醒后重新验证。固定延时只用于按键时长和采样间隔。
+- 每层先读 `menu_state()`，用 `wait_menu_page`、`wait_cursor` 核对当前页和绝对行号。多层优先用 `navigate_menu`，依据同版行表和右键事件选择路径，保留光标记忆。共享叶页还要核对 `items_va` 或当前功能。不要把从顶部按键次数当作行表索引。
+- 单次操作用 `press_and_verify`，留页面板检查 `pick_cnt` 增量和实际参数。超时检查最后状态和诊断帧，禁止盲目重发 OK、切换或保存。测试导航优先只进页再返回，不改变拍摄偏好。
+- 用 `wait_screen_stable` 确认目标状态及画面变化，保留通过检查的那一帧。动态画面用静态区域或连拍，交付前查看原图，核对标题、光标、数值和遮挡。周期计数、参数改变和截图稳定分别验证。

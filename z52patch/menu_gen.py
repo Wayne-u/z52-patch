@@ -29,18 +29,20 @@ from .image import Image, require
 if TYPE_CHECKING:
     from .builder import BuildContext, PatchBuilder
 
-# Nikon EXPEED 7 dynamic text slot pool (0..299 total; 270..299 reserved for patch UI)
-MENU_SLOT_SUB_TITLE = 270
-MENU_SLOT_SUB_OPT_BASE = 271   # 271..279: shared across leaf sub-pages (max 9 options)
+# Nikon EXPEED 7 dynamic text slot pool (0..299 total; stock uses 0..24;
+# 268..269 reserved for z52_fwver.c; 230..267 reserved for patch menu UI)
+MENU_SLOT_SUB_TITLE = 230
+MENU_SLOT_SUB_OPT_BASE = 231   # 231..239: shared across leaf sub-pages (max 9 options)
 MENU_MAX_OPTIONS = 9
-MENU_SLOT_ITEM_BASE = 280      # 280..299: dynamically allocated by TextSlotAllocator
-MENU_SLOT_MAX = 299
+MENU_SLOT_ITEM_BASE = 240      # 240..267: dynamically allocated by TextSlotAllocator (28 slots)
+MENU_SLOT_MAX = 267
 MENU_ITEM_ID_BASE = 12181      # 0x2F95+, guaranteed unused on Z5 II C1.20
 
-MENU_VALID_KINDS = ("choice", "toggle")
+MENU_VALID_KINDS = ("choice", "toggle", "panel")
 MENU_KIND_CODES = {
     "choice": "Z52_MENU_KIND_CHOICE",
     "toggle": "Z52_MENU_KIND_TOGGLE",
+    "panel":  "Z52_MENU_KIND_PANEL",
 }
 
 
@@ -508,11 +510,18 @@ def generate_menu_tables_header(
                 lines.append(f"    Z52_FN(z52_menu_trans_item_{item['index']}), /* custom: {item['id']} */")
         lines.append("};")
 
-    # Emit shared canonical leaf sub-page OK transition table (used by all 4 domains)
+    # Emit shared canonical leaf sub-page OK transition tables (used by all 4 domains)
+    panel_sub_tr = [
+        (e, h, g, 0x6E2 if h == canonical_ok_fn else f)
+        for (e, h, g, f) in canonical_sub_tr
+    ]
     lines.extend([
         "",
         "/* Canonical leaf sub-page OK transition table (0x2b2/0x2b7/0x2da -> z52_menu_pick_custom -> 0x6e3) */",
         *emit_c_event_table("z52_menu_ok_trans", canonical_sub_tr, {canonical_ok_fn: "z52_menu_pick_custom"}),
+        "",
+        "/* Cyclic detail panel transition table (stays on sub-page on OK/Right/Touch; Left/MENU exits) */",
+        *emit_c_event_table("z52_menu_panel_trans", panel_sub_tr, {canonical_ok_fn: "z52_menu_pick_custom"}),
     ])
 
     lines.extend([
@@ -529,7 +538,7 @@ def generate_menu_tables_header(
     for item in allocated:
         idx = item["index"]
         n_opt = len(item["options"])
-        ok_sym = "z52_menu_ok_trans"
+        ok_sym = "z52_menu_panel_trans" if item["kind"] == "panel" else "z52_menu_ok_trans"
         lines.append("")
         lines.append(
             f"/* Custom item {idx}: {item['id']} "

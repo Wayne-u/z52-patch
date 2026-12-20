@@ -2,15 +2,16 @@
 
 | 目标 | 代码入口 | 处理位置 |
 | --- | --- | --- |
-| 照片预览 | runtime/z52_isp_mipu.c | MIPU_LV 参数 |
+| 照片预览与静照 2A | runtime/z52_isp_mipu.c | MIPU_LV（取景）+ MIPU（静照）硬件参数 |
 | 视频预览 | runtime/z52_disp_va.c | DISP View Assist |
 | 视频录制曲线 | features/video/log/log.c | ISP Log 表 |
 | 伪色 | runtime/z52_lv_pipe.c | 8-bit 取景缓冲 |
-| JPEG 成片 | features/photo/photo_lut/photo_lut.c | JPEG 编码前 |
 
 ## 输入文件与两种硬件拟合
 
-[转换工具](../../tools/cube2zlut.py) 将 `.cube` 转成 **`.ZLUT v3`**（`15,251 B <= 16,380 B` 临时缓冲）：64 B 头（名称 `+0x10`、短名 `+0x30`、标志 `+0x38`）+ 14,739 B 的 17³ YCbCr 表（IEEE CRC32 校验）+ 448 B 电脑端按目标 Log 工作区（`--input-log auto|slog3|nlog|log3g10|sdr|linear`）CIEDE2000 预拟合的 LCD+EVF 硬件 `z52_va_bundle_t`（含 Q10 `[-2048..2047]` 溢出重缩放与 EVF OLED OETF）。[z52_lut_io.c](../../runtime/z52_lut_io.c) 在 `z52_lut_load_slot()` 中读取文件，`z52_lut_parse_zlut()` 严格校验版本 3、网格、色彩空间、长度、CRC 与 Q10 范围后直写槽尾 `+0x3C00`。
+[转换工具](../../tools/cube2zlut.py) 按用途输出两种独立后缀，避免照片与视频混淆：
+- **视频监看 `.ZLUT` v3**（`15,251 B`，`Z52/LUTS/VIDEO/LUT0k.ZLUT` / `.ZLT`）：64 B 头 + 14,739 B 的 17³ YCbCr 表 + 448 B 电脑端按目标 Log 工作区（`--input-log auto|slog3|nlog|log3g10|sdr|linear`）CIEDE2000 预拟合的 LCD+EVF 硬件 `z52_va_bundle_t`（含 Q10 `[-2048..2047]` 溢出重缩放与 EVF OLED OETF）。
+- **照片 2A `.ZPLUT` v4**（`3,264 B`，`Z52/LUTS/PHOTO/LUT0k.ZPLUT` / `.ZPL`）：64 B 头（名称、短名、目标底色 `--base-profile`、保留集 CIEDE2000 均值/P95/肤色摘要与 IEEE CRC32）+ 4 × 800 B 电脑端直接从原始浮点 `.cube` 拟合的 EXPEED 7 MIPU 2A 硬件参数（`25% / 50% / 75% / 100%` 四档强度）。[z52_lut_io.c](../../runtime/z52_lut_io.c) 在 `z52_lut_load_slot()` 中按 `kind` 严格校验版本、CRC 与所有系数范围后写入固定池，机内零拟合切换。
 
 | 对比维度 | 方案 A：ISP `MIPU_LV` (`0x15140000`)（已采用） | 方案 B：DISP Direct Input Mode-0 (`0x402D9620`) |
 |---|---|---|
@@ -38,8 +39,10 @@
 | **LiveView 专用** | Stage 1（双管线） | `0x40E5F63C` | `0x40E5F724` | `0x4102B910` | `0x410EB478 -> 0x410EC08C -> 0x410F0498/E4` | **是**（Canonical Slot 50） |
 | **LiveView 专用** | Stage 2（单管线） | `0x40E5F76C` | `0x40E5F8FC` | `0x4102BCFC` | `0x410EB484 -> 0x410EC578 -> 0x410F328C` | **是**（Canonical Slot 51） |
 | **LiveView 专用** | Stage 2（双管线） | `0x40E5F76C` | `0x40E5F8E0` | `0x4102BE14` | `0x410EB488 -> 0x410EC64C -> 0x410F75A8/817C` | **是**（Canonical Slot 52） |
-| **Still Capture** | Stage 1 | 拍照管线 | `0x40E62114` / `0x40E7538C` | `0x4102C9D4` | `0x410EB480 -> 0x410EC220` | **严禁触碰** |
-| **Still Capture** | Stage 2 | 拍照管线 | `0x40E622B4` / `0x40E75544` | `0x4102CC88` | `0x410EB48C -> 0x410EC778` | **严禁触碰** |
+| **Still Capture（前端）** | Stage 1 | `0x40E62038` | `0x40E62114` | `0x4102C9D4` | `0x410EB480 -> 0x410EC220 -> 0x410EE0A4` | **是**（Canonical Slot 3） |
+| **Still Capture（前端）** | Stage 2 | `0x40E62208` | `0x40E622B4` | `0x4102CC88` | `0x410EB48C -> 0x410EC778 -> 0x410F328C` | **是**（Canonical Slot 4） |
+| **Still Capture（后端）** | Stage 1 | `0x40E75228` | `0x40E7538C` | `0x4102C9D4` | 常规后端 `0x40E75664` + TDEC `0x40E76448` | **是**（Canonical Slot 7） |
+| **Still Capture（后端）** | Stage 2 | `0x40E75460` | `0x40E75544` | `0x4102CC88` | `s2_col=out_s2+0x87C`、`s2_flg=out_s2+0x3D5A`（`0x40E4FE50` 同上传器） | **是**（Canonical Slot 9） |
 
 这四个取景调用点用 x1 传输出指针数组。before 先取出指针，暂存在跳板栈帧的 regs[6..7]。标准跳板在原函数返回后只更新 regs[0..1]，after 因而可以找回同一次调用的指针。其他调用点应先核对参数和寄存器使用情况。
 

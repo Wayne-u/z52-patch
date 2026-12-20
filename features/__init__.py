@@ -7,6 +7,7 @@ from .audio.shutter_sound.feature import ShutterSoundFeature
 from .core.gate.feature import GateFeature
 from .core.ui_zh.feature import UiZhFeature
 from .display.false_color.feature import FalseColorFeature
+from .photo.photo_fx.feature import PhotoFxFeature
 from .photo.photo_lut.feature import PhotoLutFeature
 from .photo.raw_precapture.feature import RawPrecaptureFeature
 from .video.log.feature import LogFeature
@@ -24,6 +25,7 @@ ALL_FEATURES: tuple[type[Feature], ...] = (
     UiZhFeature,
     ShutterSoundFeature,
     PhotoLutFeature,
+    PhotoFxFeature,
     NrawOpengateFeature,
     RawPrecaptureFeature,
 )
@@ -35,7 +37,7 @@ PRESETS: dict[str, tuple[str, ...]] = {
     "base":    ("gate",),
     "log":     ("gate", "log"),
     "default": ("gate", "log", "ui_zh"),
-    "full":    ("gate", "log", "false_color", "log_lut", "ui_zh", "shutter_sound", "photo_lut", "nraw_opengate", "raw_precapture"),
+    "full":    ("gate", "log", "false_color", "log_lut", "ui_zh", "shutter_sound", "photo_lut", "photo_fx", "nraw_opengate", "raw_precapture"),
 }
 
 

@@ -27,6 +27,7 @@ struct z52_nav {
 
 #define Z52_MENU_KIND_CHOICE        0u
 #define Z52_MENU_KIND_TOGGLE        1u
+#define Z52_MENU_KIND_PANEL         2u /* Multi-row in-place cyclic parameter panel */
 
 #define Z52_MENU_TARGET_PHOTO       0u
 #define Z52_MENU_TARGET_VIDEO       1u

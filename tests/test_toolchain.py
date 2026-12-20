@@ -336,9 +336,11 @@ class TestMenuGen(unittest.TestCase):
             allocate_menu_items([specs[0], specs[0]], stock_count=46)
 
     def test_slot_budget_limit(self) -> None:
+        from z52patch.menu_gen import MENU_SLOT_MAX
+        max_items = (MENU_SLOT_MAX - MENU_SLOT_ITEM_BASE + 1) // 2
         too_many = [
             MenuItemSpec(f"item_{i}", f"Item {i}", ("OFF", "ON"), f"g_{i}", f"p_{i}", kind="toggle")
-            for i in range(11)
+            for i in range(max_items + 1)
         ]
         with self.assertRaises(ValueError):
             allocate_menu_items(too_many, stock_count=46)
