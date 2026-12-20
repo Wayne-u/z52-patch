@@ -25,16 +25,33 @@ class TestPhotoFxMetadata(unittest.TestCase):
     def test_hooks_reuse_canonical_jpeg_slots(self) -> None:
         feat = PhotoFxFeature()
         hooks = feat.hooks()
-        self.assertEqual(len(hooks), 4)
+        self.assertEqual(len(hooks), 5)
         self.assertEqual(
             {(h.target_va, h.orig_callee, h.stage, h.fn) for h in hooks},
             {
                 (FW_DATA.JPEG_KICK_SITE_0, FW_DATA.JPEG_KICK_FN, "before", "z52_photo_fx_pre_jpeg"),
                 (FW_DATA.JPEG_KICK_SITE_1, FW_DATA.JPEG_KICK_FN, "before", "z52_photo_fx_pre_jpeg"),
                 (FW_HOOKS["lv_disp_task_submit"][0], FW_HOOKS["lv_disp_task_submit"][1], "before", "z52_photo_fx_lv_submit_before"),
+                (FW_HOOKS["lv_disp_submit"][0], FW_HOOKS["lv_disp_submit"][1], "after", "z52_photo_fx_lv_disp_after"),
                 (FW_HOOKS["lv_disp_submit"][0], FW_HOOKS["lv_disp_submit"][1], "before", "z52_photo_fx_lv_disp_before"),
             },
         )
+
+    def test_c120_retained_frame_contract(self) -> None:
+        from z52patch.image import Image
+        main = ROOT / "unpacked_z52/eg2270_0120i0.bi"
+        if not main.exists():
+            self.skipTest("C1.20 MAIN unavailable")
+        rom = Image(main.read_bytes()[:-2])
+        self.assertEqual(FW_DATA.LV_QUEUE_VA, 0xA03069218)
+        self.assertEqual(FW_DATA.LV_RELEASE_FN, 0x40E678D8)
+        for va, word in {
+            0x40CDA6F4: 0xD2924318, 0x40CDA6FC: 0xF2A060D8, 0x40CDA708: 0xF2C00158,
+            0x40CDA70C: 0x52814E09, 0x40CDA740: 0xF9452EE8, 0x40CDA758: 0xF945312A,
+            0x40CDA7D0: 0xF9000128, 0x40CDA7D4: 0xF900035F, 0x40CDACC8: 0xF9000355,
+            0x402D90AC: 0xB9400268, 0x402D90EC: 0xF9408669, 0x402D9134: 0xF9408A68,
+        }.items():
+            self.assertEqual(rom.read(va, 4), word.to_bytes(4, "little"), hex(va))
 
     def test_menu_items_in_photo_domain(self) -> None:
         feat = PhotoFxFeature()
@@ -58,7 +75,7 @@ class TestPhotoFxPureRoAarch64(unittest.TestCase):
             (td_p / "z52_ram_slots.h").write_text(
                 "#ifndef Z52_RAM_SLOTS_H\n#define Z52_RAM_SLOTS_H\n"
                 "#define Z52_RAM_PHOTO_FX_VA (Z52_STATE_RAM_VA + 0xCE00ULL)\n"
-                "#define Z52_RAM_PHOTO_FX_SIZE 128u\n"
+                "#define Z52_RAM_PHOTO_FX_SIZE 192u\n"
                 "#endif\n",
                 encoding="utf-8",
             )
@@ -101,6 +118,60 @@ class TestPhotoFxPureRoAarch64(unittest.TestCase):
             for neon_op in ("srhadd", "umull", "uaddlp", "sqxtun"):
                 self.assertIn(neon_op, dis, f"Expected NEON instruction {neon_op} in photo_fx.o")
 
+    @unittest.skipUnless(shutil.which("clang"), "AArch64 clang required")
+    def test_neon_preview_matches_original_eight_pixel_kernel(self) -> None:
+        import zlib
+        try:
+            import unicorn as uc
+            from unicorn import arm64_const as arm
+        except ImportError:
+            self.skipTest("Unicorn required to run NEON")
+        from z52patch import compile_and_link
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "z52_ram_slots.h").write_text(
+                "#define Z52_RAM_PHOTO_FX_VA (Z52_STATE_RAM_VA + 0xCE00ULL)\n"
+            )
+            src = tmp / "preview.c"
+            src.write_text(
+                '#include "photo_fx.c"\n'
+                'void preview(uint8_t *p, unsigned w, unsigned h, unsigned stride, '
+                'unsigned mist, unsigned grain) {\n'
+                '    fx_apply_preview(p, w, h, stride, mist, grain, 513u);\n}\n'
+            )
+            # The pixel kernel must never call gate or HUD code. Leave those
+            # addresses unmapped so any accidental call fails the test.
+            unused = ("z52_feature_enabled", "z52_gate_arm_from_menu", "z52_osd_acquire",
+                      "z52_osd_clear_rect", "z52_osd_draw_text_2x", "z52_osd_fill_box",
+                      "fw_save_settings")
+            blob, symbols, _ = compile_and_link(
+                src, 0x100000, 0x180000, external_symbols=dict.fromkeys(unused, 0x800000),
+                include_dirs=[ROOT / "firmware/z52_c120", ROOT / "runtime",
+                              ROOT / "features/photo/photo_fx", tmp],
+            )
+        cpu = uc.Uc(uc.UC_ARCH_ARM64, uc.UC_MODE_ARM)
+        cpu.mem_map(0x100000, 0x300000)
+        cpu.mem_write(0x100000, blob)
+        cpu.reg_write(arm.UC_ARM64_REG_SP, 0x3FFF00)
+        # Baselines from the AArch64 kernel of patch bb0aa5f6. Exercise both
+        # tail loops, partial bands and nonzero crop offset, including padding.
+        for w, h, mist, grain, expected in (
+            (1024, 682, 3, 6, 0x5C908970), (136, 71, 2, 6, 0xB1C8A9A0),
+            (127, 66, 6, 6, 0x3E2FFD6F), (129, 75, 4, 3, 0x37290F79),
+            (128, 68, 1, 0, 0x1D555010),
+        ):
+            with self.subTest(width=w, mist=mist, grain=grain):
+                stride = w + 6
+                pixels = bytes((i * 43 + (i >> 5) * 71 + (i >> 9)) & 255 for i in range(stride * h))
+                cpu.mem_write(0x200002, pixels)
+                for i, value in enumerate((0x200002, w, h, stride, mist, grain)):
+                    cpu.reg_write(arm.UC_ARM64_REG_X0 + i, value)
+                cpu.reg_write(arm.UC_ARM64_REG_LR, 0x180000)
+                cpu.emu_start(symbols["preview"], 0x180000, count=10_000_000)
+                self.assertEqual(cpu.reg_read(arm.UC_ARM64_REG_PC), 0x180000)
+                self.assertEqual(zlib.crc32(cpu.mem_read(0x200002, len(pixels))), expected)
+
 
 class TestPhotoFxHostRuntime(unittest.TestCase):
     @unittest.skipUnless(shutil.which("clang"), "Host clang required")
@@ -118,9 +189,20 @@ static uint32_t g_disp_state = 1;
 static uint32_t g_imb_layout = 4; /* 4=Normal, 1=HSFC+ */
 static uint32_t g_jpeg0_mmio[0x200];
 static uint64_t g_jpeg_desc[2];
+static uint32_t g_persist_word1 = 0x00000011u;
+static uint32_t g_persist_word2 = 0x00000022u;
+static uint32_t g_persist_word3 = 0x0000005Cu;
+static uint32_t g_save_settings_calls = 0u;
+void fw_save_settings(void) { g_save_settings_calls++; }
 
 /* Include real headers first, then redirect MMIO/RAM macros to host globals */
 #include "fw_api.h"
+#undef FW_PERSIST_WORD_VA
+#undef FW_PERSIST_WORD2_VA
+#undef FW_PERSIST_WORD3_VA
+#define FW_PERSIST_WORD_VA          ((uint64_t)(uintptr_t)&g_persist_word1)
+#define FW_PERSIST_WORD2_VA         ((uint64_t)(uintptr_t)&g_persist_word2)
+#define FW_PERSIST_WORD3_VA         ((uint64_t)(uintptr_t)&g_persist_word3)
 #undef Z52_STATE_RAM_VA
 #undef FW_SHOOT_MODE_VA
 #undef FW_DISP_VA_STATE_VA
@@ -130,11 +212,22 @@ static uint64_t g_jpeg_desc[2];
 #undef FW_DRAM_LIMIT
 #undef FW_STILL_IMB_LAYOUT_SEL_VA
 #undef FW_DISP_DRV_DIM_VA
+#undef FW_LV_QUEUE_VA
+#undef FW_DISP_DRV_UV_STRIDE_VA
+static uint64_t queue[4 * FW_LV_QUEUE_STRIDE / 8];
+#define FW_LV_QUEUE_VA ((uintptr_t)queue)
+#define FW_DISP_DRV_UV_STRIDE_VA ((uintptr_t)&g_drv_ystride)
 #undef FW_DISP_DRV_Y_STRIDE_VA
 #undef FW_DISP_DRV_CROP_X0_VA
 #undef FW_DISP_DRV_CROP_Y0_VA
 #undef FW_DISP_DRV_CROP_X1_VA
 #undef FW_DISP_DRV_CROP_Y1_VA
+static uint32_t mock_lcd[0x300/4], mock_evf[0x300/4];
+static uint64_t mock_y;
+#undef FW_DISP0_BASE
+#undef FW_DISP1_BASE
+#define FW_DISP0_BASE ((uintptr_t)mock_evf)
+#define FW_DISP1_BASE ((uintptr_t)mock_lcd)
 static uint32_t g_drv_dim = (128u << 16) | 128u;
 static uint16_t g_drv_ystride = 128u;
 static uint16_t g_drv_cx0 = 0u;
@@ -145,7 +238,7 @@ static uint16_t g_drv_cy1 = 128u;
 #define Z52_RAM_GATE_VA             (Z52_STATE_RAM_VA + 0x200ULL)
 #define Z52_RAM_GATE_SIZE           1280u
 #define Z52_RAM_PHOTO_FX_VA         (Z52_STATE_RAM_VA + 0x100ULL)
-#define Z52_RAM_PHOTO_FX_SIZE       128u
+#define Z52_RAM_PHOTO_FX_SIZE       192u
 #define FW_SHOOT_MODE_VA            ((uint64_t)(uintptr_t)&g_shoot_mode)
 #define FW_DISP_VA_STATE_VA         ((uint64_t)(uintptr_t)&g_disp_state)
 #define FW_JPEG0_MMIO               ((uint64_t)(uintptr_t)g_jpeg0_mmio)
@@ -166,7 +259,8 @@ static uint16_t g_drv_cy1 = 128u;
 #define Z52_DISP_VA_H
 #define Z52_FEAT_PHOTO_FX           (1u << 12)
 typedef struct { uint64_t fc_lut_va; } mock_lv_t;
-typedef struct { mock_lv_t lv; struct { uint32_t draw_count; } osd; } mock_core_t;
+typedef struct { uint32_t save_count; } mock_persist_t;
+typedef struct { mock_persist_t persist; mock_lv_t lv; struct { uint32_t draw_count; } osd; } mock_core_t;
 static mock_core_t g_core;
 static inline volatile mock_core_t *z52_core_ram(void) { return &g_core; }
 #define z52_osd_acquire real_acquire
@@ -179,9 +273,14 @@ static int z52_osd_acquire(z52_osd_surface_t *s, uint32_t w, uint32_t h) {
     return 1;
 }
 
-static inline uint64_t z52_mem_to_pa(uint64_t bus, uint64_t len) { (void)len; return bus; }
+static inline uint64_t z52_mem_to_pa(uint64_t bus, uint64_t len) {
+    (void)len;
+    return bus == 0xe27040000ULL ? mock_y : bus;
+}
 static inline uint64_t z52_mem_to_cacheable(uint64_t pa, uint64_t len) { (void)len; return pa; }
-static inline void z52_mem_dcache_inv(const void *va, uint64_t len) { (void)va; (void)len; }
+static inline void z52_mem_dcache_inv_nodsb(const void *va, uint64_t len) { (void)va; (void)len; }
+static inline void z52_mem_dcache_clean_inv_nodsb(const void *va, uint64_t len) { (void)va; (void)len; }
+static inline void z52_mem_dsb_sy(void) {}
 
 static int g_armed = 1;
 static inline void z52_gate_arm_from_menu(void) { g_armed = 1; }
@@ -293,7 +392,7 @@ int main(void) {
     assert(strcmp(z52_photo_fx_grain_panel_short_label(0u), "F400 M") == 0);
     z52_photo_fx_tick();
     assert(alpha[FX_Y][FX_X] == FX_ALPHA + 3);
-    assert(z52_photo_fx_state()->grain_lv_preview == Z52_PHOTO_FX_LV_DYNAMIC);
+    assert(z52_photo_fx_state()->lv_inflight == 0);
     assert(!z52_photo_fx_grain_panel_option_label(2));
     g_shoot_mode = 1;
     z52_photo_fx_tick();
@@ -385,17 +484,229 @@ int main(void) {
         assert(gvar > 128 * 128 * 8);
 
         /* 6d. Atomic busy lock prevents overlap */
-        z52_photo_fx_state()->lv_busy = 1u;
+        z52_lv_pipe_cache()->busy = 1u;
         memset(lv_buf_a, 128, sizeof(lv_buf_a));
         z52_photo_fx_lv_submit_before(lv_regs);
         assert(z52_photo_fx_state()->lv_frames == f0 + 4u);
         assert(lv_buf_a[64 * 128 + 64] == 128);
-        z52_photo_fx_state()->lv_busy = 0u;
+        z52_lv_pipe_cache()->busy = 0u;
 
         /* 6e. Non-8-bit fmt=5 is skipped */
         *(uint32_t *)(lv_req + 0x08 + FW_LV_DESC_FMT_OFF) = 5u;
         z52_photo_fx_lv_submit_before(lv_regs);
         assert(z52_photo_fx_state()->lv_frames == f0 + 4u);
+
+        /* 6f. A rejected task request must not disable final DISP fallback. */
+        uint64_t disp_regs[8] = { (uint64_t)(uintptr_t)(lv_req + 8) };
+        z52_photo_fx_lv_disp_before(disp_regs);
+        assert(z52_photo_fx_state()->lv_frames == f0 + 4u);
+        z52_photo_fx_tick();
+        assert(alpha[FX_Y][FX_X] == FX_ALPHA + 2);
+        *(uint32_t *)(lv_req + 8 + FW_LV_DESC_FMT_OFF) = 3u;
+        g_drv_ystride = 0;
+        z52_photo_fx_lv_submit_before(lv_regs);
+        z52_photo_fx_lv_disp_before(disp_regs);
+        g_drv_ystride = 128;
+        z52_photo_fx_lv_disp_before(disp_regs);
+        assert(z52_photo_fx_state()->lv_frames == f0 + 5u);
+        assert(z52_photo_fx_state()->lv_fallbacks == 1u);
+        mock_y = (uintptr_t)lv_buf_a;
+        mock_evf[FW_DISP_DIRECT_CTRL/4] = 3;
+        mock_evf[FW_DISP_DIRECT_Y/4] = 0x27040000;
+        mock_evf[FW_DISP_DIRECT_Y/4+1] = 0xe;
+        memcpy(lv_snap_a, lv_buf_a, sizeof(lv_buf_a));
+
+        /* Fresh content at the same PA is re-processed cleanly. */
+        memset(lv_buf_a, 128, sizeof(lv_buf_a));
+        z52_photo_fx_lv_submit_before(lv_regs);
+        assert(memcmp(lv_buf_a, lv_snap_a, sizeof(lv_buf_a)) != 0);
+        memcpy(lv_snap_a, lv_buf_a, sizeof(lv_buf_a));
+        z52_photo_fx_lv_disp_before(disp_regs);
+        assert(z52_photo_fx_state()->lv_frames == f0 + 6u);
+        assert(memcmp(lv_buf_a, lv_snap_a, sizeof(lv_buf_a)) == 0);
+
+        /* ISP refill between the two submissions. */
+        memset(lv_buf_a, 128, sizeof(lv_buf_a));
+        z52_photo_fx_lv_submit_before(lv_regs);
+        memset(lv_buf_a, 128, sizeof(lv_buf_a));
+        z52_photo_fx_lv_disp_before(disp_regs);
+        assert(z52_photo_fx_state()->lv_frames == f0 + 8u);
+        assert(z52_photo_fx_state()->lv_fallbacks == 2u);
+
+        /* Prime on active A without writing it. Next time B is complete
+         * and retained while the producer is still filling incoming C. */
+        volatile z52_photo_fx_state_t *fx = z52_photo_fx_state();
+        static uint8_t lv_c[128*128], uv[3][128*128];
+        uint64_t *node = queue + FW_LV_QUEUE_FIRST / 8;
+        uint64_t *yp = (uint64_t *)(lv_req + 8 + FW_LV_DESC_Y_VA_OFF);
+        uint64_t *up = (uint64_t *)(lv_req + 8 + FW_LV_DESC_UV_VA_OFF);
+        uint64_t result[1] = {1};
+        *up = (uintptr_t)uv[0];
+        z52_photo_fx_lv_submit_before(lv_regs);
+        z52_photo_fx_lv_disp_before(disp_regs);
+        z52_photo_fx_lv_disp_after(result);
+        memset(lv_buf_a, 145, sizeof(lv_buf_a));
+        memset(lv_buf_b, 132, sizeof(lv_buf_b));
+        memset(lv_c, 111, sizeof(lv_c));
+        queue[FW_LV_QUEUE_PREV / 8] = (uintptr_t)node;
+        node[0] = 1;
+        node[0xb0/8] = FW_LV_RELEASE_FN;
+        node[0x30/8] = 3;
+        for (int k = 0; k < 3; ++k) {
+            node[4] = *yp;
+            node[5] = *up;
+            uint64_t y = *yp = (uintptr_t)(k == 0 ? lv_buf_b : k == 1 ? lv_c : lv_buf_a);
+            *up = (uintptr_t)uv[(k+1)%3];
+            disp_regs[0] = (uintptr_t)(lv_req + 8);
+            z52_photo_fx_lv_submit_before(lv_regs);
+            if (k == 1) {
+                assert(memcmp(lv_buf_b, lv_snap_b, sizeof(lv_buf_b)));
+                memcpy(lv_buf_b, lv_snap_b, sizeof(lv_buf_b)); /* refill before 17 */
+            }
+            if (k == 2) node[5]++; /* ownership lost before final submit */
+            z52_photo_fx_lv_disp_before(disp_regs);
+            if (k == 2) {
+                assert(disp_regs[0] == (uintptr_t)(lv_req + 8) && !fx->lv_inflight);
+                break;
+            }
+            assert(*yp == y && *up == (uintptr_t)uv[k+1]);
+            assert(fx->lv_inflight && z52_lv_pipe_cache()->busy);
+            uint64_t *shadow = (uint64_t *)(uintptr_t)disp_regs[0];
+            assert(shadow[0] == 3 && shadow[0x108/8] == node[4] && shadow[0x110/8] == node[5]);
+            assert(lv_buf_a[0] == 145 && lv_c[0] == 111);
+            if (!k) memcpy(lv_snap_b, lv_buf_b, sizeof(lv_buf_b));
+            else assert(memcmp(lv_buf_b, lv_snap_b, sizeof(lv_buf_b)));
+            z52_photo_fx_lv_disp_after(result);
+            assert(!fx->lv_inflight && !z52_lv_pipe_cache()->busy && fx->lv_delayed == (uint32_t)k+1);
+        }
+        queue[FW_LV_QUEUE_PREV / 8] = 0;
+        uint64_t *q3 = queue + 3 * FW_LV_QUEUE_STRIDE / 8;
+        node = q3 + FW_LV_QUEUE_FIRST / 8;
+        q3[FW_LV_QUEUE_PREV / 8] = (uintptr_t)node;
+        node[0] = 1;
+        node[0xb0/8] = FW_LV_RELEASE_FN;
+        node[0x30/8] = 3;
+        node[4] = *yp;
+        node[5] = *up;
+        *yp = (uintptr_t)lv_buf_b;
+        *up = (uintptr_t)uv[1];
+        z52_photo_fx_lv_submit_before(lv_regs);
+        z52_photo_fx_lv_disp_before(disp_regs);
+        assert(fx->lv_inflight && z52_lv_pipe_cache()->busy);
+        result[0] = 0;
+        z52_photo_fx_lv_disp_after(result);
+        assert(!fx->lv_inflight && !z52_lv_pipe_cache()->busy);
+        assert(!fx->input_y && fx->lv_delayed == 2);
+        *yp = (uintptr_t)lv_buf_a;
+        disp_regs[0] = (uintptr_t)(lv_req + 8);
+        *up = 0;
+        f0 = fx->lv_frames;
+        /* Isolated edge outside the fingerprint: don't soften twice. */
+        z52_photo_fx_grain_menu_pick(0);
+        z52_photo_fx_mist_menu_pick(Z52_PHOTO_FX_MIST_WHITE_50);
+        memset(lv_buf_a, 128, sizeof(lv_buf_a));
+        lv_buf_a[0] = 250;
+        z52_photo_fx_lv_submit_before(lv_regs);
+        assert(lv_buf_a[0] < 250);
+        memcpy(lv_snap_a, lv_buf_a, sizeof(lv_buf_a));
+        z52_photo_fx_lv_disp_before(disp_regs);
+        assert(memcmp(lv_buf_a, lv_snap_a, sizeof(lv_buf_a)) == 0);
+        assert(z52_photo_fx_state()->lv_frames == f0 + 1u);
+        g_shoot_mode = 1;
+        z52_photo_fx_lv_disp_before(disp_regs);
+        assert(z52_photo_fx_state()->lv_frames == f0 + 1u);
+
+        /* 6g. HSFC+ C15/C30: skip LiveView preview and hide badge, then
+         * resume immediately after switching back to normal layout. */
+        g_shoot_mode = 0u;
+        g_disp_state = 1u;
+        g_imb_layout = 1u;
+        z52_photo_fx_mist_menu_pick(Z52_PHOTO_FX_MIST_WHITE_50);
+        z52_photo_fx_grain_menu_pick(Z52_PHOTO_FX_GRAIN_HP5_HI);
+        z52_photo_fx_tick();
+        assert(!alpha[FX_Y][FX_X]);
+        *(uint32_t *)(lv_req + 0x08 + FW_LV_DESC_FMT_OFF) = 3u;
+        *yp = (uintptr_t)lv_buf_a;
+        *up = (uintptr_t)uv[0];
+        disp_regs[0] = (uintptr_t)(lv_req + 8);
+        memset(lv_buf_a, 100, sizeof(lv_buf_a));
+        memcpy(lv_snap_a, lv_buf_a, sizeof(lv_buf_a));
+        f0 = fx->lv_frames;
+        z52_photo_fx_lv_submit_before(lv_regs);
+        z52_photo_fx_lv_disp_before(disp_regs);
+        assert(fx->lv_frames == f0);
+        assert(memcmp(lv_buf_a, lv_snap_a, sizeof(lv_buf_a)) == 0);
+        assert(!alpha[FX_Y][FX_X]);
+        assert(!z52_lv_pipe_cache()->busy);
+
+        g_imb_layout = 4u;
+        memset(lv_buf_a, 100, sizeof(lv_buf_a));
+        z52_photo_fx_lv_submit_before(lv_regs);
+        assert(fx->lv_frames == f0 + 1u);
+        assert(memcmp(lv_buf_a, lv_snap_a, sizeof(lv_buf_a)) != 0);
+        z52_photo_fx_tick();
+        assert(alpha[FX_Y][FX_X] == FX_ALPHA + 3);
+    }
+
+    /* 7. JPEG parity. Identical source and seed for every grain setting.
+     * For mist, compare corresponding samples on a 4x larger JPEG with
+     * constant cells, so both grids have exactly the same input averages. */
+    {
+        static uint8_t preview[128 * 128], still[512 * 512];
+        for (unsigned mode = 1; mode <= 6; mode++) {
+            for (unsigned i = 0; i < sizeof(preview); i++)
+                preview[i] = still[i] = (uint8_t)(i * 31u);
+            fx_apply_preview(preview, 128, 128, 128, 0, mode, 19);
+            z52_photo_fx_apply_y_plane(still, 128, 128, 128, 0, mode, fx_seed(19));
+            assert(!memcmp(still, preview, sizeof(preview)));
+            for (unsigned y = 0; y < 512; y++)
+                for (unsigned x = 0; x < 512; x++)
+                    still[y*512+x] = preview[(y/4)*128+x/4] =
+                        ((x/32 + y/32) & 1) ? 225 : 35;
+            fx_apply_preview(preview, 128, 128, 128, mode, 0, 19);
+            z52_photo_fx_apply_y_plane(still, 512, 512, 512, mode, 0, fx_seed(19));
+            for (unsigned y = 0; y < 128; y++)
+                for (unsigned x = 0; x < 128; x++)
+                    assert(preview[y*128+x] == still[4*y*512+4*x]);
+        }
+    }
+
+    /* 9. SNOR Word 3 (0x0F2C) persistence: Mist + Grain survive cold reboot & preserve stock byte + LUT strength */
+    {
+        /* Pre-seed Word 3 with stock byte 0x5C and LUT strength=2 (50% encoded as 2) */
+        g_persist_word3 = z52_persist_encode_word(0x5Cu, (uint16_t)(2u << Z52_PERSIST3_LUT_STR_SHIFT));
+        uint32_t saves0 = g_save_settings_calls;
+
+        z52_photo_fx_mist_menu_pick(Z52_PHOTO_FX_MIST_BLACK_50);   /* 6 = Black 1 */
+        z52_photo_fx_grain_menu_pick(Z52_PHOTO_FX_GRAIN_HP5_HI);   /* 6 = HP5 High */
+        assert(g_save_settings_calls == saves0 + 2u);
+        assert((g_persist_word3 & 0xFFu) == 0x5Cu);
+        uint16_t p3 = 0u;
+        assert(z52_persist3_read_raw(&p3) == 1);
+        assert((((uint32_t)p3 >> Z52_PERSIST3_MIST_SHIFT) & Z52_PERSIST3_MIST_MASK) == Z52_PHOTO_FX_MIST_BLACK_50);
+        assert((((uint32_t)p3 >> Z52_PERSIST3_GRAIN_SHIFT) & Z52_PERSIST3_GRAIN_MASK) == Z52_PHOTO_FX_GRAIN_HP5_HI);
+        assert((((uint32_t)p3 >> Z52_PERSIST3_LUT_STR_SHIFT) & Z52_PERSIST3_LUT_STR_MASK) == 2u);
+
+        /* Cold reboot: wipe state RAM and disarm gate; tick must restore modes, strengths, and re-arm gate */
+        memset(g_ram, 0, sizeof(g_ram));
+        g_armed = 0;
+        z52_photo_fx_tick();
+        assert(g_armed == 1);
+        assert(z52_photo_fx_mist_menu_get() == Z52_PHOTO_FX_MIST_BLACK_50);
+        assert(z52_photo_fx_grain_menu_get() == Z52_PHOTO_FX_GRAIN_HP5_HI);
+        assert(z52_photo_fx_state()->mist_strength == 2u);
+        assert(z52_photo_fx_state()->grain_strength == 2u);
+        assert(strcmp(z52_photo_fx_mist_panel_short_label(0u), "B 1") == 0);
+        assert(strcmp(z52_photo_fx_grain_panel_short_label(0u), "HP5 H") == 0);
+
+        /* Out-of-range value 7 in SNOR Word 3 must clamp cleanly to OFF without arming */
+        g_persist_word3 = z52_persist_encode_word(0x5Cu, (uint16_t)((7u << Z52_PERSIST3_MIST_SHIFT) | (7u << Z52_PERSIST3_GRAIN_SHIFT)));
+        memset(g_ram, 0, sizeof(g_ram));
+        g_armed = 0;
+        z52_photo_fx_tick();
+        assert(g_armed == 0);
+        assert(z52_photo_fx_mist_menu_get() == Z52_PHOTO_FX_MIST_OFF);
+        assert(z52_photo_fx_grain_menu_get() == Z52_PHOTO_FX_GRAIN_OFF);
     }
 
     printf("PHOTO_FX_HOST_OK\n");

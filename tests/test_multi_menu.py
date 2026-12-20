@@ -175,6 +175,8 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
     def test_snor_word2_layout_and_crc8_codec(self) -> None:
         self.assertEqual(FW_DATA.PERSIST_WORD2_VA, 0x0A03EA23C8)
         self.assertEqual(z52_ctl.PERSIST_WORD2_VA, 0x0A03EA23C8)
+        self.assertEqual(FW_DATA.PERSIST_WORD3_VA, 0x0A03EA23F8)
+        self.assertEqual(z52_ctl.PERSIST_WORD3_VA, 0x0A03EA23F8)
 
         # Encode stock byte 0x5A + photo_lut=7 + log_lut=8 with magic 0xA000 and CRC-8
         stock_byte = 0x5A

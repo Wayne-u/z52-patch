@@ -31,55 +31,10 @@ static inline uint32_t lv_fnv1a_byte(uint32_t h, uint8_t b) {
     return h * 16777619u;
 }
 
-/* Row-level 64B cache maintenance helpers (caller issues dsb sy once per strip/frame). */
-static inline void lv_dcache_inv_nodsb(const void *addr, uint32_t len) {
-    if (!addr || len == 0u) {
-        return;
-    }
-#if defined(__aarch64__)
-    uintptr_t raw_start = (uintptr_t)addr;
-    uintptr_t raw_end   = raw_start + (uintptr_t)len;
-    uintptr_t p         = raw_start & ~63ULL;
-    if (p < raw_start) {
-        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
-        p += 64u;
-    }
-    uintptr_t full_end = raw_end & ~63ULL;
-    while (p < full_end) {
-        __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
-        p += 64u;
-    }
-    if (p < raw_end) {
-        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
-    }
-#else
-    (void)addr;
-    (void)len;
-#endif
-}
-
-static inline void lv_dcache_clean_inv_nodsb(const void *addr, uint32_t len) {
-    if (!addr || len == 0u) {
-        return;
-    }
-#if defined(__aarch64__)
-    uintptr_t p   = ((uintptr_t)addr) & ~63ULL;
-    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
-    while (p < end) {
-        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
-        p += 64u;
-    }
-#else
-    (void)addr;
-    (void)len;
-#endif
-}
-
-static inline void lv_dsb_sy(void) {
-#if defined(__aarch64__)
-    __asm__ volatile("dsb sy" ::: "memory");
-#endif
-}
+/* Row-level 64B cache maintenance aliases backed by Layer-2 z52_mem.h primitives. */
+#define lv_dcache_inv_nodsb       z52_mem_dcache_inv_nodsb
+#define lv_dcache_clean_inv_nodsb z52_mem_dcache_clean_inv_nodsb
+#define lv_dsb_sy                 z52_mem_dsb_sy
 
 /* 8-point (2 rows x 4 cols) Y + UV FNV-1a fingerprint inside the active crop box.
  * When `inv_first` is non-zero, invalidates only the touched 64B cache lines so a

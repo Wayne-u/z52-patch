@@ -3,6 +3,17 @@
 
 #include <stdint.h>
 #include "z52_ram.h"
+#include "z52_mem.h"
+
+/* Passive check only. Never take a writable pointer from a DISP register.
+ * The bus may carry the WB alias, even for a non-cacheable descriptor. */
+static inline uint64_t z52_lv_direct_y_pa(uint64_t base) {
+    volatile const uint32_t *r = (volatile const uint32_t *)(uintptr_t)base;
+    if ((r[FW_DISP_DIRECT_CTRL / 4] & 3u) != 3u) return 0;
+    uint64_t lo = r[FW_DISP_DIRECT_Y / 4];
+    uint64_t hi = r[FW_DISP_DIRECT_Y / 4 + 1] & 15u;
+    return z52_mem_to_pa(lo | (hi << 32), 1);
+}
 
 /*
  * 60-FPS Frame-Synchronized LiveView NV12/NV16 Display Pipeline (Pure-RO).
@@ -61,9 +72,14 @@ typedef struct z52_lv_pipe_cache {
     uint32_t task_active;                       /* +0x018: 1 once unlocked hook (0x402BF514) ran */
     uint32_t _hdr_pad[9];                       /* +0x01C..+0x03F: pad header to 64 B */
     z52_lv_guard_entry_t guard[Z52_LV_GUARD_SLOTS]; /* +0x040..+0x1BF: 384 B (8 x 48 B) */
-    uint8_t  fc_y[256];                         /* +0x1C0..+0x2BF: 64B-aligned Y LUT */
-    uint8_t  fc_cb[256];                        /* +0x2C0..+0x3BF: 64B-aligned Cb LUT */
-    uint8_t  fc_cr[256];                        /* +0x3C0..+0x4BF: 64B-aligned Cr LUT */
+    union {
+        struct {
+            uint8_t  fc_y[256];                         /* +0x1C0..+0x2BF: 64B-aligned Y LUT */
+            uint8_t  fc_cb[256];                        /* +0x2C0..+0x3BF: 64B-aligned Cb LUT */
+            uint8_t  fc_cr[256];                        /* +0x3C0..+0x4BF: 64B-aligned Cr LUT */
+        };
+        uint64_t direct_desc[FW_LV_DESC_MIN_SIZE / 8];
+    };
     uint8_t  _reserved[64];                     /* +0x4C0..+0x4FF: pad to 1,280 B (0x500) */
 } z52_lv_pipe_cache_t;
 
@@ -78,6 +94,160 @@ static inline z52_lv_pipe_cache_t *z52_lv_pipe_cache(void) {
 #else
     return (z52_lv_pipe_cache_t *)(uintptr_t)(Z52_STATE_RAM_VA + 0x7000ULL);
 #endif
+}
+
+/* Only accept the last observed pair while the producer still owns it.
+ * At submission +A58 has moved to +A60. +A68 is next for release. */
+static inline int z52_lv_retained(uint64_t y, uint64_t uv, uint32_t fmt) {
+    /* 40CDA718..734 maps queue 3 to selector 2. Queue 1 bypasses slot 53. */
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i == 1) continue;
+        uintptr_t base = FW_LV_QUEUE_VA + i * FW_LV_QUEUE_STRIDE;
+        volatile const uint64_t *prev = (volatile const uint64_t *)(base + FW_LV_QUEUE_PREV);
+        if (prev[-1]) continue; /* +A58 must be clear during submission */
+        uintptr_t node = *prev;
+        uintptr_t offset = node - (base + FW_LV_QUEUE_FIRST);
+        if (offset >= 8u * FW_LV_QUEUE_NODE_SIZE || offset % FW_LV_QUEUE_NODE_SIZE) continue;
+        if (*(volatile const uint8_t *)node == 1 &&
+            *(volatile const uint64_t *)(node + 0xb0) == FW_LV_RELEASE_FN &&
+            *(volatile const uint64_t *)(node + 0x20) == y &&
+            *(volatile const uint64_t *)(node + 0x28) == uv &&
+            *(volatile const uint32_t *)(node + 0x30) == fmt && *prev == node && !prev[-1]) return 1;
+    }
+    return 0;
+}
+
+/* 402D9094 consumes fmt, Y and UV synchronously. Hold busy through return.
+ * Invalidate the unpacked false-color cache before borrowing its storage. */
+static inline uint64_t z52_lv_direct_desc(z52_lv_pipe_cache_t *cache, uint32_t fmt,
+                                          uint64_t y, uint64_t uv) {
+    cache->fc_cache_va = 0;
+    cache->direct_desc[FW_LV_DESC_FMT_OFF / 8] = fmt;
+    cache->direct_desc[FW_LV_DESC_Y_VA_OFF / 8] = y;
+    cache->direct_desc[FW_LV_DESC_UV_VA_OFF / 8] = uv;
+    return (uintptr_t)cache->direct_desc;
+}
+
+/* Snapshot of LiveView display-driver geometry (committed or pre-commit task request). */
+typedef struct z52_lv_geom {
+    uint32_t buf_w;
+    uint32_t buf_h;
+    uint32_t ystride;
+    uint32_t uvstride;
+    uint32_t crop_x0;
+    int32_t  crop_y0;
+    uint32_t crop_x1;
+    uint32_t crop_y1;
+    uint32_t crop_w;
+    uint32_t crop_h;
+    uint32_t fmt;
+} z52_lv_geom_t;
+
+/* Read current DISP driver geometry, applying pre-commit request overrides when
+ * `req != 0` (slot 53). Pass `req == 0` in slot 17 where driver fields are committed. */
+static inline void z52_lv_read_drv_geom(uint64_t req, z52_lv_geom_t *g) {
+    uint32_t dim = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
+    g->buf_w    = dim & 0xFFFFu;
+    g->buf_h    = (dim >> 16) & 0x3FFFu;
+    g->ystride  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
+    g->uvstride = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_UV_STRIDE_VA;
+    g->crop_x0  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
+    g->crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
+    g->crop_x1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
+    g->crop_y1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
+    g->crop_w   = 0u;
+    g->crop_h   = 0u;
+    g->fmt      = 0u;
+    if (req != 0ULL) {
+        if (*(volatile const uint8_t *)(uintptr_t)(req + 0x14ULL) != 0u) {
+            g->buf_w   = *(volatile const uint16_t *)(uintptr_t)(req + 0x16ULL);
+            g->buf_h   = *(volatile const uint16_t *)(uintptr_t)(req + 0x18ULL);
+            g->ystride = *(volatile const uint16_t *)(uintptr_t)(req + 0x1AULL);
+        }
+        if (*(volatile const uint8_t *)(uintptr_t)(req + 0x1EULL) != 0u) {
+            g->crop_x0 = *(volatile const uint16_t *)(uintptr_t)(req + 0x20ULL);
+            g->crop_y0 = (int32_t)*(volatile const int16_t *)(uintptr_t)(req + 0x22ULL);
+            g->crop_x1 = *(volatile const uint16_t *)(uintptr_t)(req + 0x24ULL);
+            g->crop_y1 = *(volatile const uint16_t *)(uintptr_t)(req + 0x26ULL);
+        }
+    }
+}
+
+/* Validate an 8-bit NV16/NV12 LiveView frame descriptor & resolve cropped Y plane
+ * canonical PA + WB cacheable VA. Returns 1 on success, 0 if unsupported/invalid. */
+static inline int z52_lv_validate_8bit_y(
+    uint64_t desc, z52_lv_geom_t *g,
+    uint64_t *raw_y_out, uint64_t *y_pa_out, uint64_t *y_va_out, uint64_t *y_bytes_out) {
+    if ((desc & 3ULL) != 0ULL || z52_mem_to_pa(desc, FW_LV_DESC_MIN_SIZE) == 0ULL) {
+        return 0;
+    }
+    uint32_t fmt = *(volatile const uint32_t *)(uintptr_t)(desc + FW_LV_DESC_FMT_OFF);
+    if (fmt != FW_LV_FMT_NV16_8BIT && fmt != FW_LV_FMT_NV12_8BIT) {
+        return 0;
+    }
+    if (g->crop_y0 < 0 || (g->crop_x0 & 1u)) {
+        return 0;
+    }
+    uint32_t uy0 = (uint32_t)g->crop_y0;
+    if (g->crop_x1 <= g->crop_x0 || g->crop_y1 <= uy0) {
+        return 0;
+    }
+    uint32_t crop_w = g->crop_x1 - g->crop_x0;
+    uint32_t crop_h = g->crop_y1 - uy0;
+    if (crop_w < 64u || crop_w > 2048u || crop_h < 64u || crop_h > 1536u) {
+        return 0;
+    }
+    if (g->ystride == 0u || g->ystride > 4096u || g->crop_x0 + crop_w > g->ystride) {
+        return 0;
+    }
+    if ((g->buf_w != 0u && g->crop_x0 + crop_w > g->buf_w) ||
+        (g->buf_h != 0u && uy0 + crop_h > g->buf_h)) {
+        return 0;
+    }
+    uint64_t raw_y   = *(volatile const uint64_t *)(uintptr_t)(desc + FW_LV_DESC_Y_VA_OFF);
+    uint64_t y_addr  = raw_y + (uint64_t)g->ystride * (uint64_t)uy0;
+    uint64_t y_bytes = (uint64_t)g->ystride * (uint64_t)crop_h;
+    if (y_addr < raw_y) {
+        return 0;
+    }
+    uint64_t y_pa = z52_mem_to_pa(y_addr, y_bytes);
+    uint64_t y_va = z52_mem_to_cacheable(y_addr, y_bytes);
+    if (!y_pa || !y_va) {
+        return 0;
+    }
+    g->fmt       = fmt;
+    g->crop_w    = crop_w;
+    g->crop_h    = crop_h;
+    *raw_y_out   = raw_y;
+    *y_pa_out    = y_pa;
+    *y_va_out    = y_va;
+    *y_bytes_out = y_bytes;
+    return 1;
+}
+
+/* Lazy-initialize the shared 8-slot LiveView double-grade guard ring. */
+static inline void z52_lv_guard_init(z52_lv_pipe_cache_t *c) {
+    if (c->magic == Z52_LV_CACHE_MAGIC) {
+        return;
+    }
+    c->guard_next = 0u;
+    for (uint32_t i = 0u; i < Z52_LV_GUARD_SLOTS; i++) {
+        c->guard[i].y_pa      = 0ULL;
+        c->guard[i].uv_pa     = 0ULL;
+        c->guard[i].active_va = 0ULL;
+        c->guard[i].owner     = Z52_LV_OWNER_NONE;
+        c->guard[i].gen       = 0u;
+        c->guard[i].pre_fp    = 0u;
+        c->guard[i].post_fp   = 0u;
+        c->guard[i].crop_xy   = 0u;
+        c->guard[i].crop_wh   = 0u;
+    }
+    c->fc_cache_va  = 0ULL;
+    c->fc_cache_gen = 0u;
+#if defined(__aarch64__)
+    __asm__ volatile("dmb ishst" ::: "memory");
+#endif
+    c->magic = Z52_LV_CACHE_MAGIC;
 }
 
 /* HookSpec callback installed at 0x402BF514 -> b 0x402D5978 (unlocked, BEFORE 0x402D5A14). */

@@ -45,6 +45,14 @@
 #define FW_DISP_DRV_CROP_X1_VA     0x0A02F8E148ULL /* u16: active crop right (crop_w = x1 - x0) */
 #define FW_DISP_DRV_CROP_Y1_VA     0x0A02F8E14AULL /* u16: active crop bottom (crop_h = y1 - y0) */
 
+/* C1.20 40cda350..364 builds the node ring, 40cda740..7d4 rotates it. */
+#define FW_LV_QUEUE_VA             0x0A03069218ULL
+#define FW_LV_QUEUE_STRIDE         0xA70u
+#define FW_LV_QUEUE_FIRST          0x1E0u
+#define FW_LV_QUEUE_NODE_SIZE      0xB8u
+#define FW_LV_QUEUE_PREV           0xA60u
+#define FW_LV_RELEASE_FN           0x40E678D8ULL
+
 /* Frame descriptor (x0 at 0x402D9094) offsets & format codes (table 0x416808E0) */
 #define FW_LV_DESC_MIN_SIZE        0x120ULL
 #define FW_LV_DESC_FMT_OFF         0x000ULL        /* u32: format index */

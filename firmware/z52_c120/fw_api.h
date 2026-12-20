@@ -17,7 +17,8 @@
 
 /* ---- SNOR-persisted RAM settings words (1-byte-in-4-byte; bits 0..7 stock) ---- */
 #define FW_PERSIST_WORD_VA        0x0A03EA2374ULL /* item 0x0F0B */
-#define FW_PERSIST_WORD2_VA       0x0A03EA23C8ULL /* item 0x0F20 (8-slot LUT persistence) */
+#define FW_PERSIST_WORD2_VA       0x0A03EA23C8ULL /* item 0x0F20 (8-slot LUT & N-RAW restore) */
+#define FW_PERSIST_WORD3_VA       0x0A03EA23F8ULL /* item 0x0F2C (Photo FX & LUT strength) */
 
 /* ---- Native Menus & Domain-Isolated Leaf Sub-pages ---- */
 #define FW_PHOTO_PAGE_VA          0x0A028D0780ULL
@@ -101,6 +102,9 @@
 /* ---- Display Units (EVF=DISP0, LCD=DISP1) MMIO & DRAM bounds ---- */
 #define FW_DISP0_BASE             0x15480000ULL
 #define FW_DISP1_BASE             0x15484000ULL
+/* Direct input active-plane check: 0x402B38A8 (Y). */
+#define FW_DISP_DIRECT_CTRL       0x100u
+#define FW_DISP_DIRECT_Y          0x210u
 #define FW_DRAM_BASE              0x0A00000000ULL
 #define FW_DRAM_LIMIT             0x0A80000000ULL
 #define FW_IMG_DRAM_BASE          0x0800000000ULL

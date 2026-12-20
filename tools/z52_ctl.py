@@ -59,6 +59,7 @@ QEMU_VFS_FLAG_READY = 1
 
 # SNOR Persistence Word 2 (item 0x0F20: 4-bit photo_lut + 4-bit log_lut)
 PERSIST_WORD2_VA = getattr(FW_DATA, "PERSIST_WORD2_VA", 0x0A03EA23C8)
+PERSIST_WORD3_VA = getattr(FW_DATA, "PERSIST_WORD3_VA", 0x0A03EA23F8)
 PERSIST_MAGIC_MASK = 0xE000
 PERSIST_MAGIC_VAL = 0xA000
 
@@ -822,12 +823,15 @@ def main(argv: list[str] | None = None) -> None:
             valid, payload, saves = read_words(qmp, PERSIST_STATE_VA, 3)
             pw = read_words(qmp, FW_DATA.PERSIST_WORD_VA, 1)[0]
             pw2 = read_words(qmp, PERSIST_WORD2_VA, 1)[0]
+            pw3 = read_words(qmp, PERSIST_WORD3_VA, 1)[0]
         finally:
             qmp.close()
         d1 = decode_persist_word(pw)
         p1 = d1["payload_int"]
         d2 = decode_persist_word(pw2)
         p2 = d2["payload_int"]
+        d3 = decode_persist_word(pw3)
+        p3 = d3["payload_int"]
         w1_fields = {
             "valid": d1["valid"],
             "stock_byte": d1["stock_byte"],
@@ -847,6 +851,18 @@ def main(argv: list[str] | None = None) -> None:
             "photo_lut": photo_lut_v2,
             "log_lut": log_lut_v2,
         }
+        mist_v3 = (p3 >> 0) & 0x7 if d3["valid"] else 0
+        grain_v3 = (p3 >> 3) & 0x7 if d3["valid"] else 0
+        lut_str_enc = (p3 >> 6) & 0x3 if d3["valid"] else 0
+        lut_str_v3 = (lut_str_enc + 3) & 0x3
+        w3_fields = {
+            "valid": d3["valid"],
+            "stock_byte": d3["stock_byte"],
+            "payload": d3["payload"],
+            "mist": mist_v3,
+            "grain": grain_v3,
+            "photo_lut_strength": lut_str_v3,
+        }
         print(json.dumps({
             "valid": bool(valid),
             "last_payload": hex(payload),
@@ -859,6 +875,10 @@ def main(argv: list[str] | None = None) -> None:
             "snor_word2_photo_lut": photo_lut_v2,
             "snor_word2_log_lut": log_lut_v2,
             "snor_word2_decoded": w2_fields,
+            "snor_word3_va": hex(PERSIST_WORD3_VA),
+            "snor_word3": hex(pw3),
+            "snor_word3_valid": d3["valid"],
+            "snor_word3_decoded": w3_fields,
         }, indent=2))
     elif ns.action == "menu-status":
         qmp = QmpClient(sock)

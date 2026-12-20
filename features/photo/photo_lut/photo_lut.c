@@ -139,12 +139,22 @@ static void photo_lut_init_if_needed(volatile z52_photo_lut_state_t *st) {
     st->magic = Z52_PHOTO_LUT_MAGIC;
 }
 
+static inline uint32_t photo_lut_strength_to_persist(uint32_t s) {
+    return (s <= Z52_PHOTO_LUT_STRENGTH_MAX) ? ((s + 1u) & 3u) : 0u;
+}
+
+static inline uint32_t photo_lut_strength_from_persist(uint32_t enc) {
+    return (enc + 3u) & 3u;
+}
+
 static void photo_lut_sync_from_persist(void) {
     volatile z52_photo_lut_state_t *st = z52_photo_lut_state();
     photo_lut_init_if_needed(st);
     if (st->persist_loaded) {
         return;
     }
+
+    int any_ok = 0;
 
     /* Primary persistence: SNOR Word 2 (0x0F20, 4-bit photo_lut 0..8) */
     uint16_t raw2 = 0u;
@@ -153,13 +163,28 @@ static void photo_lut_sync_from_persist(void) {
         if (m > Z52_PHOTO_LUT_MODE_MAX) {
             m = Z52_PHOTO_LUT_MODE_OFF;
         }
-        st->persist_loaded = 1u;
-        st->mode           = m;
-        st->tick_div       = 0u;
-        photo_lut_dmb_ishst();
+        st->mode     = m;
+        st->tick_div = 0u;
+        any_ok       = 1;
         if (m != Z52_PHOTO_LUT_MODE_OFF) {
             z52_gate_arm_from_menu();
         }
+    }
+
+    /* Strength persistence: SNOR Word 3 (0x0F2C, 2-bit: 0=100%, 1=25%, 2=50%, 3=75%) */
+    uint16_t raw3 = 0u;
+    if (z52_persist3_read_raw(&raw3)) {
+        uint32_t enc = ((uint32_t)raw3 >> Z52_PERSIST3_LUT_STR_SHIFT) & Z52_PERSIST3_LUT_STR_MASK;
+        uint32_t s   = photo_lut_strength_from_persist(enc);
+        st->strength      = s;
+        st->last_strength = s;
+        st->tick_div      = 0u;
+        any_ok            = 1;
+    }
+
+    if (any_ok) {
+        st->persist_loaded = 1u;
+        photo_lut_dmb_ishst();
     }
 }
 
@@ -434,6 +459,7 @@ const char *z52_photo_lut_menu_short_label(uint32_t idx) {
 uint32_t z52_photo_lut_strength_menu_get(void) {
     volatile z52_photo_lut_state_t *st = z52_photo_lut_state();
     photo_lut_init_if_needed(st);
+    photo_lut_sync_from_persist();
     uint32_t s = st->strength;
     return (s <= Z52_PHOTO_LUT_STRENGTH_MAX) ? s : Z52_PHOTO_LUT_STRENGTH_100;
 }
@@ -444,9 +470,11 @@ void z52_photo_lut_strength_menu_pick(uint32_t idx) {
     }
     volatile z52_photo_lut_state_t *st = z52_photo_lut_state();
     photo_lut_init_if_needed(st);
-    st->strength      = idx;
-    st->last_strength = idx;
-    st->tick_div      = 0u;
+    photo_lut_sync_from_persist();
+    st->persist_loaded = 1u;
+    st->strength       = idx;
+    st->last_strength  = idx;
+    st->tick_div       = 0u;
     z52_core_ram()->lv.lut_gen++;
     if (st->mode != Z52_PHOTO_LUT_MODE_OFF) {
         uint32_t base_prof = Z52_MIPU_BASE_STOCK;
@@ -458,6 +486,11 @@ void z52_photo_lut_strength_menu_pick(uint32_t idx) {
         }
     }
     photo_lut_dmb_ishst();
+    z52_persist3_set_field(
+        Z52_PERSIST3_LUT_STR_SHIFT,
+        Z52_PERSIST3_LUT_STR_MASK,
+        photo_lut_strength_to_persist(idx));
+    st->persist_saves++;
 }
 
 /* The native picker also lists unpopulated card slots. Keep the last valid

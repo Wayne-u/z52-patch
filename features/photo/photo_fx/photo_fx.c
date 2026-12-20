@@ -2,6 +2,7 @@
 #include "z52_lv_pipe.h"
 #include "z52_osd.h"
 #include "z52_mem.h"
+#include "z52_persist.h"
 #include "z52_still_addrs.h"
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -13,7 +14,8 @@
  * Hooks the existing canonical Loader v2 JPEG pre-encode slots 0 & 1
  * (0x40C9C89C / 0x40C9C8E4 -> fw_jpeg_kick) with ZERO Loader changes:
  *   - 0% CPU overhead when both Mist and Grain are OFF
- *   - Auto-bypasses HSFC+ C15/C30 bursts (FW_STILL_IMB_LAYOUT_SEL_VA == 1)
+ *   - Auto-bypasses HSFC+ C15/C30 bursts for JPEG and LiveView preview/badge
+ *     (FW_STILL_IMB_LAYOUT_SEL_VA == 1), resuming preview when switching back
  *   - Auto-bypasses Video mode and Playback/Retouch (disp_state == 2 || 3)
  *   - Stack-only 5-row sliding-strip 32x32 bloom (~2.6 KiB stack, 0 DRAM pool)
  *   - Single Write-Back cacheable Y-plane pass fusing Mist + Correlated Grain
@@ -75,18 +77,51 @@ static void fx_init_if_needed(volatile z52_photo_fx_state_t *st) {
     st->dedup_cfg        = 0u;
     st->last_w           = 0u;
     st->last_h           = 0u;
-    st->mist_lv_preview  = Z52_PHOTO_FX_LV_STATIC; /* Default ON */
-    st->grain_lv_preview = Z52_PHOTO_FX_LV_DYNAMIC;
+    st->lv_inflight      = 0u;
+    st->persist_loaded   = 0u;
     st->lv_frames        = 0u;
     st->mist_strength    = 1u; /* Default 1/2 */
     st->grain_strength   = 1u; /* Default Med */
     st->badge_busy       = 0u;
     st->last_lv_y_pa     = 0ULL;
     for (uint32_t i = 0u; i < 3u; i++) st->badge_planes[i] = 0;
-    st->lv_task_active   = 0u;
-    st->lv_busy          = 0u;
+    st->lv_fallbacks     = 0u;
+    st->pending_desc     = 0ULL;
+    st->lv_delayed       = 0u;
+    st->held_desc = st->input_y = 0;
     fx_dmb_ishst();
     st->magic = Z52_PHOTO_FX_MAGIC;
+}
+
+static void fx_sync_from_persist(volatile z52_photo_fx_state_t *st) {
+    if (st->persist_loaded) {
+        return;
+    }
+    uint16_t raw3 = 0u;
+    if (!z52_persist3_read_raw(&raw3)) {
+        return;
+    }
+    uint32_t mist  = ((uint32_t)raw3 >> Z52_PERSIST3_MIST_SHIFT) & Z52_PERSIST3_MIST_MASK;
+    uint32_t grain = ((uint32_t)raw3 >> Z52_PERSIST3_GRAIN_SHIFT) & Z52_PERSIST3_GRAIN_MASK;
+    if (mist > Z52_PHOTO_FX_MIST_MAX) {
+        mist = Z52_PHOTO_FX_MIST_OFF;
+    }
+    if (grain > Z52_PHOTO_FX_GRAIN_MAX) {
+        grain = Z52_PHOTO_FX_GRAIN_OFF;
+    }
+    st->mist_mode  = mist;
+    st->grain_mode = grain;
+    if (mist != Z52_PHOTO_FX_MIST_OFF) {
+        st->mist_strength = (mist - 1u) % 3u;
+    }
+    if (grain != Z52_PHOTO_FX_GRAIN_OFF) {
+        st->grain_strength = (grain - 1u) % 3u;
+    }
+    st->persist_loaded = 1u;
+    fx_dmb_ishst();
+    if (mist != Z52_PHOTO_FX_MIST_OFF || grain != Z52_PHOTO_FX_GRAIN_OFF) {
+        z52_gate_arm_from_menu();
+    }
 }
 
 static void fx_vblur_row(
@@ -100,9 +135,7 @@ static void fx_vblur_row(
 
 /* ---- Unified AArch64 NEON + L1D-Hot Streaming Mist & Film Grain Engine ----
  *
- * Powers BOTH 60-FPS LiveView (Slot 53, cell_shift=4 -> 16x16 cells, ~1.0-1.5 ms/frame)
- * AND 24 MP Still JPEG (Slots 0/1, cell_shift=5 -> 32x32 cells, ~35-65 ms/frame vs
- * ~1.0-1.5 s scalar, eliminating post-shot Menu/Playback stutter). */
+ * Shared by LiveView (slots 53/17) and Still JPEG (slots 0/1). */
 
 static void fx_update_badge(volatile z52_photo_fx_state_t *st);
 
@@ -155,54 +188,10 @@ static inline uint32_t fx_row_hash_off(uint32_t y, uint32_t seed) {
     return (h >> 16) & 511u;
 }
 
-static inline void fx_dcache_inv_nodsb(const void *addr, uint32_t len) {
-    if (!addr || len == 0u) {
-        return;
-    }
-#if defined(__aarch64__)
-    uintptr_t raw_start = (uintptr_t)addr;
-    uintptr_t raw_end   = raw_start + (uintptr_t)len;
-    uintptr_t p         = raw_start & ~63ULL;
-    if (p < raw_start) {
-        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
-        p += 64u;
-    }
-    uintptr_t full_end = raw_end & ~63ULL;
-    while (p < full_end) {
-        __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
-        p += 64u;
-    }
-    if (p < raw_end) {
-        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
-    }
-#else
-    (void)addr;
-    (void)len;
-#endif
-}
-
-static inline void fx_dcache_clean_inv_nodsb(const void *addr, uint32_t len) {
-    if (!addr || len == 0u) {
-        return;
-    }
-#if defined(__aarch64__)
-    uintptr_t p   = ((uintptr_t)addr) & ~63ULL;
-    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
-    while (p < end) {
-        __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
-        p += 64u;
-    }
-#else
-    (void)addr;
-    (void)len;
-#endif
-}
-
-static inline void fx_dsb_sy(void) {
-#if defined(__aarch64__)
-    __asm__ volatile("dsb sy" ::: "memory");
-#endif
-}
+/* Row-level 64B cache maintenance aliases backed by Layer-2 z52_mem.h primitives. */
+#define fx_dcache_inv_nodsb       z52_mem_dcache_inv_nodsb
+#define fx_dcache_clean_inv_nodsb z52_mem_dcache_clean_inv_nodsb
+#define fx_dsb_sy                 z52_mem_dsb_sy
 
 /* 8-point (2 rows x 4 cols x 4 bytes) Y-plane FNV-1a fingerprint inside the active crop box.
  * Invalidates at most 8 cache lines when inv_first != 0 (< 1 us). */
@@ -242,32 +231,10 @@ static uint32_t fx_lv_sample_fp(
     return hash;
 }
 
-static void fx_lv_cache_init_if_needed(z52_lv_pipe_cache_t *c) {
-    if (c->magic == Z52_LV_CACHE_MAGIC) {
-        return;
-    }
-    c->guard_next = 0u;
-    for (uint32_t i = 0u; i < Z52_LV_GUARD_SLOTS; i++) {
-        c->guard[i].y_pa      = 0ULL;
-        c->guard[i].uv_pa     = 0ULL;
-        c->guard[i].active_va = 0ULL;
-        c->guard[i].owner     = Z52_LV_OWNER_NONE;
-        c->guard[i].gen       = 0u;
-        c->guard[i].pre_fp    = 0u;
-        c->guard[i].post_fp   = 0u;
-        c->guard[i].crop_xy   = 0u;
-        c->guard[i].crop_wh   = 0u;
-    }
-    c->fc_cache_va  = 0ULL;
-    c->fc_cache_gen = 0u;
-    fx_dmb_ishst();
-    c->magic = Z52_LV_CACHE_MAGIC;
-}
-
 static int fx_lv_guard_check(
     const z52_lv_pipe_cache_t *c,
     uint64_t y_pa, uint64_t cfg_key,
-    uint32_t crop_xy, uint32_t crop_wh, uint32_t pre_fp) {
+    uint32_t crop_xy, uint32_t crop_wh, uint32_t stride, uint32_t pre_fp, int paired) {
     if (c->magic != Z52_LV_CACHE_MAGIC) {
         return 0;
     }
@@ -278,8 +245,8 @@ static int fx_lv_guard_check(
             e->owner == Z52_LV_OWNER_PHOTO_FX &&
             e->active_va == cfg_key &&
             e->crop_xy == crop_xy &&
-            e->crop_wh == crop_wh &&
-            e->post_fp != e->pre_fp &&
+            e->crop_wh == crop_wh && e->gen == stride &&
+            (paired || e->post_fp != e->pre_fp) &&
             pre_fp == e->post_fp) {
             return 1;
         }
@@ -290,7 +257,7 @@ static int fx_lv_guard_check(
 static void fx_lv_guard_record(
     z52_lv_pipe_cache_t *c,
     uint64_t y_pa, uint64_t cfg_key,
-    uint32_t crop_xy, uint32_t crop_wh,
+    uint32_t crop_xy, uint32_t crop_wh, uint32_t stride,
     uint32_t pre_fp, uint32_t post_fp) {
     uint32_t slot = Z52_LV_GUARD_SLOTS;
     for (uint32_t i = 0u; i < Z52_LV_GUARD_SLOTS; i++) {
@@ -308,7 +275,7 @@ static void fx_lv_guard_record(
     e->uv_pa     = 0ULL;
     e->active_va = cfg_key;
     e->owner     = Z52_LV_OWNER_PHOTO_FX;
-    e->gen       = 0u;
+    e->gen       = stride;
     e->pre_fp    = pre_fp;
     e->post_fp   = post_fp;
     e->crop_xy   = crop_xy;
@@ -373,11 +340,11 @@ static void fx_build_band_row_fast(
             uint16x8_t s = vpadalq_u8(vpaddlq_u8(v0), v2);
             s = vpadalq_u8(s, v4);
             s = vpadalq_u8(s, v6);
-            uint64x2_t s64 = vpaddlq_u32(vpaddlq_u16(s));
-            uint32_t a0 = (uint32_t)vgetq_lane_u64(s64, 0) << 3;
-            uint32_t a1 = (uint32_t)vgetq_lane_u64(s64, 1) << 3;
-            out_row[bx]      = (uint16_t)((a0 > 65280u) ? 65280u : a0);
-            out_row[bx + 1u] = (uint16_t)((a1 > 65280u) ? 65280u : a1);
+            /* Each half sums 32 bytes, so even 255 * 32 << 3 fits u16. */
+            uint16x4_t sums = vpadd_u16(vget_low_u16(s), vget_high_u16(s));
+            sums = vshl_n_u16(vpadd_u16(sums, sums), 3);
+            out_row[bx] = vget_lane_u16(sums, 0);
+            out_row[bx + 1u] = vget_lane_u16(sums, 1);
         }
     } else if (y1 - y0 == cell_size && (cell_shift == 4u || cell_shift == 5u)) {
         const uint8x16_t v_thr = vdupq_n_u8(FX_BLACK_MIST_THRESH);
@@ -446,7 +413,23 @@ static void fx_build_band_row_fast(
     if (gw > 1u) {
         for (uint32_t pass = 0u; pass < 2u; pass++) {
             uint32_t prev = (uint32_t)out_row[0];
-            for (uint32_t i = 0u; i < gw; i++) {
+            uint32_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (cell_shift == 3u) {
+                /* Preserve the unfiltered left neighbor across in-place stores.
+                 * Round only the second half-add to match (l+2*c+r+2)>>2. */
+                uint16x8_t left = vdupq_n_u16((uint16_t)prev);
+                for (; i + 8u < gw; i += 8u) {
+                    uint16x8_t cur = vld1q_u16(out_row + i);
+                    uint16x8_t right = vld1q_u16(out_row + i + 1u);
+                    uint16x8_t sides = vhaddq_u16(vextq_u16(left, cur, 7), right);
+                    vst1q_u16(out_row + i, vrhaddq_u16(sides, cur));
+                    left = cur;
+                }
+                prev = vgetq_lane_u16(left, 7);
+            }
+#endif
+            for (; i < gw; i++) {
                 uint32_t cur = (uint32_t)out_row[i];
                 uint32_t nxt = (i + 1u < gw) ? (uint32_t)out_row[i + 1u] : cur;
                 out_row[i] = (uint16_t)((prev + (cur << 1) + nxt + 2u) >> 2);
@@ -455,6 +438,62 @@ static void fx_build_band_row_fast(
         }
     }
 }
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+static inline uint8x16_t fx_grain16_neon(
+    uint8x16_t p, uint32_t x, uint32_t fine_off, uint32_t clump_off,
+    int is_hp5, uint8x8_t v_amp) {
+    uint8x16_t inv_p = vmvnq_u8(p);
+    uint16x8_t e_lo = vmull_u8(vget_low_u8(p), vget_low_u8(inv_p));
+    uint16x8_t e_hi = vmull_high_u8(p, inv_p);
+    uint8x16_t env = vuzp2q_u8(vreinterpretq_u8_u16(e_lo), vreinterpretq_u8_u16(e_hi));
+
+    int8x16_t fine = vld1q_s8(k_fx_grain_tile + ((x + fine_off) & 511u));
+    int8x8_t c8 = vld1_s8(k_fx_grain_tile + (((x >> 1) + clump_off) & 511u));
+    int8x16_t c16 = vcombine_s8(c8, c8);
+    int8x16_t clump = vzip1q_s8(c16, c16);
+    int8x16_t n = is_hp5
+        ? vrhaddq_s8(clump, vrhaddq_s8(clump, fine))
+        : vrhaddq_s8(fine, clump);
+
+    int16x8_t sc_lo = vreinterpretq_s16_u16(vshrq_n_u16(vmull_u8(vget_low_u8(env), v_amp), 4));
+    int16x8_t sc_hi = vreinterpretq_s16_u16(vshrq_n_u16(vmull_u8(vget_high_u8(env), v_amp), 4));
+    int16x8_t d_lo = vshrq_n_s16(vmulq_s16(vmovl_s8(vget_low_s8(n)), sc_lo), 9);
+    int16x8_t d_hi = vshrq_n_s16(vmulq_s16(vmovl_high_s8(n), sc_hi), 9);
+
+    uint8x8_t out_lo = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p))), d_lo));
+    uint8x8_t out_hi = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_high_u8(p)), d_hi));
+    return vcombine_u8(out_lo, out_hi);
+}
+
+/* Interpolate two adjacent 8-pixel cells independently. Retain the original
+ * middle anchor and rounding of the 8-wide path. */
+static inline uint8x16_t fx_lv_mist16_neon(
+    uint8x16_t p, const uint8_t *anchors, uint8x8_t wx, uint8x8_t iwx,
+    int black, uint8x8_t alpha) {
+    uint8x8_t l = vdup_n_u8(anchors[0]);
+    uint8x8_t m = vdup_n_u8(anchors[1]);
+    uint8x8_t r = vdup_n_u8(anchors[2]);
+    uint16x8_t lo = vmlal_u8(vmull_u8(l, iwx), m, wx);
+    uint16x8_t hi = vmlal_u8(vmull_u8(m, iwx), r, wx);
+    uint8x16_t bloom = vrshrn_high_n_u16(vrshrn_n_u16(lo, 3), hi, 3);
+    if (black) {
+        uint8x16_t inv = vmvnq_u8(p);
+        lo = vmull_u8(vget_low_u8(inv), vget_low_u8(bloom));
+        hi = vmull_high_u8(inv, bloom);
+        uint8x16_t t = vuzp2q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi));
+        lo = vmull_u8(vget_low_u8(t), alpha);
+        hi = vmull_u8(vget_high_u8(t), alpha);
+        return vaddq_u8(p, vuzp2q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi)));
+    }
+    /* p + floor((bloom-p)*alpha/256), with no intermediate rounding. */
+    if (vget_lane_u8(alpha, 0) == 128u) return vhaddq_u8(p, bloom);
+    uint8x8_t keep = vsub_u8(vdup_n_u8(0), alpha);
+    lo = vmlal_u8(vmull_u8(vget_low_u8(p), keep), vget_low_u8(bloom), alpha);
+    hi = vmlal_u8(vmull_u8(vget_high_u8(p), keep), vget_high_u8(bloom), alpha);
+    return vuzp2q_u8(vreinterpretq_u8_u16(lo), vreinterpretq_u8_u16(hi));
+}
+#endif
 
 /* Fast L1D-hot streaming Grain-only pass (NEON 16 px/iter; shared by LiveView & 24 MP JPEG). */
 static __attribute__((noinline)) void fx_apply_grain_only_fast(
@@ -480,27 +519,7 @@ static __attribute__((noinline)) void fx_apply_grain_only_fast(
 #if defined(__aarch64__) && defined(__ARM_NEON)
             for (; x + 16u <= w; x += 16u) {
                 uint8x16_t p = vld1q_u8(row + x);
-                uint8x16_t inv_p = vmvnq_u8(p);
-                uint16x8_t e_lo = vmull_u8(vget_low_u8(p), vget_low_u8(inv_p));
-                uint16x8_t e_hi = vmull_high_u8(p, inv_p);
-                uint8x16_t env = vuzp2q_u8(vreinterpretq_u8_u16(e_lo), vreinterpretq_u8_u16(e_hi));
-
-                int8x16_t fine = vld1q_s8(k_fx_grain_tile + ((x + fine_off) & 511u));
-                int8x8_t c8 = vld1_s8(k_fx_grain_tile + (((x >> 1) + clump_off) & 511u));
-                int8x16_t c16 = vcombine_s8(c8, c8);
-                int8x16_t clump = vzip1q_s8(c16, c16);
-                int8x16_t n = is_hp5
-                    ? vrhaddq_s8(clump, vrhaddq_s8(clump, fine))
-                    : vrhaddq_s8(fine, clump);
-
-                int16x8_t sc_lo = vreinterpretq_s16_u16(vshrq_n_u16(vmull_u8(vget_low_u8(env), v_amp), 4));
-                int16x8_t sc_hi = vreinterpretq_s16_u16(vshrq_n_u16(vmull_u8(vget_high_u8(env), v_amp), 4));
-                int16x8_t d_lo = vshrq_n_s16(vmulq_s16(vmovl_s8(vget_low_s8(n)), sc_lo), 9);
-                int16x8_t d_hi = vshrq_n_s16(vmulq_s16(vmovl_high_s8(n), sc_hi), 9);
-
-                uint8x8_t out_lo = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p))), d_lo));
-                uint8x8_t out_hi = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_high_u8(p)), d_hi));
-                vst1q_u8(row + x, vcombine_u8(out_lo, out_hi));
+                vst1q_u8(row + x, fx_grain16_neon(p, x, fine_off, clump_off, is_hp5, v_amp));
             }
 #endif
             for (; x < w; x++) {
@@ -615,8 +634,7 @@ static inline void fx_mist_span16_neon(
 }
 #endif
 
-/* Fast band-streaming Mist (+ optional fused Grain) pass supporting cell_shift=4 (16x16 LV)
- * and cell_shift=5 (32x32 Still JPEG), NEON 16 px/iter on AArch64. */
+/* Band-streaming Mist and optional Grain. LV uses 8x8 or 16x16 cells, JPEG 32x32. */
 static __attribute__((noinline)) void fx_apply_mist_fast(
     uint8_t *y_buf, uint32_t w, uint32_t h, uint32_t stride,
     uint32_t cell_shift, int is_black_mist, int32_t mist_alpha,
@@ -696,7 +714,21 @@ static __attribute__((noinline)) void fx_apply_mist_fast(
             uint32_t wy  = y - y0;
             uint32_t iwy = cell_size - wy;
 
-            for (uint32_t bx = 0u; bx < gw; bx++) {
+            uint32_t col = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            if (cell_shift == 3u) {
+                for (; col + 8u <= gw; col += 8u) {
+                    uint16x8_t a = vld1q_u16(vr0 + col), b = vld1q_u16(vr1 + col);
+                    uint32x4_t lo = vmull_n_u16(vget_low_u16(a), (uint16_t)iwy);
+                    uint32x4_t hi = vmull_high_n_u16(a, (uint16_t)iwy);
+                    lo = vmlal_n_u16(lo, vget_low_u16(b), (uint16_t)wy);
+                    hi = vmlal_high_n_u16(hi, b, (uint16_t)wy);
+                    uint16x8_t v = vrshrn_high_n_u32(vrshrn_n_u32(lo, 11), hi, 11);
+                    vst1_u8(row_bloom + col, vmovn_u16(v));
+                }
+            }
+#endif
+            for (uint32_t bx = col; bx < gw; bx++) {
                 uint32_t v = ((uint32_t)vr0[bx] * iwy + (uint32_t)vr1[bx] * wy + v_round) >> v_shift;
                 row_bloom[bx] = (uint8_t)((v > 255u) ? 255u : v);
             }
@@ -708,12 +740,20 @@ static __attribute__((noinline)) void fx_apply_mist_fast(
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
             if (cell_shift == 3u) {
-                for (uint32_t bx = 0u; x + 8u <= w; x += 8u, bx++) {
+                for (; x + 16u <= w; x += 16u) {
+                    uint8x16_t p = fx_lv_mist16_neon(vld1q_u8(row + x), row_bloom + (x >> 3),
+                                                     v_wx8, v_iwx8, is_black_mist, v_alpha_u8);
+                    if (use_grain) p = fx_grain16_neon(p, x, fine_off, clump_off, is_hp5, v_amp);
+                    vst1q_u8(row + x, p);
+                }
+                if (x + 8u <= w) {
+                    uint32_t bx = x >> 3;
                     fx_mist_span8_neon(
                         row + x, x, row_bloom[bx], row_bloom[bx + 1u],
                         v_wx8, v_iwx8,
                         is_black_mist, v_alpha_s16, v_alpha_u8,
                         use_grain, is_hp5, v_amp, fine_off, clump_off);
+                    x += 8u;
                 }
             } else if (cell_shift == 4u) {
                 for (uint32_t bx = 0u; x + 16u <= w; x += 16u, bx++) {
@@ -821,103 +861,178 @@ void z52_photo_fx_apply_y_plane(
     fx_apply_y_plane_fast(y_buf, w, h, stride, mist_mode, grain_mode, seed, FX_CELL_SHIFT);
 }
 
-static void fx_lv_grade_frame(
+/* Same coefficient tables and seed sequence as JPEG. Scale only the
+ * sampling grid for the smaller display input, as in the original preview. */
+static inline uint32_t fx_seed(uint32_t seq) {
+    return (seq * 0x9E3779B1u) ^ 0x5A35F11Au;
+}
+
+/* HSFC+ C15/C30 uses IMB layout 1; normal shooting and H+/CH+ use layout 4. */
+static inline int fx_hsfc_c15_c30_active(void) {
+    return *(volatile const uint32_t *)(uintptr_t)FW_STILL_IMB_LAYOUT_SEL_VA == 1u;
+}
+
+/* Clear frame pairing on C15/C30 entry. Leave lv_inflight/cache->busy to
+ * slot 17 after, which releases any already-submitted display descriptor. */
+static void fx_lv_reset_pair_state(volatile z52_photo_fx_state_t *st) {
+    st->held_desc    = 0ULL;
+    st->pending_desc = 0ULL;
+    st->input_y      = 0ULL;
+    st->input_uv     = 0ULL;
+    st->held_y       = 0ULL;
+    st->held_uv      = 0ULL;
+    st->dim          = 0u;
+    st->strides      = 0u;
+    st->origin       = 0u;
+    st->end          = 0u;
+    st->fmt          = 0u;
+    st->cfg          = 0u;
+}
+
+static void fx_apply_preview(uint8_t *y, uint32_t w, uint32_t h, uint32_t stride,
+                             uint32_t mist, uint32_t grain, uint32_t seq) {
+    fx_apply_y_plane_fast(y, w, h, stride, mist, grain, fx_seed(seq), w >= 2048u ? 4u : 3u);
+}
+
+void z52_photo_fx_lv_disp_after(uint64_t *regs) {
+    volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
+    if (st->magic != Z52_PHOTO_FX_MAGIC) return;
+    if (!__atomic_exchange_n(&st->lv_inflight, 0u, __ATOMIC_ACQ_REL)) return;
+    if (regs && (regs[0] & 1u)) {
+        st->lv_delayed++;
+    } else st->input_y = 0;
+    __atomic_store_n(&z52_lv_pipe_cache()->busy, 0u, __ATOMIC_RELEASE);
+}
+
+static int fx_lv_grade_frame(
     volatile z52_photo_fx_state_t *st,
-    uint64_t desc,
-    uint32_t buf_w, uint32_t buf_h,
-    uint32_t ystride,
-    uint32_t crop_x0, int32_t crop_y0,
-    uint32_t crop_x1, uint32_t crop_y1) {
+    uint64_t desc, uint64_t *disp_regs,
+    z52_lv_geom_t *g) {
+    int task_submit = !disp_regs;
     uint32_t lv_mist  = st->mist_mode;
     uint32_t lv_grain = st->grain_mode;
     if (lv_mist == Z52_PHOTO_FX_MIST_OFF && lv_grain == Z52_PHOTO_FX_GRAIN_OFF) {
-        return;
+        return 0;
     }
 
     /* Photo LiveView only (shoot_mode == 0, disp_state <= 1, never collide with False Color) */
     uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
     uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
     if (shoot_mode != 0u || disp_state > 1u || z52_core_ram()->lv.fc_lut_va != 0ULL) {
-        return;
+        return 0;
     }
 
-    if ((desc & 3ULL) != 0ULL || z52_mem_to_pa(desc, FW_LV_DESC_MIN_SIZE) == 0ULL) {
-        return;
+    uint64_t raw_y = 0ULL, y_pa = 0ULL, y_va = 0ULL, y_bytes = 0ULL;
+    if (!z52_lv_validate_8bit_y(desc, g, &raw_y, &y_pa, &y_va, &y_bytes)) {
+        return -1;
     }
 
-    uint32_t fmt = *(volatile const uint32_t *)(uintptr_t)(desc + FW_LV_DESC_FMT_OFF);
-    if (fmt != 3u && fmt != 4u) {
-        return;
-    }
-
-    if (crop_y0 < 0) {
-        crop_y0 = 0;
-    }
-    uint32_t uy0 = (uint32_t)crop_y0;
-    if (crop_x1 <= crop_x0 || crop_y1 <= uy0) {
-        return;
-    }
-    uint32_t crop_w = crop_x1 - crop_x0;
-    uint32_t crop_h = crop_y1 - uy0;
-    if (crop_w < 64u || crop_w > 2048u || crop_h < 64u || crop_h > 1536u) {
-        return;
-    }
-    if (ystride == 0u || ystride > 4096u || crop_x0 + crop_w > ystride) {
-        return;
-    }
-    if ((buf_w != 0u && crop_x0 + crop_w > buf_w) ||
-        (buf_h != 0u && uy0 + crop_h > buf_h)) {
-        return;
-    }
-
-    uint64_t raw_y   = *(volatile const uint64_t *)(uintptr_t)(desc + FW_LV_DESC_Y_VA_OFF);
-    uint64_t y_addr  = raw_y + (uint64_t)ystride * (uint64_t)uy0;
-    uint64_t y_bytes = (uint64_t)ystride * (uint64_t)crop_h;
-    if (y_addr < raw_y) {
-        return;
-    }
-    uint64_t y_pa = z52_mem_to_pa(y_addr, y_bytes);
-    uint64_t y_va = z52_mem_to_cacheable(y_addr, y_bytes);
-    if (!y_pa || !y_va) {
-        return;
-    }
-
-    /* Non-blocking dedicated atomic lock prevents concurrent/nested overlap on DRAM */
-    if (__atomic_exchange_n(&st->lv_busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
-        return;
-    }
+    /* Serialize access to the ring with the video false-color owner too. */
     z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
-    fx_lv_cache_init_if_needed(cache);
+    if (__atomic_exchange_n(&cache->busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        return -1;
+    }
+    z52_lv_guard_init(cache);
 
-    uint8_t *y_crop  = (uint8_t *)(uintptr_t)y_va + crop_x0;
-    uint64_t cfg_key = (uint64_t)((lv_mist & 0xFFu) | ((lv_grain & 0xFFu) << 8));
-    uint32_t crop_xy = crop_x0 | (crop_w << 16);
-    uint32_t crop_wh = crop_h | (fmt << 16);
+    uint32_t uy0      = (uint32_t)g->crop_y0;
+    uint32_t fmt      = g->fmt;
+    uint32_t ystride  = g->ystride;
+    uint32_t uvstride = g->uvstride;
+    uint32_t crop_x0  = g->crop_x0;
+    uint32_t crop_w   = g->crop_w;
+    uint32_t crop_h   = g->crop_h;
+    uint32_t cfg_key  = lv_mist | (lv_grain << 8);
+    uint32_t crop_xy  = crop_x0 | (crop_w << 16);
+    uint32_t crop_wh  = crop_h | (fmt << 16);
+    uint64_t uv       = *(volatile const uint64_t *)(uintptr_t)(desc + FW_LV_DESC_UV_VA_OFF);
+    uint32_t dim      = g->buf_w | (g->buf_h << 16);
+    uint32_t strides  = ystride | (uvstride << 16);
+    uint32_t origin   = crop_x0 | (uy0 << 16);
+    uint32_t end      = g->crop_x1 | (g->crop_y1 << 16);
+    int same = st->input_y && st->dim == dim && st->strides == strides &&
+               st->origin == origin && st->end == end && st->fmt == fmt && st->cfg == cfg_key;
+    uint64_t old_y = task_submit ? st->input_y : st->held_y;
+    uint64_t old_uv = task_submit ? st->input_uv : st->held_uv;
+    uint64_t rows = fmt == FW_LV_FMT_NV12_8BIT ? (g->crop_y1 + 1u) / 2u : g->crop_y1;
+    uint64_t uv_bytes = rows * uvstride;
+    uint64_t uv_pa = z52_mem_to_pa(uv, uv_bytes);
+    if (task_submit) {
+        st->held_desc = 0;
+        st->pending_desc = 0;
+        st->dim = dim;
+        st->strides = strides;
+        st->origin = origin;
+        st->end = end;
+        st->fmt = fmt;
+        st->cfg = cfg_key;
+        st->input_uv = uv;
+        st->input_y = uv && uv_pa && uvstride >= g->crop_x1 && uvstride <= 4096u ? raw_y : 0;
+    } else {
+        same = same && st->held_desc == desc && st->input_y == raw_y && st->input_uv == uv;
+        st->held_desc = 0;
+    }
+
+    /* The incoming frame may still be under DMA. Verify the previous pair
+     * at both hooks. Never change the producer's descriptor or recycle list. */
+    int delayed = 0;
+    if (same && st->input_y && z52_lv_retained(old_y, old_uv, fmt)) {
+        uint64_t addr = old_y + (uint64_t)ystride * uy0;
+        uint64_t prev = z52_mem_to_pa(addr, y_bytes);
+        uint64_t prev_va = z52_mem_to_cacheable(addr, y_bytes);
+        uint64_t prev_uv = z52_mem_to_pa(old_uv, uv_bytes);
+        if (prev && prev_va && prev_uv &&
+            (prev + y_bytes <= y_pa || y_pa + y_bytes <= prev) &&
+            (prev_uv + uv_bytes <= uv_pa || uv_pa + uv_bytes <= prev_uv) &&
+            (prev + y_bytes <= uv_pa || uv_pa + uv_bytes <= prev) &&
+            (prev + y_bytes <= prev_uv || prev_uv + uv_bytes <= prev)) {
+            if (task_submit) {
+                st->held_y = old_y;
+                st->held_uv = old_uv;
+                st->held_desc = desc;
+            } else {
+                delayed = 1;
+            }
+            y_va = prev_va;
+            y_pa = prev;
+            /* Prime the delay by repeating the active frame once, read-only. */
+            if (prev == z52_lv_direct_y_pa(FW_DISP0_BASE) ||
+                prev == z52_lv_direct_y_pa(FW_DISP1_BASE)) goto submit;
+        }
+    }
+    uint8_t *y_crop = (uint8_t *)(uintptr_t)y_va + crop_x0;
     uint32_t pre_fp  = fx_lv_sample_fp(y_crop, crop_w, crop_h, ystride, 1);
 
+    /* C1.20 passes req + 8 to the final submit. Mist may change only edges
+     * outside the sample points. Accept equal pre/post hashes for this pair
+     * only, so a fresh frame at the same PA still gets processed next time. */
+    int paired = !task_submit && st->pending_desc == desc && st->last_lv_y_pa == y_pa;
+    st->pending_desc = task_submit ? desc : 0ULL;
+
     /* 8-slot ring guard: skip duplicate VSYNC / EVF+LCD re-submits without skipping fresh frames */
-    if (fx_lv_guard_check(cache, y_pa, cfg_key, crop_xy, crop_wh, pre_fp)) {
-        __atomic_store_n(&st->lv_busy, 0u, __ATOMIC_RELEASE);
-        return;
+    if (fx_lv_guard_check(cache, y_pa, cfg_key, crop_xy, crop_wh, ystride, pre_fp, paired)) {
+        goto submit;
     }
 
-    /* Theoretical alignment with 6048x4032 Still JPEG (32x32 cells -> 32/6048 = 0.529% width):
-     *   - Mist: cell_shift=3 (8x8) for W < 2048 (0.50-0.78% width), cell_shift=4 (16x16) for W >= 2048.
-     *   - Grain: static spatial seed prevents 60 FPS temporal integration (1/sqrt(N)) attenuation,
-     *     preserving exact 1:1 per-pixel RMS contrast with the final Still JPEG. */
-    uint32_t lv_cell_shift = (crop_w >= 2048u) ? 4u : 3u;
-    uint32_t seed          = 0x5A35F11Au;
-
-    fx_apply_y_plane_fast(y_crop, crop_w, crop_h, ystride, lv_mist, lv_grain, seed, lv_cell_shift);
+    fx_apply_preview(y_crop, crop_w, crop_h, ystride, lv_mist, lv_grain, st->lv_frames);
 
     uint32_t post_fp = fx_lv_sample_fp(y_crop, crop_w, crop_h, ystride, 0);
-    fx_lv_guard_record(cache, y_pa, cfg_key, crop_xy, crop_wh, pre_fp, post_fp);
+    fx_lv_guard_record(cache, y_pa, cfg_key, crop_xy, crop_wh, ystride, pre_fp, post_fp);
 
+    if (!task_submit) {
+        st->lv_fallbacks++;
+    }
     st->last_lv_y_pa = y_pa;
-    st->lv_frames    = st->lv_frames + 1u;
-    __atomic_store_n(&st->lv_busy, 0u, __ATOMIC_RELEASE);
+    st->lv_frames++;
+submit:
+    if (delayed && z52_lv_retained(old_y, old_uv, fmt)) {
+        disp_regs[0] = z52_lv_direct_desc(cache, fmt, old_y, old_uv);
+        __atomic_store_n(&st->lv_inflight, 1u, __ATOMIC_RELEASE);
+        return 0; /* slot 17 after releases busy, including errors */
+    }
+    __atomic_store_n(&cache->busy, 0u, __ATOMIC_RELEASE);
     /* On lever changes LV submissions can resume before periodic ticks. */
-    fx_update_badge(st);
+    if (task_submit) fx_update_badge(st);
+    return 0;
 }
 
 void z52_photo_fx_lv_submit_before(uint64_t *regs) {
@@ -931,6 +1046,10 @@ void z52_photo_fx_lv_submit_before(uint64_t *regs) {
     if (st->mist_mode == Z52_PHOTO_FX_MIST_OFF && st->grain_mode == Z52_PHOTO_FX_GRAIN_OFF) {
         return;
     }
+    if (fx_hsfc_c15_c30_active()) {
+        fx_lv_reset_pair_state(st);
+        return;
+    }
 
     uint64_t req = regs[0];
     if ((req & 3ULL) != 0ULL || z52_mem_to_pa(req, 0x130ULL) == 0ULL) {
@@ -941,69 +1060,46 @@ void z52_photo_fx_lv_submit_before(uint64_t *regs) {
         return;
     }
 
-    if (st->lv_task_active == 0u) {
-        st->lv_task_active = 1u;
-        fx_dmb_ishst();
+    z52_lv_geom_t g;
+    z52_lv_read_drv_geom(req, &g);
+    if (fx_lv_grade_frame(st, req + 0x08ULL, NULL, &g) != 0) {
+        st->held_desc = st->input_y = 0;
     }
-
-    uint32_t dim      = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
-    uint32_t buf_w    = dim & 0xFFFFu;
-    uint32_t buf_h    = (dim >> 16) & 0x3FFFu;
-    uint32_t ystride  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
-    uint32_t crop_x0  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
-    int32_t  crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
-    uint32_t crop_x1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
-    uint32_t crop_y1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
-
-    if (*(volatile const uint8_t *)(uintptr_t)(req + 0x14ULL) != 0u) {
-        buf_w   = *(volatile const uint16_t *)(uintptr_t)(req + 0x16ULL);
-        buf_h   = *(volatile const uint16_t *)(uintptr_t)(req + 0x18ULL);
-        ystride = *(volatile const uint16_t *)(uintptr_t)(req + 0x1AULL);
-    }
-    if (*(volatile const uint8_t *)(uintptr_t)(req + 0x1EULL) != 0u) {
-        crop_x0 = *(volatile const uint16_t *)(uintptr_t)(req + 0x20ULL);
-        crop_y0 = (int32_t)*(volatile const int16_t *)(uintptr_t)(req + 0x22ULL);
-        crop_x1 = *(volatile const uint16_t *)(uintptr_t)(req + 0x24ULL);
-        crop_y1 = *(volatile const uint16_t *)(uintptr_t)(req + 0x26ULL);
-    }
-
-    fx_lv_grade_frame(st, req + 0x08ULL, buf_w, buf_h, ystride, crop_x0, crop_y0, crop_x1, crop_y1);
 }
 
-/* Slot 17 fallback (0x402D5C28 -> bl 0x402D9094): exits immediately once Slot 53 is active. */
+/* Slot 17 sees the committed geometry. Recheck the current Y fingerprint
+ * even after slot 53 ran, as the buffer may have been refilled since then. */
 void z52_photo_fx_lv_disp_before(uint64_t *regs) {
     if (!regs) {
         return;
     }
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
-    if (st->magic != Z52_PHOTO_FX_MAGIC || st->lv_task_active != 0u ||
+    if (st->magic != Z52_PHOTO_FX_MAGIC ||
         !z52_feature_enabled(Z52_FEAT_PHOTO_FX)) {
         return;
     }
     if (st->mist_mode == Z52_PHOTO_FX_MIST_OFF && st->grain_mode == Z52_PHOTO_FX_GRAIN_OFF) {
         return;
     }
+    if (fx_hsfc_c15_c30_active()) {
+        fx_lv_reset_pair_state(st);
+        return;
+    }
 
-    uint32_t dim      = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
-    uint32_t buf_w    = dim & 0xFFFFu;
-    uint32_t buf_h    = (dim >> 16) & 0x3FFFu;
-    uint32_t ystride  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
-    uint32_t crop_x0  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
-    int32_t  crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
-    uint32_t crop_x1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
-    uint32_t crop_y1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
-
-    fx_lv_grade_frame(st, regs[0], buf_w, buf_h, ystride, crop_x0, crop_y0, crop_x1, crop_y1);
+    z52_lv_geom_t g;
+    z52_lv_read_drv_geom(0ULL, &g);
+    (void)fx_lv_grade_frame(st, regs[0], regs, &g);
 }
 
 /* Keep the Assist row and all capture buffers untouched. Only claim a fully
  * transparent rectangle on the active OSD. A distinct alpha per effect lets
  * us recognize our own pixels across Nikon's buffer flips. */
-enum { FX_X = 8, FX_Y = 132, FX_W = 68, FX_H = 30, FX_ALPHA = 248 };
+enum { FX_X = 8, FX_Y = 132, FX_W = 68, FX_H = 30, FX_ALPHA = 224 };
 
 static void fx_paint_badge(volatile z52_photo_fx_state_t *st) {
     uint32_t badge = 0u;
     if ((st->mist_mode || st->grain_mode) && z52_feature_enabled(Z52_FEAT_PHOTO_FX) &&
+        !fx_hsfc_c15_c30_active() &&
         *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA == 0u &&
         *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA <= 1u &&
         !z52_core_ram()->lv.fc_lut_va) {
@@ -1028,8 +1124,11 @@ static void fx_paint_badge(volatile z52_photo_fx_state_t *st) {
     uint8_t first = 0;
     int occupied = 0;
     for (unsigned y = FX_Y; y < FX_Y + FX_H; ++y) {
+        fx_dcache_inv_nodsb((const void *)(s.alpha + y * s.astride + FX_X), FX_W);
+    }
+    fx_dsb_sy();
+    for (unsigned y = FX_Y; y < FX_Y + FX_H; ++y) {
         volatile uint8_t *a = s.alpha + y * s.astride + FX_X;
-        z52_mem_dcache_inv((const void *)a, FX_W);
         if (y == FX_Y) first = a[0];
         for (unsigned x = 0; x < FX_W; ++x) occupied |= a[x] != first;
     }
@@ -1042,13 +1141,15 @@ static void fx_paint_badge(volatile z52_photo_fx_state_t *st) {
         st->badge_planes[slot] = 0;
         return;
     }
-    if (first == FX_ALPHA + badge) return;
+    uint8_t tag = (uint8_t)(FX_ALPHA + badge);
+    if (first == tag) return;
     z52_osd_record_alpha_ring(st->badge_planes, plane);
     for (unsigned y = FX_Y; y < FX_Y + FX_H; ++y)
-        z52_mem_dcache_inv((const void *)(s.color + y * s.stride + FX_X * 2), FX_W * 2);
+        fx_dcache_inv_nodsb((const void *)(s.color + y * s.stride + FX_X * 2), FX_W * 2);
+    fx_dsb_sy();
 
-    z52_yuva_t white = {235, 128, 128, FX_ALPHA + badge};
-    z52_yuva_t black = {16, 128, 128, FX_ALPHA + badge};
+    z52_yuva_t white = {235, 128, 128, tag};
+    z52_yuva_t black = {16, 128, 128, tag};
     z52_osd_fill_box(&s, FX_X, FX_Y, FX_W, FX_H, black, white);
     const char *label = badge == 1 ? "MIST" : badge == 2 ? "GRN" : "M G";
     z52_osd_draw_text_2x(&s, FX_X + (badge == 1 ? 8 : 15), FX_Y + 8, label, white);
@@ -1086,6 +1187,7 @@ static uint64_t fx_resolve_jpeg_mmio(const uint64_t *regs) {
 void z52_photo_fx_tick(void) {
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    fx_sync_from_persist(st);
 
     if (st->dedup_ttl > 0u) {
         uint32_t next_ttl = st->dedup_ttl - 1u;
@@ -1118,8 +1220,7 @@ void z52_photo_fx_pre_jpeg(uint64_t *regs) {
     }
 
     /* Auto-bypass HSFC+ C15/C30 high-speed bursts (IMB layout selector == 1) */
-    uint32_t imb_layout = *(volatile const uint32_t *)(uintptr_t)FW_STILL_IMB_LAYOUT_SEL_VA;
-    if (imb_layout == 1u) {
+    if (fx_hsfc_c15_c30_active()) {
         st->hsfc_bypasses++;
         return;
     }
@@ -1169,7 +1270,7 @@ void z52_photo_fx_pre_jpeg(uint64_t *regs) {
     }
 
     uint32_t seq  = st->frame_seq++;
-    uint32_t seed = (seq * 0x9E3779B1u) ^ 0x5A35F11Au;
+    uint32_t seed = fx_seed(seq);
 
     /* Unified NEON + L1D/L2 streaming dcache inv/clean_inv (~35-65 ms on 24 MP JPEG) */
     z52_photo_fx_apply_y_plane((uint8_t *)(uintptr_t)y_va, w, h, stride, mist_mode, grain_mode, seed);
@@ -1188,6 +1289,7 @@ void z52_photo_fx_pre_jpeg(uint64_t *regs) {
 uint32_t z52_photo_fx_mist_menu_get(void) {
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    fx_sync_from_persist(st);
     uint32_t m = st->mist_mode;
     return (m <= Z52_PHOTO_FX_MIST_MAX) ? m : Z52_PHOTO_FX_MIST_OFF;
 }
@@ -1198,18 +1300,25 @@ void z52_photo_fx_mist_menu_pick(uint32_t mode) {
     }
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    st->persist_loaded = 1u;
+    st->held_desc = st->input_y = 0;
     st->mist_mode = mode;
+    if (mode != Z52_PHOTO_FX_MIST_OFF) {
+        st->mist_strength = (mode - 1u) % 3u;
+    }
     st->last_y_pa = 0ULL;
     st->dedup_ttl = 0u;
     if (mode != Z52_PHOTO_FX_MIST_OFF) {
         z52_gate_arm_from_menu();
     }
     fx_dmb_ishst();
+    z52_persist3_set_field(Z52_PERSIST3_MIST_SHIFT, Z52_PERSIST3_MIST_MASK, mode);
 }
 
 uint32_t z52_photo_fx_grain_menu_get(void) {
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    fx_sync_from_persist(st);
     uint32_t m = st->grain_mode;
     return (m <= Z52_PHOTO_FX_GRAIN_MAX) ? m : Z52_PHOTO_FX_GRAIN_OFF;
 }
@@ -1220,13 +1329,19 @@ void z52_photo_fx_grain_menu_pick(uint32_t mode) {
     }
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    st->persist_loaded = 1u;
+    st->held_desc = st->input_y = 0;
     st->grain_mode = mode;
+    if (mode != Z52_PHOTO_FX_GRAIN_OFF) {
+        st->grain_strength = (mode - 1u) % 3u;
+    }
     st->last_y_pa  = 0ULL;
     st->dedup_ttl  = 0u;
     if (mode != Z52_PHOTO_FX_GRAIN_OFF) {
         z52_gate_arm_from_menu();
     }
     fx_dmb_ishst();
+    z52_persist3_set_field(Z52_PERSIST3_GRAIN_SHIFT, Z52_PERSIST3_GRAIN_MASK, mode);
 }
 
 /* ---- 2-row cyclic detail panel callbacks ("Mist filter" & "Film grain") ---- */
@@ -1298,6 +1413,7 @@ static inline uint32_t grain_style_from_mode(uint32_t mode) {
 void z52_photo_fx_mist_panel_pick(uint32_t row) {
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    fx_sync_from_persist(st);
     uint32_t type = mist_type_from_mode(st->mist_mode);
     uint32_t str  = (st->mist_strength <= 2u) ? st->mist_strength : 1u;
     if (row == 0u) {
@@ -1321,6 +1437,7 @@ void z52_photo_fx_mist_panel_pick(uint32_t row) {
 const char *z52_photo_fx_mist_panel_option_label(uint32_t row) {
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    fx_sync_from_persist(st);
     if (row == 0u) {
         return k_mist_type_labels[mist_type_from_mode(st->mist_mode)];
     }
@@ -1335,6 +1452,7 @@ const char *z52_photo_fx_mist_panel_short_label(uint32_t unused) {
     (void)unused;
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    fx_sync_from_persist(st);
     uint32_t m = (st->mist_mode <= Z52_PHOTO_FX_MIST_MAX) ? st->mist_mode : 0u;
     return k_mist_shorts[m];
 }
@@ -1342,6 +1460,7 @@ const char *z52_photo_fx_mist_panel_short_label(uint32_t unused) {
 void z52_photo_fx_grain_panel_pick(uint32_t row) {
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    fx_sync_from_persist(st);
     uint32_t style = grain_style_from_mode(st->grain_mode);
     uint32_t str   = (st->grain_strength <= 2u) ? st->grain_strength : 1u;
     if (row == 0u) {
@@ -1365,6 +1484,7 @@ void z52_photo_fx_grain_panel_pick(uint32_t row) {
 const char *z52_photo_fx_grain_panel_option_label(uint32_t row) {
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    fx_sync_from_persist(st);
     if (row == 0u) {
         return k_grain_style_labels[grain_style_from_mode(st->grain_mode)];
     }
@@ -1379,6 +1499,7 @@ const char *z52_photo_fx_grain_panel_short_label(uint32_t unused) {
     (void)unused;
     volatile z52_photo_fx_state_t *st = z52_photo_fx_state();
     fx_init_if_needed(st);
+    fx_sync_from_persist(st);
     uint32_t m = (st->grain_mode <= Z52_PHOTO_FX_GRAIN_MAX) ? st->grain_mode : 0u;
     return k_grain_shorts[m];
 }

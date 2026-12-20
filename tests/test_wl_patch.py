@@ -288,12 +288,12 @@ class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
             verify_loader_slots_against_image(img, (bad_cs,))
 
     def test_group_subscription_resolution_invariants(self) -> None:
-        # 1. Full preset resolves 155 physical HookSpecs -> exactly 76 logical registrations
+        # 1. Full preset resolves 162 physical HookSpecs -> exactly 82 logical registrations
         full_feats = resolve_features(list(PRESETS["full"]))
         phys_count = sum(len(f.hooks()) for f in full_feats)
-        self.assertEqual(phys_count, 161)
+        self.assertEqual(phys_count, 162)
         used_slots, hook_regs = resolve_dynamic_hook_registrations(full_feats, slots=LOADER_HOOK_SLOTS)
-        self.assertEqual(len(hook_regs), 81)
+        self.assertEqual(len(hook_regs), 82)
         self.assertIn("og_cls", used_slots)
         self.assertIn("og_plan", used_slots)
         self.assertIn("og_plan_type_mov", used_slots)
@@ -828,9 +828,10 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(pm_a["header"]["loader_id"], built_doc["loader_id"])
             self.assertEqual(pm_a["header"]["data_size"], 0)
             self.assertEqual(pm_a["header"]["bss_size"], 0)
-            self.assertEqual(len(pm_a["hooks"]), 81)
+            self.assertEqual(len(pm_a["hooks"]), 82)
             self.assertTrue(pm_a["pairing"]["verified_against_loader_main"])
             entry = (sd_a / "gen" / "z52_wl_entry.c").read_text(encoding="utf-8")
+            self.assertIn("api->register_hook(17u, 1u, z52_photo_fx_lv_disp_after)", entry)
             self.assertIn("z52_menu_photo_entry", entry)
             self.assertNotIn("z52_menu_refresh_all_texts(", entry)
             self.assertNotIn("fw_text_store(", entry)

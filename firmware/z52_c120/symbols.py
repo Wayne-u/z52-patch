@@ -301,6 +301,7 @@ FW_DATA = SimpleNamespace(
     # SNOR-persisted RAM settings words (1-byte-in-4-byte; bits 0..7 stock, 8..31 patch)
     PERSIST_WORD_VA=0x0A03EA2374,   # Item 0x0F0B
     PERSIST_WORD2_VA=0x0A03EA23C8,  # Item 0x0F20 (Photo/Video 8-slot LUT persistence)
+    PERSIST_WORD3_VA=0x0A03EA23F8,  # Item 0x0F2C (Photo FX & LUT strength persistence)
 
     # UI window stack (C1.20 403E6FCC -> 403F63A4), read by QEMU tooling.
     UI_STACK_PTR_VA=0x0A0341AEA8,
@@ -446,6 +447,8 @@ FW_DATA = SimpleNamespace(
     DATA_VA_CURB_EVF1_VA=0x0A02811EB8,
     VA_CB_WORD_VA=0x0A02F8DFA0,
     DISP_DRV_DIM_VA=0x0A02F8E13C,
+    LV_QUEUE_VA=0x0A03069218,
+    LV_RELEASE_FN=0x40E678D8,
     DISP_DRV_Y_STRIDE_VA=0x0A02F8E140,
     DISP_DRV_UV_STRIDE_VA=0x0A02F8E142,
     DISP_DRV_Y_OFF_VA=0x0A02F8E146,

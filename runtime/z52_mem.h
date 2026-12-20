@@ -78,8 +78,15 @@ static inline void z52_mem_dcache_clean(const void *addr, uint64_t len) {
 #endif
 }
 
-/* Clean & invalidate D-cache to PoC over [addr, addr + len) (safe for any alignment). */
-static inline void z52_mem_dcache_clean_inv(const void *addr, uint64_t len) {
+/* Full-system data synchronization barrier for pairing with *_nodsb() loops. */
+static inline void z52_mem_dsb_sy(void) {
+#if defined(__aarch64__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+/* Clean & invalidate D-cache without trailing dsb sy (caller batches z52_mem_dsb_sy()). */
+static inline void z52_mem_dcache_clean_inv_nodsb(const void *addr, uint64_t len) {
     if (!addr || len == 0ULL) {
         return;
     }
@@ -92,17 +99,16 @@ static inline void z52_mem_dcache_clean_inv(const void *addr, uint64_t len) {
     for (uintptr_t p = start; p < end; p += 64u) {
         __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
     }
-    __asm__ volatile("dsb sy" ::: "memory");
 #else
     (void)addr;
     (void)len;
 #endif
 }
 
-/* Invalidate D-cache over [addr, addr + len) before CPU reads DMA-written RAM.
+/* Invalidate D-cache without trailing dsb sy (caller batches z52_mem_dsb_sy()).
  * Uses dc civac on partial edge cache lines so adjacent dirty bytes are never lost,
  * and dc ivac on all fully-covered interior 64B cache lines. */
-static inline void z52_mem_dcache_inv(const void *addr, uint64_t len) {
+static inline void z52_mem_dcache_inv_nodsb(const void *addr, uint64_t len) {
     if (!addr || len == 0ULL) {
         return;
     }
@@ -125,11 +131,28 @@ static inline void z52_mem_dcache_inv(const void *addr, uint64_t len) {
     if (p < raw_end) {
         __asm__ volatile("dc civac, %0" :: "r"(p) : "memory");
     }
-    __asm__ volatile("dsb sy" ::: "memory");
 #else
     (void)addr;
     (void)len;
 #endif
+}
+
+/* Clean & invalidate D-cache to PoC over [addr, addr + len) (safe for any alignment). */
+static inline void z52_mem_dcache_clean_inv(const void *addr, uint64_t len) {
+    if (!addr || len == 0ULL) {
+        return;
+    }
+    z52_mem_dcache_clean_inv_nodsb(addr, len);
+    z52_mem_dsb_sy();
+}
+
+/* Invalidate D-cache over [addr, addr + len) before CPU reads DMA-written RAM. */
+static inline void z52_mem_dcache_inv(const void *addr, uint64_t len) {
+    if (!addr || len == 0ULL) {
+        return;
+    }
+    z52_mem_dcache_inv_nodsb(addr, len);
+    z52_mem_dsb_sy();
 }
 
 #endif /* Z52_MEM_H */

@@ -241,6 +241,8 @@ finally:
 | `wait_screen_stable(out_png, ...)` | 默认每 0.25 秒取样，连续 3 帧 RGB 一致。可传 `verify`、`before=上一帧` 和 `region=(x,y,w,h)`，比较区域内像素并保存完整帧。单独调用且不传基准时只能证明静止。动态颗粒、闪烁图标、时间码应避开，取景改用连续 `snap` 检查。 |
 | `wait_liveview(mode)` | 照片 0、视频 1，省略接受任一模式。显示状态为 0/1 且同模式同显示单元的 DISP Direct Input Y 地址变化两次。可传 `counter_va` 改看同版已启用功能的 32 位取景帧计数。静态图、休眠或未启用功能不能凭一张截图证明换帧。 |
 
+照片效果的像素检查使用 `build/colorchecker.raw` 和 1024×682 照片取景。按同版 `gen/z52_menu_gen.h` 找到 `photo_fx_mist`、`photo_fx_grain`（当前 full 行 19、20），核对各自右键事件进入 0x0BC。分别采集关闭、白柔 1、HP5 高、两者叠加以及黑柔 1 时的连续帧。半按退出后先检查 DISP 换帧，再检查 `wait_liveview(0, counter_va=photo_fx_va+0x40)`。比较灰阶边界区域 (185,380,15,10) 的亮度和灰块内部 (400,370,80,60) 的标准差、帧间纹理，排除徽标和对焦框。切视频后核对伪色计数增长、照片处理计数停止，回切照片再查处理计数和画面。
+
 每次画面等待默认超时 12 秒，取景默认 15 秒。TCG 忙时可调大 `timeout`。画面等待超时会写同名 `.timeout.png`，未指定输出时写 `RUN_DIR/last_timeout.png`。先检查错误中的状态、末帧和当前连接上的 `query-status`，结合 Loader 的 `probe_ticks` 和功能帧数区分暂停、漏键和重绘延迟。不要直接重复提交。确认截图要同时查看标题、当前行和数值，尤其注意灰色过渡帧与错误层级。
 
 ## 复核 ROM 调用点

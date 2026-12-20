@@ -2,7 +2,8 @@
 
 Reuses the existing canonical Loader v2 JPEG pre-encode slots 0 & 1
 (0x40C9C89C / 0x40C9C8E4 -> fw_jpeg_kick) with ZERO Loader changes.
-Auto-bypasses HSFC+ C15/C30 bursts so continuous pre-capture keeps full speed.
+Auto-bypasses HSFC+ C15/C30 bursts for JPEG and LiveView preview/badge so
+continuous pre-capture keeps full speed; preview resumes after switching back.
 """
 from __future__ import annotations
 
@@ -42,7 +43,7 @@ class PhotoFxFeature(Feature):
     )
     include_dirs = (FEAT_DIR,)
     tick_fn = "z52_photo_fx_tick"
-    ram_bytes = 128
+    ram_bytes = 192
 
     def menu_items(self) -> list[MenuItemSpec]:
         return [
@@ -111,5 +112,14 @@ class PhotoFxFeature(Feature):
                 priority=60,
                 kind="bl",
                 purpose="Mist/Grain LiveView Y-plane fallback preview (Slot 17)",
+            ),
+            HookSpec(
+                target_va=FW_HOOKS["lv_disp_submit"][0],
+                orig_callee=FW_HOOKS["lv_disp_submit"][1],
+                fn="z52_photo_fx_lv_disp_after",
+                stage="after",
+                priority=60,
+                kind="bl",
+                purpose="Release display descriptor after synchronous submit",
             ),
         ]

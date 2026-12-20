@@ -483,6 +483,7 @@ extern uint8_t  g_mock_jpeg0[0x1000u];
 extern uint8_t  g_mock_jpeg1[0x1000u];
 extern uint32_t g_mock_persist_word1;
 extern uint32_t g_mock_persist_word2;
+extern uint32_t g_mock_persist_word3;
 extern uint32_t g_mock_save_settings_calls;
 extern uint32_t g_mock_shoot_mode;
 extern uint32_t g_mock_disp_va_state;
@@ -498,6 +499,7 @@ extern uint32_t g_mock_be_active_cnt;
 #define FW_JPEG1_MMIO      ((uint64_t)(uintptr_t)&g_mock_jpeg1[0])
 #define FW_PERSIST_WORD_VA  ((uint64_t)(uintptr_t)&g_mock_persist_word1)
 #define FW_PERSIST_WORD2_VA ((uint64_t)(uintptr_t)&g_mock_persist_word2)
+#define FW_PERSIST_WORD3_VA ((uint64_t)(uintptr_t)&g_mock_persist_word3)
 #define FW_SHOOT_MODE_VA    ((uint64_t)(uintptr_t)&g_mock_shoot_mode)
 #define FW_DISP_VA_STATE_VA ((uint64_t)(uintptr_t)&g_mock_disp_va_state)
 #define FW_STILL_BE_ACTIVE_CNT_VA ((uint64_t)(uintptr_t)&g_mock_be_active_cnt)
@@ -877,6 +879,7 @@ uint8_t        g_mock_jpeg0[0x1000u];
 uint8_t        g_mock_jpeg1[0x1000u];
 uint32_t       g_mock_persist_word1 = 0x0000005Au; /* stock byte 0x5A */
 uint32_t       g_mock_persist_word2 = 0x00000077u; /* stock byte 0x77 */
+uint32_t       g_mock_persist_word3 = 0x00000033u; /* stock byte 0x33 */
 uint32_t       g_mock_save_settings_calls = 0u;
 uint32_t       g_mock_shoot_mode = 0u;             /* 0=Photo, 1=Video */
 uint32_t       g_mock_disp_va_state = 0u;          /* 0=LiveView */
@@ -1264,6 +1267,7 @@ uint8_t        g_mock_jpeg0[0x1000u];
 uint8_t        g_mock_jpeg1[0x1000u];
 uint32_t       g_mock_persist_word1 = 0u;
 uint32_t       g_mock_persist_word2 = 0u;
+uint32_t       g_mock_persist_word3 = 0x00000099u;
 uint32_t       g_mock_save_settings_calls = 0u;
 uint32_t       g_mock_shoot_mode = 0u;
 uint32_t       g_mock_disp_va_state = 0u;
@@ -1401,12 +1405,48 @@ int main(void) {
            (uint64_t)(uintptr_t)(z52_lut_photo_slot_ptr(4u) + Z52_ZLUT_V4_HDR_SIZE + 3u * Z52_ZLUT_V4_GRADE_SIZE));
     assert(g_osd_flush_calls == 0u); /* 0%-CPU HW ISP MIPU_LV never touches Format 6 OSD */
 
-    /* 1b. Strength switch (50% = grade[1]) updates fitted_src_va immediately with zero on-camera fitting */
+    /* 1b. Strength switch (50% = grade[1]) updates fitted_src_va immediately and persists to SNOR Word 3 */
+    g_mock_persist_word3 = z52_persist_encode_word(0x99u, (uint16_t)((5u << Z52_PERSIST3_MIST_SHIFT) | (6u << Z52_PERSIST3_GRAIN_SHIFT)));
+    /* Writing only Mist/Grain (bits 6..7 == 0) must keep default 100% strength after cold reboot */
+    memset(g_mock_photo_state, 0, sizeof(g_mock_photo_state));
+    assert(z52_photo_lut_strength_menu_get() == Z52_PHOTO_LUT_STRENGTH_100);
+    z52_photo_lut_menu_pick(4u);
+    z52_photo_lut_tick();
+
+    uint32_t saves_before_str = g_mock_save_settings_calls;
     z52_photo_lut_strength_menu_pick(Z52_PHOTO_LUT_STRENGTH_50);
     assert(z52_photo_lut_strength_menu_get() == Z52_PHOTO_LUT_STRENGTH_50);
+    assert(g_mock_save_settings_calls == saves_before_str + 1u);
+    assert((g_mock_persist_word3 & 0xFFu) == 0x99u);
+    {
+        uint16_t p3 = 0u;
+        assert(z52_persist3_read_raw(&p3) == 1);
+        assert((((uint32_t)p3 >> Z52_PERSIST3_MIST_SHIFT) & Z52_PERSIST3_MIST_MASK) == 5u);
+        assert((((uint32_t)p3 >> Z52_PERSIST3_GRAIN_SHIFT) & Z52_PERSIST3_GRAIN_MASK) == 6u);
+    }
     assert(z52_isp_mipu_ram()->fitted_src_va ==
            (uint64_t)(uintptr_t)(z52_lut_photo_slot_ptr(4u) + Z52_ZLUT_V4_HDR_SIZE + 1u * Z52_ZLUT_V4_GRADE_SIZE));
+
+    /* Cold reboot restores both Photo LUT slot (Word 2) and 50% strength (Word 3) */
+    memset(g_mock_photo_state, 0, sizeof(g_mock_photo_state));
+    assert(z52_photo_lut_menu_get() == 4u);
+    assert(z52_photo_lut_strength_menu_get() == Z52_PHOTO_LUT_STRENGTH_50);
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->fitted_src_va ==
+           (uint64_t)(uintptr_t)(z52_lut_photo_slot_ptr(4u) + Z52_ZLUT_V4_HDR_SIZE + 1u * Z52_ZLUT_V4_GRADE_SIZE));
+
+    z52_photo_lut_strength_menu_pick(Z52_PHOTO_LUT_STRENGTH_25);
+    memset(g_mock_photo_state, 0, sizeof(g_mock_photo_state));
+    assert(z52_photo_lut_strength_menu_get() == Z52_PHOTO_LUT_STRENGTH_25);
+
+    z52_photo_lut_strength_menu_pick(Z52_PHOTO_LUT_STRENGTH_75);
+    memset(g_mock_photo_state, 0, sizeof(g_mock_photo_state));
+    assert(z52_photo_lut_strength_menu_get() == Z52_PHOTO_LUT_STRENGTH_75);
+
     z52_photo_lut_strength_menu_pick(Z52_PHOTO_LUT_STRENGTH_100);
+    memset(g_mock_photo_state, 0, sizeof(g_mock_photo_state));
+    assert(z52_photo_lut_strength_menu_get() == Z52_PHOTO_LUT_STRENGTH_100);
+    z52_photo_lut_tick();
 
     /* 2. Mode switch to Video clears MIPU_LV hardware grade cleanly */
     g_mock_shoot_mode = 1u;

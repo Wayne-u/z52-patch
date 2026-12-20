@@ -171,9 +171,9 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 
 ## 断电持久化
 
-设置跟随菜单值保存。`z52_persist.c` 与 `z52_persist.h` 负责读写、字段掩码和 CRC，功能只负责解释自己的位。Word 1 对应 `0x0A03EA2374`，Word 2 对应 `0x0A03EA23C8`。菜单重开正常、关机后丢失时，先用 `persist-status` 检查原始字和解码结果，再查模块初始化读取。
+设置跟随菜单值保存。`z52_persist.c` 与 `z52_persist.h` 负责读写、字段掩码和 CRC，功能只负责解释自己的位。Word 1 对应 `0x0A03EA2374`（`0x0F0B`），Word 2 对应 `0x0A03EA23C8`（`0x0F20`），Word 3 对应 `0x0A03EA23F8`（`0x0F2C`，通过 `static inline` 读写，无需重刷常驻 Loader）。菜单重开正常、关机后丢失时，先用 `persist-status` 检查原始字和解码结果，再查模块初始化读取。
 
-`runtime/z52_persist.h` 保留两个 SNOR 字各自的低 8 位，高 24 位存放 13 位载荷、3 位魔数（0xA000 的高三位）和 CRC-8（多项式 0x07）。下表位号相对载荷。新增字段需兼容旧值并保留其他位。
+`runtime/z52_persist.h` 保留各 SNOR 字的低 8 位，高 24 位存放 13 位载荷、3 位魔数（0xA000 的高三位）和 CRC-8（多项式 0x07）。下表位号相对载荷。新增字段需兼容旧值并保留其他位。
 
 ### Word 1：设置项 `0x0F0B`（`FW_PERSIST_WORD_VA = 0x0A03EA2374`）
 
@@ -194,6 +194,15 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 | `0..3` | `Z52_PERSIST2_PHOTO_LUT_*` | `photo_lut` | `0=OFF, 1..8=Slot 1..8` |
 | `4..7` | `Z52_PERSIST2_LOG_LUT_*` | `log_lut` | `0=OFF, 1=Rec.709, 2..8=Slot 2..8` |
 | `8..12` | `Z52_PERSIST2_NRAW_*` | `nraw_opengate` | 写盘副本中 8–9 为画幅，10–11 为 30/25/24p 索引 0/1/2，12 为有效位 |
+
+### Word 3：设置项 `0x0F2C`（`FW_PERSIST_WORD3_VA = 0x0A03EA23F8`）
+
+| 载荷位域 | 宏前缀 | 归属功能 | 取值说明 |
+| --- | --- | --- | --- |
+| `0..2` | `Z52_PERSIST3_MIST_*` | `photo_fx` | `0=OFF, 1..3=白柔 1/4..1, 4..6=黑柔 1/4..1` |
+| `3..5` | `Z52_PERSIST3_GRAIN_*` | `photo_fx` | `0=OFF, 1..3=Fuji 400 L/M/H, 4..6=HP5 L/M/H` |
+| `6..7` | `Z52_PERSIST3_LUT_STR_*` | `photo_lut` | `0=100%（默认）, 1=25%, 2=50%, 3=75%`（`0` 对应默认值，避免同字首次写入偏移） |
+| `8..12` | *（预留）* | — | 空闲 5 bit |
 
 ## 功能之间的联动
 
