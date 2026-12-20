@@ -34,18 +34,19 @@
 | 类别 | 功能 | 说明 |
 | --- | --- | --- |
 | **核心加载** | **常驻 Loader v2 + SD 动态补丁** | 刷一次常驻加载器，按 `loader_id` 配对加载 `SD:/Z52/WL.PATCH`；无卡、缺文件、校验失败或存在 `WL.SKIP` 时完全透传原厂行为 |
-| **核心框架** | **门控与持久化 (`gate`)** | 开机门控、暖唤醒清零、双字 SNOR 掉电持久化、固件版本页（`0x2ED`）状态显示与取景帧缓存 |
+| **核心框架** | **门控与持久化 (`gate`)** | 开机门控、暖唤醒清零、多字 SNOR 掉电持久化（Word 1–3，含照片柔光/颗粒与照片 LUT 强度）、固件版本页（`0x2ED`）状态显示与取景帧缓存 |
 | **视频曲线** | **Multi-Log (`log`)** | 在 N-Log 基础上新增 **S-Log3** / **Log3G10** 录制曲线，已用 40 色色卡完成 ΔE00 校准 |
 | **视频监看** | **8 槽视频监看 LUT (`log_lut`)** | 内置 Rec.709 + SD 槽 `2–8`（`.ZLUT v3`）；Log 走 DISP Mode-1，SDR 走 Mode-0，机内免算 |
 | **视频拍摄** | **N-RAW OpenGate (`nraw_opengate`)** | 解锁 FX `6K`/`4K` 的 `3:2` OpenGate 与 `16:9` N-RAW（`24p`/`25p`/`30p`），提供 4 档码率（`Normal`/`Basic`/`Low`/`Fine`）、兼容保存及 MP4 代理 SAR 修正（`27:32`） |
-| **照片调色** | **8 槽照片 3D LUT (`photo_lut`)** | 内置 `Cine Teal`、`Kodak Warm`、`B&W High` + SD 槽 `1–8` 外部 `.ZLUT v3`；`MIPU_LV` 硬件预览 + JPEG 四面体烘焙 |
+| **照片调色** | **8 槽照片 3D LUT (`photo_lut`)** | 内置 `Cine Teal`、`Kodak Warm`、`B&W High`（槽 `1–3`）；SD 槽 `1–8` 使用 `17³` `.ZPLUT v4`（可覆盖内置槽）；`MIPU_LV` 取景与静照 `MIPU 2A` 硬件调色（零 CPU 拟合），支持 `25%`/`50%`/`75%`/`100%` 强度、自动 `Neutral`/`Flat` 底色与 HUD `[PC] LUT` 图标 |
+| **照片效果** | **柔光与胶片颗粒 (`photo_fx`)** | 白柔/黑柔（`1/4`、`1/2`、`1`）与胶片颗粒（Fuji 400 / HP5，`Low`/`Med`/`High`）；槽 53/17 保留帧实时取景预览、16 像素 NEON 内核与单拍 JPEG 预编码；Assist 下方 OSD 徽标 `(MIST)`/`(GRN)`/`(M+G)`；HSFC+ C15/C30 自动旁路取景预览、徽标与 JPEG，切回其他释放模式后恢复 |
 | **静照连拍** | **零重压缩 RAW 预拍 (`raw_precapture`)** | 在 `C15`/`C30` 下解锁零重压缩 HE `RAW+NORMAL` / `RAW` 预拍，联动原生图像品质、释放模式与 `d3` 预拍时长 |
 | **取景辅助** | **实时取景伪色 (`false_color`)** | 支持 `ARRI IRE` / `SmallHD IRE`，60 FPS 实时渲染（开启时自动暂停视频监看 LUT） |
 | **音频定制** | **自定义电子快门音 (`shutter_sound`)** | 48 kHz 16-bit 立体声，内置 `Leica M`、`Mech DSLR`、`Film Click` 3 组预设（静音模式自动灰显） |
-| **界面增强** | **中文界面与 LiveView HUD (`ui_zh` / HUD)** | 简体中文界面与英文 ASCII 字库修正（`ui_zh` 仅静态构建）；HUD 显示 `6K`/`4K` OpenGate 图标、`S·LOG3`/`LOG3G10` 曲线名及 `(FC)`/`(LUT)` 徽标 |
+| **界面增强** | **中文界面与 LiveView HUD (`ui_zh` / HUD)** | 简体中文界面与英文 ASCII 字库修正（`ui_zh` 仅静态构建）；HUD 显示 `6K`/`4K` OpenGate 图标、`S·LOG3`/`LOG3G10` 曲线名、`(FC)`/`(LUT)` 徽标与 `[PC] LUT` 优化校准图标 |
 
 > [!NOTE]
-> **已知限制**：MP4 代理仅修正 H.264 SPS 的 SAR（编码分辨率仍为 `1920×1080`）；RAW 预拍仅支持 HE 压缩，长时间 C30 RAW+JPEG 连拍可能受 SD 写速限制而积压。硬件限制（如 FX 6K60/4K60 不支持）与待开发路线见[功能清单](docs/FEATURE_STATUS.md)。
+> **已知限制**：MP4 代理仅修正 H.264 SPS 的 SAR（编码分辨率仍为 `1920×1080`）；RAW 预拍仅支持 HE 压缩，长时间 C30 RAW+JPEG 连拍可能受 SD 写速限制而积压；照片柔光/颗粒在 HSFC+ C15/C30 下暂停取景预览与徽标（JPEG 同样旁路），切回其他释放模式自动恢复。硬件限制（如 FX 6K60/4K60 不支持）与待开发路线见[功能清单](docs/FEATURE_STATUS.md)。
 
 ---
 
@@ -64,7 +65,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
 | `base` | `gate` | 核心门控、持久化、版本页与取景帧基础设施 |
 | `log` | `base` + `log` | Multi-Log 录制曲线（N-Log / S-Log3 / Log3G10） |
 | `default` | `log` + `ui_zh` | 加简体中文界面与字库修正（仅静态构建生效） |
-| `full` | 全部 9 个已实现模块 | 含 `gate`、`log`、`false_color`、`log_lut`、`ui_zh`、`shutter_sound`、`photo_lut`、`nraw_opengate`、`raw_precapture` |
+| `full` | 全部 10 个已实现模块 | 含 `gate`、`log`、`false_color`、`log_lut`、`ui_zh`、`shutter_sound`、`photo_lut`、`photo_fx`、`nraw_opengate`、`raw_precapture` |
 
 单模块验证可用 `python3 patch.py --features log_lut --dry-run`，依赖解析器会自动补齐 `gate`、`log` 并校验 RAM 与镜像编辑范围。
 
@@ -105,7 +106,7 @@ Z52/
 ├── WL.PATCH                动态补丁（与机身 Loader v2 的 loader_id 严格配对）
 ├── WL.SKIP                 可选：存在时跳过补丁并透传原厂（常驻 Loader 仍保留）
 └── LUTS/
-    ├── PHOTO/LUT01.ZLUT    照片 3D LUT 槽 1–8（覆盖内置槽 1–3 或填充槽 4–8）
+    ├── PHOTO/LUT01.ZPLUT   照片 3D LUT 槽 1–8（.ZPLUT v4，可覆盖内置槽 1–3 或填充槽 4–8）
     └── VIDEO/LUT02.ZLUT    视频监看 LUT 槽 2–8（.ZLUT v3）
 ```
 
@@ -122,7 +123,10 @@ Z52/
 
 | 机身路径 | 选项与行为 |
 | --- | --- |
-| 照片拍摄 → `Photo 3D LUT` | `OFF` 或槽 `1–8`；槽 `1–3` 内置 `Cine Teal`、`Kodak Warm`、`B&W High`（外部文件可覆盖） |
+| 照片拍摄 → `Photo LUT` | `OFF` 或槽 `1–8`；槽 `1–3` 内置 `Cine Teal`、`Kodak Warm`、`B&W High`（外部 `.ZPLUT v4` 可覆盖），槽 `4–8` 使用 SD 卡文件 |
+| 照片拍摄 → `LUT strength` | `25%`、`50%`、`75%`、`100%`（随 SNOR Word 3 掉电保存） |
+| 照片拍摄 → `Mist filter` | 两行面板：第一行 `Type` 循环 `OFF`/`White`/`Black`，第二行 `Strength` 循环 `1/4`、`1/2`、`1`；预览与 JPEG 共用强度，C15/C30 下不显示预览与徽标 |
+| 照片拍摄 → `Film grain` | 两行面板：第一行 `Style` 循环 `OFF`/`Fuji 400`/`HP5`，第二行 `Strength` 循环 `Low`/`Med`/`High`；动态颗粒预览随新帧换种子，C15/C30 下不显示预览与徽标 |
 | 照片拍摄 → 图像品质 + 释放模式 `C15`/`C30` + `d3` | 无新增菜单。C15/C30 下图像品质可选 `RAW+NORMAL` / `RAW` / `NORMAL`，d3 设置预拍时长 |
 | 视频拍摄 → `Log settings` | `N-Log`、`S-Log3`、`Log3G10` |
 | 视频拍摄 → `Video Log LUT` | `OFF`、槽 `1` 内置 `Rec.709` 或 SD 槽 `2–8`，Log 与 SDR 模式都可用；开启伪色时暂停 |
@@ -136,7 +140,7 @@ Z52/
 
 ## 准备 LUT 与快门音
 
-照片槽 `1–8` 与视频槽 `2–8` 均使用 `17³` `.ZLUT v3`（15,251 B，电脑端基于原始 `.cube` 预拟合 448 B 硬件参数包，机内无需再算）。以 SD 根目录作为 `-o` 参数，工具会自动创建对应子目录：
+照片槽 `1–8` 使用 `17³` `.ZPLUT v4`（3,264 B，电脑端从原始 `.cube` 预拟合四档 MIPU 2A 硬件参数），视频槽 `2–8` 使用 `17³` `.ZLUT v3`（15,251 B，电脑端预拟合 448 B DISP 硬件参数包），机内无需再算。以 SD 根目录作为 `-o` 参数，工具会自动创建对应子目录：
 
 ```bash
 # 照片 3D LUT（槽 1–8）
@@ -147,8 +151,8 @@ python3 tools/cube2zlut.py film.cube --kind photo --slot 4 \
 python3 tools/cube2zlut.py cine.cube --kind video --slot 2 --input-log slog3 \
   --title "Film Look" --short-name FILM -o build/sd_card
 
-# 检查 ZLUT 头、CRC 与嵌入拟合包
-python3 tools/cube2zlut.py --inspect build/sd_card/Z52/LUTS/VIDEO/LUT02.ZLUT
+# 检查 LUT 头、CRC 与嵌入拟合包（照片/视频 LUT 均可）
+python3 tools/cube2zlut.py --inspect build/sd_card/Z52/LUTS/PHOTO/LUT01.ZPLUT
 
 # 转换自定义电子快门音（48 kHz 16-bit 立体声头文件）
 python3 tools/prepare_wav.py input.wav --out-header custom_shutter.h
@@ -184,13 +188,13 @@ Z52_CUSTOM_FIRMWARE/
 │   ├── z52_gate.c / z52_loader.c  开机门控、暖唤醒清零、周期调度与 Loader v2
 │   ├── z52_ram.h / z52_mem.h      64 KiB 状态分区、DMA WB 别名转换与缓存维护
 │   ├── z52_menu_kit.c / z52_fwver.c   多域原生菜单框架与固件版本页（0x2ED）
-│   ├── z52_persist.c / z52_fs.c / z52_lut_io.c   双字 SNOR 持久化与 SD/ZLUT 读取
+│   ├── z52_persist.c / z52_fs.c / z52_lut_io.c   多字 SNOR 持久化（Word 1–3）与 SD/LUT 读取
 │   └── z52_disp_va.c / z52_isp_mipu.c / z52_lv_pipe.c / z52_still.c   显示、取景与静照驱动
-├── features/                      第三层：9 个具体功能策略（禁止裸地址与跨功能包含）
+├── features/                      第三层：10 个具体功能策略（禁止裸地址与跨功能包含）
 │   ├── __init__.py                ALL_FEATURES、PRESETS 与冲突/依赖解析
 │   ├── core/                      gate、ui_zh
 │   ├── video/                     log、log_lut、nraw_opengate
-│   ├── photo/                     photo_lut、raw_precapture
+│   ├── photo/                     photo_lut、photo_fx、raw_precapture
 │   ├── display/                   false_color
 │   └── audio/                     shutter_sound
 ├── tests/                         宿主单测、Unicorn 切片与 C 故障注入回归

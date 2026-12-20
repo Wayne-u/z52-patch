@@ -29,23 +29,24 @@ Build **a standalone static firmware image** or pair **resident Loader v2 (ABI v
 
 ## Features
 
-The `full` preset includes all nine modules below. See [feature status](docs/FEATURE_STATUS.md) for verification results and hardware limits.
+The `full` preset includes all ten modules below. See [feature status](docs/FEATURE_STATUS.md) for verification results and hardware limits.
 
 | Area | Feature | How it works |
 | --- | --- | --- |
 | Deployment | **Resident Loader v2 and SD patch** | Flash the Loader once, then load `SD:/Z52/WL.PATCH` with a matching `loader_id`. The camera retains stock behavior if the card or patch is missing, validation fails or `WL.SKIP` is present. |
-| Core | **Startup and persistence (`gate`)** | Controls startup, clears state on warm wake, saves settings across power cycles in two SNOR words, reports status on the firmware version page (`0x2ED`) and caches Live View frames. |
+| Core | **Startup and persistence (`gate`)** | Controls startup, clears state on warm wake, saves settings across power cycles using multi-word SNOR persistence (Words 1–3, including photo mist/grain and photo LUT strength), reports status on the firmware version page (`0x2ED`) and caches Live View frames. |
 | Recording | **Multi-Log (`log`)** | Adds **S-Log3** and **Log3G10** alongside N-Log. Calibration used a 40-patch color chart and ΔE00. |
 | Monitoring | **Eight video LUT slots (`log_lut`)** | Built-in Rec.709 plus SD slots `2–8` (`.ZLUT v3`). DISP uses Mode-1 for Log and Mode-0 for SDR with no in-camera fitting. |
 | Video | **N-RAW OpenGate (`nraw_opengate`)** | Enables FX `6K` and `4K` in `3:2` OpenGate and `16:9` at `24p`, `25p` or `30p`. Includes four bitrate settings (`Normal`, `Basic`, `Low`, `Fine`), compatible settings storage and MP4 proxy sample aspect ratio (SAR) correction to `27:32`. |
-| Photo color | **Eight photo 3D LUT slots (`photo_lut`)** | Includes `Cine Teal`, `Kodak Warm` and `B&W High`. SD slots `1–8` accept `.ZLUT v3`. Hardware previews use `MIPU_LV`. JPEG output uses tetrahedral interpolation. |
+| Photo color | **Eight photo 3D LUT slots (`photo_lut`)** | Built-in `Cine Teal`, `Kodak Warm` and `B&W High` in slots `1–3`; SD slots `1–8` use `17³` `.ZPLUT v4` files and can override the built-ins. Hardware `MIPU_LV` preview and still `MIPU 2A` grading (zero on-camera fitting) support `25%`/`50%`/`75%`/`100%` strength, automatic `Neutral`/`Flat` base handling and the HUD `[PC] LUT` icon. |
+| Photo effects | **Mist and film grain (`photo_fx`)** | White/Black Mist (`1/4`, `1/2`, `1`) and Film Grain (Fuji 400 / HP5, `Low`/`Med`/`High`). Retained-frame Live View preview on slots 53/17, a 16-pixel NEON kernel and single-shot JPEG pre-encode. OSD badges `(MIST)`/`(GRN)`/`(M+G)` sit below Assist. HSFC+ C15/C30 automatically bypass preview, badge and JPEG, then resume in other release modes. |
 | Bursts | **RAW pre-release capture (`raw_precapture`)** | Captures HE `RAW+NORMAL` or `RAW` without recompression in `C15` and `C30`. Uses the camera's image quality, release mode and `d3` timing controls. |
 | Exposure | **Live View false color (`false_color`)** | Renders `ARRI IRE` or `SmallHD IRE` at 60 fps and pauses the video monitoring LUT while active. |
 | Audio | **Electronic shutter sounds (`shutter_sound`)** | Three 48 kHz, 16-bit stereo presets include `Leica M`, `Mech DSLR` and `Film Click`. Silent mode disables the control. |
-| Interface | **Chinese UI and Live View HUD (`ui_zh` / HUD)** | Static builds support Simplified Chinese and English ASCII font fixes through `ui_zh`. The HUD shows `6K`/`4K` OpenGate icons, `S·LOG3`/`LOG3G10` names and `(FC)`/`(LUT)` badges. |
+| Interface | **Chinese UI and Live View HUD (`ui_zh` / HUD)** | Static builds support Simplified Chinese and English ASCII font fixes through `ui_zh`. The HUD shows `6K`/`4K` OpenGate icons, `S·LOG3`/`LOG3G10` names, `(FC)`/`(LUT)` badges and the `[PC] LUT` Picture Control icon. |
 
 > [!NOTE]
-> **Known limits.** MP4 proxy correction changes only the SAR in the H.264 SPS. Encoded resolution stays at `1920×1080`. RAW pre-release capture requires HE compression. Long C30 RAW+JPEG bursts can outpace SD writes. FX 6K60 and 4K60 are unsupported. See [feature status](docs/FEATURE_STATUS.md) for hardware limits and planned work.
+> **Known limits.** MP4 proxy correction changes only the SAR in the H.264 SPS. Encoded resolution stays at `1920×1080`. RAW pre-release capture requires HE compression. Long C30 RAW+JPEG bursts can outpace SD writes. Photo mist/film grain pause Live View preview and badges in HSFC+ C15/C30 (JPEG is bypassed as well) and resume in other release modes. FX 6K60 and 4K60 are unsupported. See [feature status](docs/FEATURE_STATUS.md) for hardware limits and planned work.
 
 ---
 
@@ -64,7 +65,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 tools/selftest.py
 | `base` | `gate` | Startup controls, persistence, version page and Live View frame handling |
 | `log` | `base` + `log` | Multi-Log recording with N-Log, S-Log3 and Log3G10 |
 | `default` | `log` + `ui_zh` | Adds Simplified Chinese and font fixes in static builds only |
-| `full` | All nine modules | `gate`, `log`, `false_color`, `log_lut`, `ui_zh`, `shutter_sound`, `photo_lut`, `nraw_opengate`, `raw_precapture` |
+| `full` | All ten modules | `gate`, `log`, `false_color`, `log_lut`, `ui_zh`, `shutter_sound`, `photo_lut`, `photo_fx`, `nraw_opengate`, `raw_precapture` |
 
 To check one module, run `python3 patch.py --features log_lut --dry-run`. The resolver adds `gate` and `log` and checks RAM allocations and image edit ranges.
 
@@ -105,7 +106,7 @@ Z52/
 ├── WL.PATCH                Dynamic patch matching the installed Loader v2 loader_id
 ├── WL.SKIP                 Optional. Bypass the patch while keeping the Loader installed
 └── LUTS/
-    ├── PHOTO/LUT01.ZLUT    Photo slots 1–8. Override built-ins 1–3 or fill 4–8
+    ├── PHOTO/LUT01.ZPLUT   Photo slots 1–8 (.ZPLUT v4; override built-ins 1–3 or fill 4–8)
     └── VIDEO/LUT02.ZLUT    Video monitoring slots 2–8 (.ZLUT v3)
 ```
 
@@ -122,7 +123,10 @@ Z52/
 
 | Menu path | Options and behavior |
 | --- | --- |
-| Photo shooting → `Photo 3D LUT` | `OFF` or slots `1–8`. External files can override `Cine Teal`, `Kodak Warm` and `B&W High` in slots `1–3`. |
+| Photo shooting → `Photo LUT` | `OFF` or slots `1–8`. Slots `1–3` include `Cine Teal`, `Kodak Warm` and `B&W High`; external `.ZPLUT v4` files can override them. Slots `4–8` use SD card files. |
+| Photo shooting → `LUT strength` | `25%`, `50%`, `75%`, `100%` (saved in SNOR Word 3). |
+| Photo shooting → `Mist filter` | Two-row panel: `Type` cycles `OFF`/`White`/`Black`; `Strength` cycles `1/4`, `1/2`, `1`. Preview and JPEG share the strength values; C15/C30 hides the preview and badge. |
+| Photo shooting → `Film grain` | Two-row panel: `Style` cycles `OFF`/`Fuji 400`/`HP5`; `Strength` cycles `Low`/`Med`/`High`. Dynamic grain preview changes seed per frame; C15/C30 hides the preview and badge. |
 | Photo shooting → Image quality, release mode `C15`/`C30` and `d3` | Use the existing menus. Select `RAW+NORMAL`, `RAW` or `NORMAL` in C15/C30 and set the pre-release duration with d3. |
 | Video recording → `Log settings` | `N-Log`, `S-Log3`, `Log3G10` |
 | Video recording → `Video Log LUT` | `OFF`, built-in `Rec.709` in slot `1` or SD slots `2–8`. Works in Log and SDR. False color pauses the LUT. |
@@ -136,7 +140,7 @@ Z52/
 
 ## Prepare LUTs and shutter sounds
 
-Photo slots `1–8` and video slots `2–8` use `17³` `.ZLUT v3` files (15,251 bytes). The desktop tool fits a 448-byte hardware parameter block from the original `.cube` so the camera can use it directly. Pass the SD card root or a staging directory to `-o`. The tool creates the subdirectories.
+Photo slots `1–8` use `17³` `.ZPLUT v4` files (3,264 bytes) with four host-fitted MIPU 2A hardware grades from the original `.cube`. Video slots `2–8` use `17³` `.ZLUT v3` files (15,251 bytes) with a 448-byte DISP hardware parameter block. The camera performs no fitting. Pass the SD card root or a staging directory to `-o`. The tool creates the subdirectories.
 
 ```bash
 # Photo 3D LUT (slots 1–8)
@@ -147,8 +151,8 @@ python3 tools/cube2zlut.py film.cube --kind photo --slot 4 \
 python3 tools/cube2zlut.py cine.cube --kind video --slot 2 --input-log slog3 \
   --title "Film Look" --short-name FILM -o build/sd_card
 
-# Inspect the ZLUT header, CRC and embedded parameters
-python3 tools/cube2zlut.py --inspect build/sd_card/Z52/LUTS/VIDEO/LUT02.ZLUT
+# Inspect the LUT header, CRC and embedded parameters (photo or video)
+python3 tools/cube2zlut.py --inspect build/sd_card/Z52/LUTS/PHOTO/LUT01.ZPLUT
 
 # Convert a shutter sound to a 48 kHz, 16-bit stereo C header
 python3 tools/prepare_wav.py input.wav --out-header custom_shutter.h
@@ -184,13 +188,13 @@ Z52_CUSTOM_FIRMWARE/
 │   ├── z52_gate.c / z52_loader.c   Startup gate, warm wake reset, periodic scheduling and Loader v2
 │   ├── z52_ram.h / z52_mem.h       64 KiB state layout, DMA write-back aliases and cache maintenance
 │   ├── z52_menu_kit.c / z52_fwver.c   Native menus across domains and firmware version page (0x2ED)
-│   ├── z52_persist.c / z52_fs.c / z52_lut_io.c   Two-word SNOR persistence and SD/ZLUT reads
+│   ├── z52_persist.c / z52_fs.c / z52_lut_io.c   Multi-word SNOR persistence (Words 1–3) and SD/LUT reads
 │   └── z52_disp_va.c / z52_isp_mipu.c / z52_lv_pipe.c / z52_still.c   Display, Live View and still capture drivers
-├── features/                       Layer 3. Nine modules without raw addresses or cross-feature includes
+├── features/                       Layer 3. Ten modules without raw addresses or cross-feature includes
 │   ├── __init__.py                 ALL_FEATURES, PRESETS, conflict and dependency resolution
 │   ├── core/                       gate, ui_zh
 │   ├── video/                      log, log_lut, nraw_opengate
-│   ├── photo/                      photo_lut, raw_precapture
+│   ├── photo/                      photo_lut, photo_fx, raw_precapture
 │   ├── display/                    false_color
 │   └── audio/                      shutter_sound
 ├── tests/                          Host unit tests, Unicorn code slices and C fault injection tests
