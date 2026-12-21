@@ -948,9 +948,9 @@ class TestRawPrecaptureHostAndBuild(unittest.TestCase):
         self.assertEqual(feat.ram_align, 64)
         self.assertEqual(len(feat.hooks()), 26)
 
-        # Verify RamAllocator total for full + raw_precapture stays strictly <= +0xD000
+        # Verify RamAllocator total for full + raw_precapture stays strictly <= +0xD000 primary (overflows to ext RAM)
         combo = resolve_features([*PRESETS["full"], "raw_precapture"])
-        ram = RamAllocator()
+        ram = RamAllocator(allow_ext=True)
         for f in combo:
             if f.ram_bytes > 0:
                 ram.reserve(f.name, f.ram_bytes, align=f.ram_align)

@@ -151,7 +151,43 @@ int32_t  z52_fs_write_file(
     uint32_t    len,
     char        preferred_drive);
 
+/* Replace a fixed-size managed file, then verify the entire file on the same drive. */
+int32_t z52_fs_replace_file(const char *path, const void *src, uint32_t len, char drive);
+
 /* Ensure directory exists on drive ('A' or 'B'). */
 int32_t  z52_fs_mkdir(const char *rel_path, char drive);
+
+/* Ensure nested directories exist (e.g. "Z52\\LIB\\PHOTO") on drive ('A'/'B', or 0 = A then B). */
+int32_t  z52_fs_mkdir_p(const char *rel_path, char preferred_drive);
+
+/* Delete a file at rel_path (trying preferred_drive 'A'/'B', or 'A' then 'B' if 0). */
+int32_t  z52_fs_unlink(const char *rel_path, char preferred_drive);
+
+/* Directory entry returned by z52_fs_list_dir(). */
+#define Z52_FS_DIR_NAME_MAX     64u
+#define Z52_FS_DIR_SHORT_MAX    16u
+#define Z52_FS_DIR_ATTR_FILES   0x27u  /* ARCHIVE|SYSTEM|HIDDEN|READONLY (files only) */
+
+typedef struct z52_fs_dir_item {
+    char     name[Z52_FS_DIR_NAME_MAX];        /* LFN (ASCII-sanitized) or 8.3 fallback */
+    char     short_name[Z52_FS_DIR_SHORT_MAX]; /* 8.3 short name (for FAT32 open fallback) */
+    uint32_t size;                             /* File size in bytes (clamped to u32) */
+    uint32_t flags;                            /* Bit 0: has_lfn */
+} z52_fs_dir_item_t;
+
+/*
+ * Enumerate regular files in `rel_dir` (e.g. "IMPORT\\PHOTO"), optionally filtered by
+ * case-insensitive extension `ext_filter` (e.g. ".cube", ".wav", or NULL for all).
+ * Skips directories and macOS "._*" metadata files.
+ * Uses lut_scratch_lock internally (pure-RO, zero writable .data/.bss).
+ * Sets `*out_count` (0..max_items) and optionally `*out_drive` ('Q', 'A', or 'B').
+ */
+int32_t  z52_fs_list_dir(
+    const char        *rel_dir,
+    const char        *ext_filter,
+    z52_fs_dir_item_t *out_items,
+    uint32_t           max_items,
+    uint32_t          *out_count,
+    char              *out_drive);
 
 #endif /* Z52_FS_H */

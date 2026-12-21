@@ -56,11 +56,12 @@ python3 tools/z52_ctl.py --manifest build/full/manifest.json nraw-status
 
 确认 `loaded=true`、`abi_version=2`、`last_status="OK"`，将 `patch_crc32`、`tick_count` 和 `hook_count` 与构建日志对照。运行时 `menu_count` 可为 0，不能据此判断生成的菜单失效。
 
-**LUT 测试**使用独立目录。`QSD1` 负责补丁注入，`QSD2` 提供虚拟 LUT 文件。
+**SD 虚拟文件测试**使用独立目录。`QSD1` 负责补丁注入，`QSD2` 提供虚拟目录文件（如 `IMPORT/PHOTO/*.cube`、`IMPORT/VIDEO/*.cube`、`IMPORT/SOUND/*.wav`）。
 
 ```bash
 qa_dir=$(mktemp -d)
-python3 tools/cube2zlut.py --gen-test-pack "$qa_dir"
+mkdir -p "$qa_dir/IMPORT/PHOTO" "$qa_dir/IMPORT/VIDEO" "$qa_dir/IMPORT/SOUND"
+# 放入测试用 .cube / .wav 文件后挂入 QSD2
 python3 tools/z52_ctl.py vfs-stage --dir "$qa_dir"
 python3 tools/z52_ctl.py vfs-status
 ```
@@ -270,8 +271,12 @@ with tempfile.NamedTemporaryFile() as f:
     subprocess.run(["llvm-objdump-21", "-d", f.name], check=True)
 ```
 
-### 照片 LUT 自动底色回归
+### 照片 LUT 与机内导入回归
 
-在 C1.20 上用 `python3 tools/research/still_s2_curves.py --emulate` 核对原厂 S2 的 ID 读取。宿主测试用旧指针哨兵检查取景单路、双路与静照 FE、BE。
+宿主侧运行 `python3 -m unittest tests.test_in_camera_import tests.test_photo_lut tests.test_shutter_sound -v`，覆盖 `z52_ui_kit.c` 滚动列表、稀疏槽映射和二段确认删除、`z52_cube_fit.c` OKLab VA/2A 拟合以及 Neutral (`0x03C2`) Stage-0 底色注入。原厂 S2 曲线复核可用 `python3 tools/research/still_s2_curves.py --emulate`。
 
-无头 QEMU 载入同版动态补丁，等待照片取景并启用功能。在无同名外部文件时依次选择 1、2、3，再用 QSD2 加载外部 `--wl-flat` 槽 4，最后 OFF。对照 MIPU 页 +0x008 的 active，预期 1、1、0、1、0。真实 WL Flat 对照包启用时 +0x9C0 应为 0（保留输入），+0x040 的 800 字节需匹配该槽的强度参数。禁用后底色字段可保留上一次请求，active 为 0 时不执行覆盖。该验证不涵盖实机成片。
+在 QSD2 的 `IMPORT/VIDEO/` 放入超过一屏的文件，选择文件名含 `Slog3` 的非线性测试 LUT。进入 `LUT input curve`，手选 N-Log 后进入槽位页。左键应回到 N-Log，再左键应回到原文件。首次导入空库时仅有 `S02 + New`。再次选择同一文件并改选 Linear，选已有 S02 并确认覆盖。核对视频 LUT 池的拟合参数变化，单看源表 CRC 无法区分这两次转换。退出时核对视频菜单原行和 LiveView 换帧。
+
+实机另用可替换的测试槽，将较大的旧文件换成较小的新文件，检查库文件长度和内容，重启后重新选择并核对画面。双卡时把源文件和旧槽分开放，检查只更新旧槽所在卡。QSD2 写入仅模拟成功，不能用于持久化验收。
+
+视频换槽回归时，使用不同的 33³ S-Log3 LUT 生成 S02–S05，分别记下 448 B 拟合包的 LCD 矩阵和 Curve B。用 `--color-pipe va` 检查模拟显示，`auto` 的 8-bit SDR 路径会跳过 VA。选择 S-Log3 后在 Video Log LUT 逐个确认，检查同版 `ram_slots.log_lut.va` 的 `+0x08` 请求槽、`+0x68` 上传槽、`+0x6C` 包 CRC 和 `+0x7C` 待刷新标志。确认后和回到取景后均对照 Mode-0、Mode-1 矩阵，不能只看槽号或输入曲线 ID。确认 OFF 恢复基线，实机再核对 LCD、EVF 和 g14 两种状态。

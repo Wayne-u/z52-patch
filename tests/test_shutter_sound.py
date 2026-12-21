@@ -140,23 +140,24 @@ class TestShutterSoundFeature(unittest.TestCase):
         self.assertEqual(feat.domain, "audio")
         self.assertEqual(feat.requires, ("gate",))
         self.assertEqual(feat.tick_fn, "z52_shutter_sound_tick")
-        self.assertEqual(feat.ram_bytes, 8192)
+        self.assertEqual(feat.ram_bytes, 8704)
         self.assertEqual(feat.MENU_ITEM_ID, 12183)
         self.assertEqual(feat.MENU_LABEL_EN, "Shutter sound")
         self.assertEqual(feat.MENU_LABEL_ZH, "自定义快门音")
 
         items = feat.menu_items()
-        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items), 2)
         spec = items[0]
         self.assertEqual(spec.id, "shutter_sound")
         self.assertEqual(spec.title, "Shutter sound")
-        self.assertEqual(spec.options, ("Stock", "Leica M", "Mech DSLR", "Film Click"))
+        self.assertEqual(spec.options[:4], ("OFF", "Leica M", "Mech DSLR", "Film Click"))
         self.assertEqual(spec.get_fn, "z52_shutter_sound_menu_get")
         self.assertEqual(spec.pick_fn, "z52_shutter_sound_menu_pick")
+        self.assertEqual(items[1].id, "shutter_sound_mgr")
 
         alloc = allocate_menu_items(items, stock_count=46)
-        self.assertEqual(len(alloc), 1)
-        self.assertEqual(alloc[0]["options"], ["Stock", "Leica M", "Mech DSLR", "Film Click"])
+        self.assertEqual(len(alloc), 2)
+        self.assertEqual(alloc[0]["options"][:4], ["OFF", "Leica M", "Mech DSLR", "Film Click"])
 
     def test_aarch64_compile_and_link(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -164,8 +165,8 @@ class TestShutterSoundFeature(unittest.TestCase):
             (gen_dir / "z52_ram_slots.h").write_text(
                 "#ifndef Z52_RAM_SLOTS_H\n"
                 "#define Z52_RAM_SLOTS_H\n"
-                "#define Z52_RAM_SHUTTER_SOUND_VA   0x0A165F0D00ULL\n"
-                "#define Z52_RAM_SHUTTER_SOUND_SIZE 0x2000u\n"
+                "#define Z52_RAM_SHUTTER_SOUND_VA   0x0A16580000ULL\n"
+                "#define Z52_RAM_SHUTTER_SOUND_SIZE 0x2200u\n"
                 "#endif\n",
                 encoding="utf-8",
             )
@@ -176,6 +177,10 @@ class TestShutterSoundFeature(unittest.TestCase):
                 [
                     ROOT / "runtime" / "z52_gate.c",
                     ROOT / "runtime" / "z52_persist.c",
+                    ROOT / "runtime" / "z52_fs.c",
+                    ROOT / "runtime" / "z52_fs_replace.c",
+                    ROOT / "runtime" / "z52_ui_kit.c",
+                    ROOT / "runtime" / "z52_wav_io.c",
                     SHUTTER_DIR / "shutter_sound.c",
                     stub_c,
                 ],
@@ -201,7 +206,14 @@ class TestShutterSoundFeature(unittest.TestCase):
 #include <stdio.h>
 #include <string.h>
 
-static uint8_t  g_state_ram[0x2000] __attribute__((aligned(64)));
+#include "fw_api.h"
+#include "z52_fs.h"
+#include "z52_wav_io.h"
+#undef Z52_UI_SHARED_RAM_VA
+#undef FW_PERSIST_WORD5_VA
+
+static uint8_t  g_state_ram[0x2200] __attribute__((aligned(64)));
+static uint8_t  g_ui_ram[0x2000] __attribute__((aligned(64)));
 static uint64_t g_slots_mem[16] __attribute__((aligned(64)));
 static uint32_t g_shutter_en   = 0u;
 static uint32_t g_shutter_type = 2u;
@@ -211,19 +223,32 @@ static int      g_armed        = 0;
 static uint16_t g_persist_raw  = 0u;
 
 #define Z52_RAM_SHUTTER_SOUND_VA   ((uintptr_t)g_state_ram)
-#define Z52_RAM_SHUTTER_SOUND_SIZE 0x2000u
+#define Z52_RAM_SHUTTER_SOUND_SIZE 0x2200u
+#define Z52_UI_SHARED_RAM_VA       ((uintptr_t)g_ui_ram)
 #define Z52_SHUTTER_SLOTS_VA       ((uintptr_t)g_slots_mem)
 #define Z52_SHUTTER_SND_EN_VA      ((uintptr_t)&g_shutter_en)
 #define Z52_SHUTTER_SND_TYPE_VA    ((uintptr_t)&g_shutter_type)
 #define Z52_SHUTTER_VOL_VA         ((uintptr_t)&g_shutter_vol)
 #define Z52_SILENT_MODE_VA         ((uintptr_t)&g_silent_mode)
 
-/* Stubs for gate & persist */
+/* Stubs for gate, persist, fs, wav_io */
 void z52_gate_arm_from_menu(void) { g_armed = 1; }
 int  z52_feature_enabled(uint32_t bit) { (void)bit; return g_armed; }
 int  z52_persist_read_raw(uint16_t *out) { *out = g_persist_raw; return 1; }
 void z52_persist_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
     g_persist_raw = (uint16_t)((g_persist_raw & ~(mask << shift)) | ((val & mask) << shift));
+}
+void fw_save_settings(void) {}
+int  z52_fs_is_mounted(void) { return 0; }
+int32_t z52_fs_list_dir(const char *d, const char *e, z52_fs_dir_item_t *o, uint32_t m, uint32_t *c, char *dr) {
+    (void)d; (void)e; (void)o; (void)m; if (c) *c = 0u; if (dr) *dr = 0; return 0;
+}
+#include "z52_ui_kit.c"
+int32_t z52_zsm_read_header(uint32_t s, z52_zsm_header_t *h) { (void)s; (void)h; return -2; }
+int32_t z52_zsm_load_slot(uint32_t s, uint8_t *p, z52_zsm_header_t *h) { (void)s; (void)p; (void)h; return -2; }
+int32_t z52_zsm_delete_slot(uint32_t s) { (void)s; return 0; }
+int32_t z52_wav_import_to_slot(const z52_fs_dir_item_t *i, char d, uint32_t s, char *n, uint32_t nc, char *sn, uint32_t snc) {
+    (void)i; (void)d; (void)s; (void)n; (void)nc; (void)sn; (void)snc; return -2;
 }
 
 #include "shutter_sound.c"
@@ -241,6 +266,7 @@ int main(void) {
     assert(hw[7].ptr == 0ULL && hw[7].byte_len == 0u);
 
     /* 2. Pick Leica M with empty stock slots & beep OFF (vol==0) */
+    z52_shutter_sound_menu_open();
     z52_shutter_sound_menu_pick(Z52_SHUTTER_MODE_LEICA);
     assert(g_armed == 1);
     assert(ram->state.applied_mode == Z52_SHUTTER_MODE_LEICA);

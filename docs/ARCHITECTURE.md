@@ -36,7 +36,7 @@
 - **门控与语言**。[gate/feature.py](../features/core/gate/feature.py) 安装启动、周期、版本页与取景挂点；[ui_zh/feature.py](../features/core/ui_zh/feature.py) 仅在构建期改写默认语言表与字库（仅静态构建）。
 - **视频曲线与监看**。[log/tables.py](../features/video/log/tables.py) + [log.c](../features/video/log/log.c) 管录制曲线和元数据；[z52_log_lut.c](../features/video/log_lut/z52_log_lut.c) 管监看 LUT 与 DISP 覆盖。
 - **N-RAW**。[feature.py](../features/video/nraw_opengate/feature.py) 生成菜单行与挂点，[nraw_opengate.c](../features/video/nraw_opengate/nraw_opengate.c) 处理选择、应用计划与兼容保存，见[传感器专题](reference/SENSOR_VIDEO.md)。
-- **照片与预拍**。[photo_lut.c](../features/photo/photo_lut/photo_lut.c) 管槽位、`MIPU_LV` 预览与 JPEG 烘焙（内置表 `photo_lut_tables.h`）；[raw_precapture.c](../features/photo/raw_precapture/raw_precapture.c) 经 [z52_still.c](../runtime/z52_still.c) 订阅槽 `30..36`，见[静照专题](reference/STILL_CAPTURE.md)。
+- **照片与预拍**。[photo_lut.c](../features/photo/photo_lut/photo_lut.c) 管 16 槽机内导入（`z52_cube_fit.c` + `z52_ui_kit.c`）、`MIPU_LV` 预览与静照 `MIPU 2A` 硬件调色；[raw_precapture.c](../features/photo/raw_precapture/raw_precapture.c) 经 [z52_still.c](../runtime/z52_still.c) 订阅槽 `30..36`，见[静照专题](reference/STILL_CAPTURE.md)。
 - **伪色与快门音**。[false_color.c](../features/display/false_color/false_color.c) 选色表交 [z52_lv_pipe.c](../runtime/z52_lv_pipe.c) 处理（叠加层见 [z52_osd.c](../runtime/z52_osd.c)）；[shutter_sound.c](../features/audio/shutter_sound/shutter_sound.c) 与 `shutter_pcm.h` 管理音频槽重定向与周期复查。
 
 ## 从构建命令到相机启动
@@ -84,7 +84,7 @@
                                          └─ 动态 → z52_loader_tick → 已注册的 tick
 ```
 
-唤醒时可能保留旧 RAM，但代码映射和原厂数据已经重置。早期入口先清空 64 KiB 状态区，避免把睡眠前的回调地址当成仍可调用的函数。需要跨重启保留的设置由持久化接口恢复。
+唤醒时可能保留旧 RAM，但代码映射和原厂数据已经重置。早期入口先清空 64 KiB 主状态区与 128 KiB 扩展功能区，避免把睡眠前的回调地址当成仍可调用的函数。需要跨重启保留的设置由持久化接口恢复。
 
 `z52_gate_poll()` 处理 ARM/DISARM 命令后继续分发 tick。`z52_feature_enabled()` 还会检查初始化标记、ARMED 状态和功能掩码。因此看到周期计数增加时，还要核对具体功能是否启用。
 
@@ -162,16 +162,16 @@ flowchart LR
 
 | 地址范围（含末字节） | 用途 |
 | --- | --- |
-| 0x0A16580000–0x0A1659FFFF | 保留的补丁数据空间，当前纯只读构建不分配可写段 |
+| 0x0A16580000–0x0A1659FFFF | 128 KiB 扩展功能区 RAM：`0x0A16580000..0x0A1659DFFF`（120 KiB）供 `RamAllocator` 溢出分配；`0x0A1659E000..0x0A1659FFFF`（8 KiB）为 Layer-2 `z52_ui_kit` 共享 UI 会话区（冷启动与暖唤醒均自动清零） |
 | 0x0A165A0000–0x0A165DFFFF | 共享 LUT 池 |
 | 0x0A165E0000–0x0A165EFFFF | QEMU 文件邮箱，QSD1 从区首开始，QSD2 目录在 +0xF000 |
 | 0x0A165F0000–0x0A165FFFFF | 上述状态 RAM |
 
-LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首开始，视频槽 2–8 从 `0x0A165C0000` 开始，每个视频槽在 +0x3C00 缓存 448 B 拟合表。照片池止于 0x0A165BFFFF，视频池止于 0x0A165DBFFF。临时缓冲从 0x0A165DC000 开始，原子锁位于核心状态区 `z52_core_ram_t.lut_scratch_lock` (`0x0A165F0098`)，确保 Loader 模式下冷启动与唤醒均自动清零。
+LUT 池 `0x0A165A0000..0x0A165DFFFF`：照片槽 `01–16` 位于 `0x0A165A0000..0x0A165AFFFF`（每槽 4 KiB，共 64 KiB，存 `.ZPL` 4 档 2A 包）。`0x0A165B0000..0x0A165B0FFF` 预留 4 KiB 暂存待写照片包，复用 LUT 原子锁。视频 VA 槽 `02–16` 位于 `0x0A165C0000..0x0A165C1DFF`（每槽 512 B，共 7.5 KiB，存 `.ZVL` DISP 包）；临时缓冲位于 `0x0A165DC000..0x0A165DFFFF`（16 KiB，末尾 `+0x3FC0` 供 `z52_fs_list_dir` 回调上下文），原子锁位于核心状态区 `z52_core_ram_t.lut_scratch_lock`（`0x0A165F0098`），确保冷启动与唤醒均自动清零。
 
 ## 断电持久化
 
-设置跟随菜单值保存。`z52_persist.c` 与 `z52_persist.h` 负责读写、字段掩码和 CRC，功能只负责解释自己的位。Word 1 对应 `0x0A03EA2374`（`0x0F0B`），Word 2 对应 `0x0A03EA23C8`（`0x0F20`），Word 3 对应 `0x0A03EA23F8`（`0x0F2C`，通过 `static inline` 读写，无需重刷常驻 Loader）。菜单重开正常、关机后丢失时，先用 `persist-status` 检查原始字和解码结果，再查模块初始化读取。
+设置跟随菜单值保存。`z52_persist.c` 与 `z52_persist.h` 负责读写、字段掩码和 CRC，功能只负责解释自己的位。Word 1 对应 `0x0A03EA2374`（`0x0F0B`），Word 2 对应 `0x0A03EA23C8`（`0x0F20`），Word 3–5 分别对应 `0x0A03EA23F8`（`0x0F2C`）、`0x0A03EA23FC`（`0x0F2D`）、`0x0A03EA2400`（`0x0F2E`，均通过 `static inline` 读写）。菜单重开正常、关机后丢失时，先用 `persist-status` 检查原始字和解码结果，再查模块初始化读取。
 
 `runtime/z52_persist.h` 保留各 SNOR 字的低 8 位，高 24 位存放 13 位载荷、3 位魔数（0xA000 的高三位）和 CRC-8（多项式 0x07）。下表位号相对载荷。新增字段需兼容旧值并保留其他位。
 
@@ -180,7 +180,7 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 | 载荷位域 | 宏前缀 | 归属功能 | 取值说明 |
 | --- | --- | --- | --- |
 | `0..1` | `Z52_PERSIST_FC_*` | `false_color` | `0=OFF, 1=ARRI IRE, 2=SmallHD` |
-| `2..3` | `Z52_PERSIST_SHUTTER_*` | `shutter_sound` | `0=Stock, 1=Leica M, 2=Mech DSLR, 3=Film Click` |
+| `2..3` | `Z52_PERSIST_SHUTTER_*` | *（旧版废弃）* | 16 槽升级后迁至 Word 5 |
 | `4..5` | *（预留）* | — | 空闲 2 bit |
 | `6..7` | `Z52_PERSIST_NRAW_TIER_*` | `nraw_opengate` | `0=Normal 1.5, 1=Basic 1.0, 2=Low 0.8, 3=Fine 2.0` |
 | `8..9` | `Z52_PERSIST_LOG_*` | `log` | `0=N-Log, 1=S-Log3, 2=Log3G10` |
@@ -191,8 +191,8 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 
 | 载荷位域 | 宏前缀 | 归属功能 | 取值说明 |
 | --- | --- | --- | --- |
-| `0..3` | `Z52_PERSIST2_PHOTO_LUT_*` | `photo_lut` | `0=OFF, 1..8=Slot 1..8` |
-| `4..7` | `Z52_PERSIST2_LOG_LUT_*` | `log_lut` | `0=OFF, 1=Rec.709, 2..8=Slot 2..8` |
+| `0..3` | `Z52_PERSIST2_PHOTO_LUT_*` | *（旧版废弃）* | 16 槽升级后迁至 Word 4 |
+| `4..7` | `Z52_PERSIST2_LOG_LUT_*` | *（旧版废弃）* | 16 槽升级后迁至 Word 4 |
 | `8..12` | `Z52_PERSIST2_NRAW_*` | `nraw_opengate` | 写盘副本中 8–9 为画幅，10–11 为 30/25/24p 索引 0/1/2，12 为有效位 |
 
 ### Word 3：设置项 `0x0F2C`（`FW_PERSIST_WORD3_VA = 0x0A03EA23F8`）
@@ -203,6 +203,21 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`，每槽 16 KiB。照片槽 1–8 从池首
 | `3..5` | `Z52_PERSIST3_GRAIN_*` | `photo_fx` | `0=OFF, 1..3=Fuji 400 L/M/H, 4..6=HP5 L/M/H` |
 | `6..7` | `Z52_PERSIST3_LUT_STR_*` | `photo_lut` | `0=100%（默认）, 1=25%, 2=50%, 3=75%`（`0` 对应默认值，避免同字首次写入偏移） |
 | `8..12` | *（预留）* | — | 空闲 5 bit |
+
+### Word 4：设置项 `0x0F2D`（`FW_PERSIST_WORD4_VA = 0x0A03EA23FC`）
+
+| 载荷位域 | 宏前缀 | 归属功能 | 取值说明 |
+| --- | --- | --- | --- |
+| `0..4` | `Z52_PERSIST4_PHOTO_LUT_*` | `photo_lut` | `0=OFF, 1..16=Slot 01..16` |
+| `5..9` | `Z52_PERSIST4_LOG_LUT_*` | `log_lut` | `0=OFF, 1=Rec.709, 2..16=Slot 02..16` |
+| `10..12` | *（预留）* | — | 空闲 3 bit |
+
+### Word 5：设置项 `0x0F2E`（`FW_PERSIST_WORD5_VA = 0x0A03EA2400`）
+
+| 载荷位域 | 宏前缀 | 归属功能 | 取值说明 |
+| --- | --- | --- | --- |
+| `0..4` | `Z52_PERSIST5_SHUTTER_*` | `shutter_sound` | `0=Stock, 1..3=内置预设, 4..16=Slot 04..16` |
+| `5..12` | *（预留）* | — | 空闲 8 bit |
 
 ## 功能之间的联动
 

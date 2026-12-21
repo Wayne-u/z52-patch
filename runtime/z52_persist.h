@@ -70,6 +70,16 @@
 #define Z52_PERSIST3_LUT_STR_SHIFT   6u
 #define Z52_PERSIST3_LUT_STR_MASK    0x3u
 
+/* Word 4 (0x0F2D) field slices (16-slot Photo & Video LUT) */
+#define Z52_PERSIST4_PHOTO_LUT_SHIFT 0u
+#define Z52_PERSIST4_PHOTO_LUT_MASK  0x1Fu  /* 0=OFF, 1..16=Slot 1..16 */
+#define Z52_PERSIST4_LOG_LUT_SHIFT   5u
+#define Z52_PERSIST4_LOG_LUT_MASK    0x1Fu  /* 0=OFF, 1=Rec.709, 2..16=Slot 2..16 */
+
+/* Word 5 (0x0F2E) field slices (16-slot Shutter sound & future) */
+#define Z52_PERSIST5_SHUTTER_SHIFT   0u
+#define Z52_PERSIST5_SHUTTER_MASK    0x1Fu  /* 0=OFF/Stock, 1..3=Builtin, 4..16=WAV Slot 4..16 */
+
 /* Shared CRC-8 and word encode/decode helpers (inline so Word 2 needs no loader reflash) */
 static inline uint32_t z52_persist_crc8_16(uint32_t payload) {
     uint32_t crc = 0u;
@@ -269,6 +279,36 @@ static inline uint32_t z52_persist3_get_field(uint32_t shift, uint32_t mask, uin
 
 static inline void z52_persist3_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
     z52_persist_word_set_field(FW_PERSIST_WORD3_VA, shift, mask, val);
+}
+#endif
+
+/* ---- Word 4 (0x0F2D) API ---- */
+#ifdef FW_PERSIST_WORD4_VA
+static inline int z52_persist4_read_raw(uint16_t *out_payload) {
+    return z52_persist_word_read_raw(FW_PERSIST_WORD4_VA, out_payload);
+}
+
+static inline uint32_t z52_persist4_get_field(uint32_t shift, uint32_t mask, uint32_t default_val) {
+    return z52_persist_word_get_field(FW_PERSIST_WORD4_VA, shift, mask, default_val);
+}
+
+static inline void z52_persist4_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
+    z52_persist_word_set_field(FW_PERSIST_WORD4_VA, shift, mask, val);
+}
+#endif
+
+/* ---- Word 5 (0x0F2E) API ---- */
+#ifdef FW_PERSIST_WORD5_VA
+static inline int z52_persist5_read_raw(uint16_t *out_payload) {
+    return z52_persist_word_read_raw(FW_PERSIST_WORD5_VA, out_payload);
+}
+
+static inline uint32_t z52_persist5_get_field(uint32_t shift, uint32_t mask, uint32_t default_val) {
+    return z52_persist_word_get_field(FW_PERSIST_WORD5_VA, shift, mask, default_val);
+}
+
+static inline void z52_persist5_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
+    z52_persist_word_set_field(FW_PERSIST_WORD5_VA, shift, mask, val);
 }
 #endif
 

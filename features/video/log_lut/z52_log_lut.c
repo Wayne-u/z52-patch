@@ -1,31 +1,16 @@
 #include "z52_log_lut.h"
 #include "z52_log_lut_tables.h"
 #include "z52_lut_hud_icons.h"
+#include "z52_cube_fit.h"
 #include "z52_disp_va.h"
 #include "z52_gate.h"
 #include "z52_hud_addrs.h"
 #include "z52_osd.h"
 #include "z52_persist.h"
-
-/*
- * Layer 3 — Video Log LUT Feature Policy (Pure-RO, ZERO feature-to-feature coupling).
- *
- * All EXPEED 7 DISP hardware writes, stock backup/restore, owner/priority arbitration,
- * atomic CB cache invalidation, and one-shot 17^3 .ZLUT fitting live in Layer-2
- * runtime/z52_disp_va.{h,c}. All target addresses live in Layer-1 z52_disp_va_addrs.h.
- *
- * 100% Hardware DISP View Assist architecture (0% CPU, 60 FPS, 10-bit, 0 flicker):
- *   - NEVER sets lv->log_lut_va (no CPU pixel loop in z52_lv_pipe).
- *   - Slot 1 (Rec.709): engages EXPEED 7 Mode-1 View Assist using the active baseline
- *     registered with runtime/z52_disp_va (Stock N-Log / Multi-Log S-Log3 / Log3G10).
- *   - Slots 2..8 (Custom .ZLUT v3): host pre-fitted 448 B DISP VA bundle copied directly
- *     into slot tail cache (+0x3C00), applied to Mode-1 in Video Log or Mode-0 in Video SDR.
- */
+#include "z52_ui_kit.h"
 
 static void copy_cstr_to_vol(volatile char *dst, const char *src, uint32_t cap) {
-    if (cap == 0u) {
-        return;
-    }
+    if (cap == 0u) return;
     uint32_t i = 0u;
     if (src) {
         while (src[i] != '\0' && i < cap - 1u) {
@@ -33,15 +18,11 @@ static void copy_cstr_to_vol(volatile char *dst, const char *src, uint32_t cap) 
             i++;
         }
     }
-    while (i < cap) {
-        dst[i++] = '\0';
-    }
+    while (i < cap) dst[i++] = '\0';
 }
 
 static void log_lut_set_empty_slot(volatile z52_log_lut_state_t *st, uint32_t slot) {
-    if (slot < Z52_LUT_VIDEO_SLOT_MIN || slot > Z52_LUT_VIDEO_SLOT_MAX) {
-        return;
-    }
+    if (slot < Z52_LOG_LUT_USER_MIN || slot > Z52_LOG_LUT_USER_MAX) return;
     uint32_t idx = slot - 1u;
     uint32_t bit = 1u << idx;
     st->loaded_mask   &= ~bit;
@@ -49,41 +30,25 @@ static void log_lut_set_empty_slot(volatile z52_log_lut_state_t *st, uint32_t sl
     st->slot_crc[idx]  = 0u;
     st->slot_src[idx]  = Z52_LUT_SRC_NONE;
 
-    z52_va_bundle_t *cache = z52_disp_va_slot_cache(Z52_LUT_KIND_VIDEO, slot);
-    if (cache) {
-        cache->magic = 0u;
-        cache->crc32 = 0u;
+    z52_va_bundle_t *bnd = z52_log_lut_slot_bundle(slot);
+    if (bnd) {
+        bnd->magic = 0u;
+        bnd->crc32 = 0u;
     }
 
-    char lbl[Z52_ZLUT_NAME_MAX];
-    char shrt[Z52_ZLUT_SHORT_MAX];
-    lbl[0] = (char)('0' + slot);
-    lbl[1] = ':';
-    lbl[2] = ' ';
-    lbl[3] = 'E';
-    lbl[4] = 'm';
-    lbl[5] = 'p';
-    lbl[6] = 't';
-    lbl[7] = 'y';
-    lbl[8] = '\0';
-
-    shrt[0] = 'S';
-    shrt[1] = (char)('0' + slot);
-    shrt[2] = '\0';
-
-    copy_cstr_to_vol(st->slot_names[idx], lbl, Z52_ZLUT_NAME_MAX);
-    copy_cstr_to_vol(st->slot_shorts[idx], shrt, Z52_ZLUT_SHORT_MAX);
+    char shrt[8], num[8];
+    z52_ui_strlcpy(shrt, "S", sizeof(shrt));
+    z52_ui_fmt_u32(num, sizeof(num), slot, 2u);
+    z52_ui_strlcat(shrt, num, sizeof(shrt));
+    copy_cstr_to_vol(st->slot_names[idx], "", Z52_LOG_LUT_NAME_CAP);
+    copy_cstr_to_vol(st->slot_shorts[idx], shrt, Z52_LOG_LUT_SHORT_CAP);
 }
 
 static void log_lut_init_if_needed(volatile z52_log_lut_state_t *st) {
-    if (st->magic == Z52_LOG_LUT_MAGIC && st->version == Z52_LOG_LUT_VERSION) {
-        return;
-    }
+    if (st->magic == Z52_LOG_LUT_MAGIC && st->version == Z52_LOG_LUT_VERSION) return;
 
     volatile uint8_t *raw = (volatile uint8_t *)st;
-    for (uint32_t i = 0u; i < sizeof(z52_log_lut_state_t); i++) {
-        raw[i] = 0u;
-    }
+    for (uint32_t i = 0u; i < sizeof(z52_log_lut_state_t); i++) raw[i] = 0u;
 
     st->version     = Z52_LOG_LUT_VERSION;
     st->mode        = Z52_LOG_LUT_MODE_OFF;
@@ -91,15 +56,14 @@ static void log_lut_init_if_needed(volatile z52_log_lut_state_t *st) {
     st->last_mode   = Z52_LOG_LUT_MODE_OFF;
     st->hw_va_mode  = Z52_LOG_LUT_HW_VA_NONE;
 
-    /* Slot 1: built-in Rec.709 (always available, never overwritten by SD) */
+    /* Slot 1: built-in Rec.709 (always available) */
     st->loaded_mask = 1u;
     st->slot_src[0] = Z52_LUT_SRC_BUILTIN;
     st->slot_crc[0] = z52_lut_crc32(k_z52_log_lut_slot1_rec709, Z52_ZLUT_TABLE_BYTES);
-    copy_cstr_to_vol(st->slot_names[0], "1: Rec.709", Z52_ZLUT_NAME_MAX);
-    copy_cstr_to_vol(st->slot_shorts[0], "709", Z52_ZLUT_SHORT_MAX);
+    copy_cstr_to_vol(st->slot_names[0], "Rec.709", Z52_LOG_LUT_NAME_CAP);
+    copy_cstr_to_vol(st->slot_shorts[0], "709", Z52_LOG_LUT_SHORT_CAP);
 
-    /* Slots 2..8: empty until user imports Z52/LUTS/VIDEO/LUT02..08.ZLUT or QSD2 */
-    for (uint32_t slot = Z52_LUT_VIDEO_SLOT_MIN; slot <= Z52_LUT_VIDEO_SLOT_MAX; slot++) {
+    for (uint32_t slot = Z52_LOG_LUT_USER_MIN; slot <= Z52_LOG_LUT_USER_MAX; slot++) {
         log_lut_set_empty_slot(st, slot);
     }
 
@@ -108,25 +72,29 @@ static void log_lut_init_if_needed(volatile z52_log_lut_state_t *st) {
 }
 
 static void log_lut_sync_from_persist(volatile z52_log_lut_state_t *st) {
-    if (st->persist_loaded != 0u) {
-        return;
-    }
+    if (st->persist_loaded != 0u) return;
     uint16_t raw = 0u;
-    if (z52_persist2_read_raw(&raw)) {
-        uint32_t saved = ((uint32_t)raw >> Z52_PERSIST2_LOG_LUT_SHIFT) & Z52_PERSIST2_LOG_LUT_MASK;
-        if (saved > Z52_LOG_LUT_MODE_MAX) {
-            saved = Z52_LOG_LUT_MODE_OFF;
-        }
+    uint32_t saved = Z52_LOG_LUT_MODE_OFF;
+    int found = 0;
+#ifdef FW_PERSIST_WORD4_VA
+    if (z52_persist4_read_raw(&raw)) {
+        saved = ((uint32_t)raw >> Z52_PERSIST4_LOG_LUT_SHIFT) & Z52_PERSIST4_LOG_LUT_MASK;
+        found = 1;
+    }
+#endif
+    if (!found && z52_persist2_read_raw(&raw)) {
+        saved = ((uint32_t)raw >> Z52_PERSIST2_LOG_LUT_SHIFT) & Z52_PERSIST2_LOG_LUT_MASK;
+        found = 1;
+    }
+    if (found) {
+        if (saved > Z52_LOG_LUT_MODE_MAX) saved = Z52_LOG_LUT_MODE_OFF;
         st->persist_loaded = 1u;
         st->mode           = saved;
         __asm__ volatile("dmb ishst" ::: "memory");
-        if (saved != Z52_LOG_LUT_MODE_OFF) {
-            z52_gate_arm_from_menu();
-        }
+        if (saved != Z52_LOG_LUT_MODE_OFF) z52_gate_arm_from_menu();
     }
 }
 
-/* Query active Mode-1 baseline tag (0=N-Log, 1=S-Log3, 2=Log3G10) via Layer-2 DISP VA driver */
 static uint32_t log_lut_active_log_curve(void) {
     uint32_t tag = z52_disp_va_get_baseline_tag();
     return (tag < Z52_LOG_LUT_CURVE_CNT) ? tag : 0u;
@@ -139,93 +107,61 @@ static const uint8_t *log_lut_slot1_table(uint32_t curve) {
 static void log_lut_update_active_va(volatile z52_log_lut_state_t *st) {
     uint32_t mode = st->mode;
     if (mode == Z52_LOG_LUT_MODE_REC709) {
-        const uint8_t *tbl = log_lut_slot1_table(log_lut_active_log_curve());
-        st->sd_lut_va = (uint64_t)(uintptr_t)tbl;
-    } else if (mode >= Z52_LUT_VIDEO_SLOT_MIN && mode <= Z52_LUT_VIDEO_SLOT_MAX &&
+        st->sd_lut_va = (uint64_t)(uintptr_t)log_lut_slot1_table(log_lut_active_log_curve());
+    } else if (mode >= Z52_LOG_LUT_USER_MIN && mode <= Z52_LOG_LUT_USER_MAX &&
                (st->loaded_mask & (1u << (mode - 1u))) != 0u) {
-        st->sd_lut_va = (uint64_t)(uintptr_t)z52_lut_video_slot_ptr(mode);
+        st->sd_lut_va = (uint64_t)(uintptr_t)z52_log_lut_slot_bundle(mode);
     } else {
         st->sd_lut_va = 0ULL;
     }
 }
 
-/* Scan user Slots 2..8 via shared runtime/z52_lut_io.h (QSD2 -> QSD1 -> A:\ -> B:\). */
+/* Scan managed SD:/Z52/LIB/VIDEO/S02..S16.ZVL slots */
 static void log_lut_scan_slots(volatile z52_log_lut_state_t *st) {
     uint32_t vfs_gen = z52_lut_vfs_generation();
-    uint32_t retry_busy = 0u;
-
     st->rescan_req   = 0u;
     st->last_vfs_gen = vfs_gen;
 
-    for (uint32_t slot = Z52_LUT_VIDEO_SLOT_MIN; slot <= Z52_LUT_VIDEO_SLOT_MAX; slot++) {
+    for (uint32_t slot = Z52_LOG_LUT_USER_MIN; slot <= Z52_LOG_LUT_USER_MAX; slot++) {
         uint32_t idx = slot - 1u;
         uint32_t bit = 1u << idx;
-        z52_lut_meta_t meta;
-        int32_t rc = z52_lut_load_slot(Z52_LUT_KIND_VIDEO, slot, &meta);
-
-        if (rc == Z52_LUT_OK) {
-            char lbl[Z52_ZLUT_NAME_MAX];
-            char shrt[Z52_ZLUT_SHORT_MAX];
-            z52_lut_format_slot_label(
-                slot,
-                meta.has_name ? meta.name : NULL,
-                meta.short_name,
-                lbl,
-                shrt
-            );
+        z52_zvl_header_t hdr;
+        z52_va_bundle_t *bnd = z52_log_lut_slot_bundle(slot);
+        int32_t rc = z52_zvl_load_slot(slot, &hdr, bnd);
+        if (rc == Z52_CUBE_OK) {
             st->loaded_mask   |= bit;
             st->imported_mask |= bit;
-            st->slot_crc[idx]  = meta.crc32;
-            st->slot_src[idx]  = meta.source;
-            copy_cstr_to_vol(st->slot_names[idx], lbl, Z52_ZLUT_NAME_MAX);
-            copy_cstr_to_vol(st->slot_shorts[idx], shrt, Z52_ZLUT_SHORT_MAX);
-        } else if (rc == Z52_LUT_ERR_NOT_FOUND) {
-            log_lut_set_empty_slot(st, slot);
-        } else if (rc == Z52_LUT_ERR_BUSY) {
-            retry_busy = 1u;
+            st->slot_crc[idx]  = hdr.va_crc32;
+            st->slot_src[idx]  = Z52_LUT_SRC_SD_A;
+            copy_cstr_to_vol(st->slot_names[idx], hdr.name, Z52_LOG_LUT_NAME_CAP);
+            copy_cstr_to_vol(st->slot_shorts[idx], hdr.short_name, Z52_LOG_LUT_SHORT_CAP);
         } else {
-            st->load_errors++;
-            if ((st->imported_mask & bit) == 0u) {
-                log_lut_set_empty_slot(st, slot);
-            }
+            if (rc != Z52_CUBE_ERR_OPEN) st->load_errors++;
+            log_lut_set_empty_slot(st, slot);
         }
     }
 
     st->scan_done      = 1u;
     st->sd_probe_done  = 1u;
     st->sd_slot_loaded = (st->imported_mask != 0u) ? 1u : 0u;
-    if (retry_busy) {
-        st->rescan_req = 1u;
-    }
     log_lut_update_active_va(st);
     __asm__ volatile("dmb ishst" ::: "memory");
 }
 
-/* Return host pre-fitted EXPEED 7 hardware View Assist bundle loaded from .ZLUT v3. */
-static const z52_va_bundle_t *log_lut_ensure_fitted(volatile z52_log_lut_state_t *st, uint32_t slot) {
-    if (slot < Z52_LUT_VIDEO_SLOT_MIN || slot > Z52_LUT_VIDEO_SLOT_MAX) {
-        return NULL;
-    }
-    z52_va_bundle_t *cache = z52_disp_va_slot_cache(Z52_LUT_KIND_VIDEO, slot);
-    if (!cache) {
-        return NULL;
-    }
-    uint32_t crc = st->slot_crc[slot - 1u];
-    if (cache->magic != Z52_VA_SLOT_CACHE_MAGIC || cache->crc32 != crc) {
-        return NULL;
-    }
-    return cache;
+static const z52_va_bundle_t *log_lut_get_bundle(volatile z52_log_lut_state_t *st, uint32_t slot) {
+    if (slot < Z52_LOG_LUT_USER_MIN || slot > Z52_LOG_LUT_USER_MAX) return NULL;
+    if ((st->loaded_mask & (1u << (slot - 1u))) == 0u) return NULL;
+    z52_va_bundle_t *bnd = z52_log_lut_slot_bundle(slot);
+    if (!bnd || bnd->magic != Z52_VA_SLOT_CACHE_MAGIC) return NULL;
+    return bnd;
 }
 
-/* Tear down any active hardware View Assist override cleanly via Layer-2 driver.
- * Never mutates stock Custom Setting g14; cleanly restores both Mode-1 and Mode-0. */
 static void log_lut_hw_va_teardown(volatile z52_log_lut_state_t *st) {
     if (st->hw_va_mode != Z52_LOG_LUT_HW_VA_NONE) {
         z52_disp_va_clear_m1_custom();
         z52_disp_va_clear_m0_custom(Z52_DISP_VA_M0_OWNER_VIDEO_SDR);
         st->hw_va_uploads++;
     }
-
     st->g14_auto_on = 0u;
     st->hw_va_mode  = Z52_LOG_LUT_HW_VA_NONE;
     st->hw_va_slot  = 0u;
@@ -233,39 +169,27 @@ static void log_lut_hw_va_teardown(volatile z52_log_lut_state_t *st) {
     st->osd_painted = 0u;
 }
 
-static uint32_t compute_target_hw_va(
-    volatile z52_log_lut_state_t *st,
-    uint32_t mode,
-    uint32_t fc_active) {
-    if (!z52_feature_enabled(Z52_FEAT_LOG_LUT) || mode == Z52_LOG_LUT_MODE_OFF) {
+static uint32_t compute_target_hw_va(volatile z52_log_lut_state_t *st, uint32_t mode, uint32_t fc_active, uint32_t display) {
+    if (!z52_feature_enabled(Z52_FEAT_LOG_LUT) || mode == Z52_LOG_LUT_MODE_OFF || fc_active != 0u) {
         return Z52_LOG_LUT_HW_VA_NONE;
     }
-
-    if (fc_active != 0u) {
-        return Z52_LOG_LUT_HW_VA_NONE;
-    }
-
-    int slot_usable = (mode == Z52_LOG_LUT_MODE_REC709) ||
-                      (mode >= Z52_LUT_VIDEO_SLOT_MIN && mode <= Z52_LUT_VIDEO_SLOT_MAX &&
-                       (st->loaded_mask & (1u << (mode - 1u))) != 0u);
-    if (!slot_usable) {
-        return Z52_LOG_LUT_HW_VA_NONE;
-    }
+    int usable = (mode == Z52_LOG_LUT_MODE_REC709) ||
+                 (mode >= Z52_LOG_LUT_USER_MIN && mode <= Z52_LOG_LUT_USER_MAX &&
+                  (st->loaded_mask & (1u << (mode - 1u))) != 0u);
+    if (!usable) return Z52_LOG_LUT_HW_VA_NONE;
 
     if (st->force_preview == 0u) {
         uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
-        uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
+
         uint8_t  hdr_flag   = *(volatile const uint8_t  *)(uintptr_t)FW_DISP_VA_HDR_VA;
-        if (shoot_mode != 1u || disp_state > 1u || hdr_flag != 0u) {
+        /* C1.20 uses separate menu tables in state 2. Prime the video
+         * tables before the first returning LiveView frame reads them. */
+        int staging = display == 2u && st->pending_preview != 0u;
+        if (shoot_mode != 1u || (display > 1u && !staging) || hdr_flag != 0u) {
             return Z52_LOG_LUT_HW_VA_NONE;
         }
     }
-
-    /* Video LUT owns BOTH Mode-0 (g14=OFF / SDR) and Mode-1 (g14=ON), so stock View Assist
-     * is completely bypassed while Video LUT is active and never fights or double-applies. */
-    return (mode == Z52_LOG_LUT_MODE_REC709)
-        ? Z52_LOG_LUT_HW_VA_M1_SLOT1
-        : Z52_LOG_LUT_HW_VA_M1_CUSTOM;
+    return (mode == Z52_LOG_LUT_MODE_REC709) ? Z52_LOG_LUT_HW_VA_M1_SLOT1 : Z52_LOG_LUT_HW_VA_M1_CUSTOM;
 }
 
 void z52_log_lut_tick(void) {
@@ -273,7 +197,6 @@ void z52_log_lut_tick(void) {
     log_lut_init_if_needed(st);
     log_lut_sync_from_persist(st);
 
-    /* Strictly 0% CPU LiveView: NEVER engage CPU pixel grading or OSD overlay */
     volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
     lv->log_lut_va = 0ULL;
     z52_core_ram()->osd.active_mask &= ~Z52_OSD_OWNER_LOG_LUT;
@@ -281,9 +204,8 @@ void z52_log_lut_tick(void) {
     st->tick_div  = 0u;
 
     uint32_t vfs_gen = z52_lut_vfs_generation();
-    /* OFF and built-in Rec.709 need no SD probes on first load. */
     if (st->rescan_req != 0u || vfs_gen != st->last_vfs_gen ||
-        (st->scan_done == 0u && st->mode >= Z52_LUT_VIDEO_SLOT_MIN)) {
+        (st->scan_done == 0u && st->mode >= Z52_LOG_LUT_USER_MIN)) {
         log_lut_scan_slots(st);
     }
 
@@ -308,12 +230,12 @@ void z52_log_lut_tick(void) {
 
     uint32_t fc_active = ((z52_core_ram()->osd.active_mask & Z52_OSD_OWNER_FC) != 0u ||
                           lv->fc_lut_va != 0ULL) ? 1u : 0u;
-    uint32_t target = compute_target_hw_va(st, mode, fc_active);
+    uint32_t display = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
+    uint32_t target = compute_target_hw_va(st, mode, fc_active, display);
 
     if (target == Z52_LOG_LUT_HW_VA_NONE) {
-        if (st->hw_va_mode != Z52_LOG_LUT_HW_VA_NONE) {
-            log_lut_hw_va_teardown(st);
-        }
+        if (st->hw_va_mode != Z52_LOG_LUT_HW_VA_NONE) log_lut_hw_va_teardown(st);
+        st->pending_preview = 0u;
         st->menu_paused = fc_active;
         st->osd_painted = 0u;
         uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
@@ -322,13 +244,14 @@ void z52_log_lut_tick(void) {
         return;
     }
 
-    uint32_t desired_crc = (mode >= 1u && mode <= Z52_LOG_LUT_SLOT_COUNT)
-        ? st->slot_crc[mode - 1u] : 0u;
-
-    /* Steady-state fast path: zero DRAM writes, zero fitting, zero CB churn */
-    if (target == st->hw_va_mode &&
-        mode == st->hw_va_slot &&
-        desired_crc == st->hw_va_crc &&
+    if (display <= 1u && st->pending_preview) {
+        /* The menu may have consumed the previous invalidation. Repeat once
+         * on LiveView entry, even for identically encoded input curves. */
+        st->pending_preview = 0u;
+        st->hw_va_slot = 0u;
+    }
+    uint32_t desired_crc = (mode >= 1u && mode <= Z52_LOG_LUT_SLOT_COUNT) ? st->slot_crc[mode - 1u] : 0u;
+    if (target == st->hw_va_mode && mode == st->hw_va_slot && desired_crc == st->hw_va_crc &&
         !(target == Z52_LOG_LUT_HW_VA_M1_SLOT1 && curve_changed)) {
         st->menu_paused = 0u;
         st->osd_painted = 1u;
@@ -337,20 +260,16 @@ void z52_log_lut_tick(void) {
     }
 
     if (target == Z52_LOG_LUT_HW_VA_M1_SLOT1) {
-        /* Slot 1 (Rec.709): apply active Multi-Log baseline to BOTH Mode-1 (g14=ON)
-         * and Mode-0 (g14=OFF) so Rec.709 monitoring works regardless of g14 state. */
         z52_disp_va_clear_m1_custom();
         z52_disp_va_set_m0_from_m1_baseline(Z52_DISP_VA_M0_OWNER_VIDEO_SDR);
         st->hw_va_uploads++;
     } else if (target == Z52_LOG_LUT_HW_VA_M1_CUSTOM) {
-        const z52_va_bundle_t *fit = log_lut_ensure_fitted(st, mode);
+        const z52_va_bundle_t *fit = log_lut_get_bundle(st, mode);
         if (!fit) {
             log_lut_hw_va_teardown(st);
             z52_disp_va_set_lut_hud_state(Z52_LUT_HUD_STOCK);
             return;
         }
-        /* Slots 2..8: apply fitted .ZLUT to BOTH Mode-1 (overrides stock View Assist when g14=ON)
-         * and Mode-0 (activates immediately when g14=OFF or in Video SDR). */
         z52_disp_va_set_m1_custom(fit);
         z52_disp_va_set_m0_custom(Z52_DISP_VA_M0_OWNER_VIDEO_SDR, fit);
         st->hw_va_uploads++;
@@ -365,38 +284,72 @@ void z52_log_lut_tick(void) {
     z52_disp_va_set_lut_hud_state(Z52_LUT_HUD_SHOW_LUT);
 }
 
-/* ---- Native Video Recording Menu callbacks (registered via MenuItemSpec) ---- */
+/* ---- 16-slot Scrolling Selector & Asset Manager ---- */
 
-uint32_t z52_log_lut_menu_get(void) {
+static void log_lut_select_slot(uint32_t idx) {
     volatile z52_log_lut_state_t *st = z52_log_lut_state();
     log_lut_init_if_needed(st);
-    log_lut_sync_from_persist(st);
-    uint32_t m = st->mode;
-    return (m <= Z52_LOG_LUT_MODE_MAX) ? m : Z52_LOG_LUT_MODE_OFF;
-}
-
-void z52_log_lut_menu_pick(uint32_t idx) {
-    volatile z52_log_lut_state_t *st = z52_log_lut_state();
-    log_lut_init_if_needed(st);
-    if (idx > Z52_LOG_LUT_MODE_MAX) {
-        idx = Z52_LOG_LUT_MODE_OFF;
+    if (idx > Z52_LOG_LUT_MODE_MAX) idx = Z52_LOG_LUT_MODE_OFF;
+    if (idx >= Z52_LOG_LUT_USER_MIN && (st->loaded_mask & (1u << (idx - 1u))) == 0u) {
+        return; /* Ignore empty slot */
     }
     st->persist_loaded = 1u;
     st->mode           = idx;
+    st->pending_preview = idx != Z52_LOG_LUT_MODE_OFF;
+    st->hw_va_slot = 0u;
     log_lut_update_active_va(st);
     z52_core_ram()->lv.log_lut_va = 0ULL;
     z52_core_ram()->osd.active_mask &= ~Z52_OSD_OWNER_LOG_LUT;
     __asm__ volatile("dmb ishst" ::: "memory");
 
-    if (idx != Z52_LOG_LUT_MODE_OFF) {
-        z52_gate_arm_from_menu();
-    } else {
-        log_lut_hw_va_teardown(st);
-    }
+    if (idx != Z52_LOG_LUT_MODE_OFF) z52_gate_arm_from_menu();
+    else log_lut_hw_va_teardown(st);
 
-    z52_persist2_set_field(Z52_PERSIST2_LOG_LUT_SHIFT, Z52_PERSIST2_LOG_LUT_MASK, idx);
+#ifdef FW_PERSIST_WORD4_VA
+    z52_persist4_set_field(Z52_PERSIST4_LOG_LUT_SHIFT, Z52_PERSIST4_LOG_LUT_MASK, idx);
+#else
+    z52_persist2_set_field(Z52_PERSIST2_LOG_LUT_SHIFT, Z52_PERSIST2_LOG_LUT_MASK, idx & 0xFu);
+#endif
     st->persist_saves++;
     z52_log_lut_tick();
+}
+
+static uint32_t log_lut_pager_active(void) {
+    volatile z52_log_lut_state_t *st = z52_log_lut_state();
+    log_lut_init_if_needed(st);
+    log_lut_sync_from_persist(st);
+    return (st->mode <= Z52_LOG_LUT_MODE_MAX) ? st->mode : 0u;
+}
+
+static void log_lut_pager_format(uint32_t item_idx, char *out, uint32_t cap) {
+    if (item_idx == 0u) { z52_ui_strlcpy(out, "OFF", cap); return; }
+    volatile z52_log_lut_state_t *st = z52_log_lut_state();
+    char num[8];
+    z52_ui_fmt_u32(num, sizeof(num), item_idx, 2u);
+    z52_ui_strlcpy(out, num, cap);
+    z52_ui_strlcat(out, ": ", cap);
+    if (item_idx == 1u) { z52_ui_strlcat(out, "Rec.709", cap); return; }
+    uint32_t idx = item_idx - 1u;
+    if ((st->loaded_mask & (1u << idx)) != 0u && st->slot_names[idx][0] != '\0') {
+        char tmp[Z52_LOG_LUT_NAME_CAP];
+        for (uint32_t k = 0u; k < Z52_LOG_LUT_NAME_CAP; k++) tmp[k] = st->slot_names[idx][k];
+        tmp[Z52_LOG_LUT_NAME_CAP - 1u] = '\0';
+        z52_ui_strlcat(out, tmp, cap);
+    } else {
+        out[0] = 0;
+    }
+}
+
+static const z52_ui_pager_desc_t k_log_lut_pager = {
+    .total_items = Z52_LOG_LUT_MODE_MAX + 1u,
+    .get_active  = log_lut_pager_active,
+    .on_select   = log_lut_select_slot,
+    .format_item = log_lut_pager_format,
+};
+
+uint32_t z52_log_lut_menu_get(void) {
+    uint32_t m = log_lut_pager_active();
+    return m;
 }
 
 void z52_log_lut_menu_open(void) {
@@ -404,34 +357,146 @@ void z52_log_lut_menu_open(void) {
     log_lut_init_if_needed(st);
     log_lut_sync_from_persist(st);
     log_lut_scan_slots(st);
+    z52_ui_pager_open(&k_log_lut_pager);
 }
 
-const char *z52_log_lut_menu_option_label(uint32_t idx) {
-    volatile z52_log_lut_state_t *st = z52_log_lut_state();
-    log_lut_init_if_needed(st);
-    if (idx == 0u) {
-        return "OFF";
-    }
-    if (idx >= 1u && idx <= Z52_LOG_LUT_SLOT_COUNT) {
-        return (const char *)(uintptr_t)&st->slot_names[idx - 1u][0];
-    }
-    return "OFF";
+void z52_log_lut_menu_pick(uint32_t row) {
+    z52_ui_pager_pick(&k_log_lut_pager, row);
+}
+
+const char *z52_log_lut_menu_option_label(uint32_t row) {
+    return z52_ui_pager_row_label(&k_log_lut_pager, row);
 }
 
 const char *z52_log_lut_menu_short_label(uint32_t idx) {
+    static const char k_slot_numbers[][4] = {
+        "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09",
+        "S10", "S11", "S12", "S13", "S14", "S15", "S16"
+    };
+    (void)idx;
     volatile z52_log_lut_state_t *st = z52_log_lut_state();
     log_lut_init_if_needed(st);
     log_lut_sync_from_persist(st);
-    if (st->scan_done == 0u && idx >= Z52_LUT_VIDEO_SLOT_MIN && idx <= Z52_LUT_VIDEO_SLOT_MAX) {
+    uint32_t m = st->mode;
+    if (st->scan_done == 0u && m >= Z52_LOG_LUT_USER_MIN && m <= Z52_LOG_LUT_USER_MAX) {
         log_lut_scan_slots(st);
     }
-    if (idx == 0u) {
-        return "OFF";
-    }
-    if (idx >= 1u && idx <= Z52_LOG_LUT_SLOT_COUNT) {
-        return (const char *)(uintptr_t)&st->slot_shorts[idx - 1u][0];
+    if (m == 0u) return "OFF";
+    if (m == 1u) return "709";
+    if (m >= Z52_LOG_LUT_USER_MIN && m <= Z52_LOG_LUT_USER_MAX) {
+        /* Several LUT packs share their entire six-character short name. */
+        const volatile char *label = st->slot_shorts[m - 1u];
+        for (uint32_t i = 1u; i < Z52_LOG_LUT_SLOT_COUNT; ++i) {
+            if (i == m - 1u || !(st->loaded_mask & (1u << i))) continue;
+            uint32_t j = 0;
+            while (j < Z52_LOG_LUT_SHORT_CAP && label[j] == st->slot_shorts[i][j]) {
+                if (!label[j]) return k_slot_numbers[m - 2u];
+                ++j;
+            }
+        }
+        return (const char *)(uintptr_t)label;
     }
     return "OFF";
+}
+
+/* ---- Asset Manager for "Import Video LUT" ---- */
+
+static int log_lut_mgr_get_slot_info(uint32_t slot, char *name_out, uint32_t name_cap) {
+    if (slot < Z52_LOG_LUT_USER_MIN || slot > Z52_LOG_LUT_USER_MAX) return 0;
+    volatile z52_log_lut_state_t *st = z52_log_lut_state();
+    uint32_t idx = slot - 1u;
+    if ((st->loaded_mask & (1u << idx)) == 0u) return 0;
+    if (name_out && name_cap > 0u) {
+        uint32_t k = 0u;
+        while (k + 1u < name_cap && k < Z52_LOG_LUT_NAME_CAP && st->slot_names[idx][k] != '\0') {
+            name_out[k] = st->slot_names[idx][k];
+            k++;
+        }
+        name_out[k] = '\0';
+    }
+    return 1;
+}
+
+static int32_t log_lut_mgr_import_file(const z52_fs_dir_item_t *item, char drive, uint32_t slot, uint32_t option) {
+    z52_zvl_header_t hdr;
+    z52_va_bundle_t *bnd = z52_log_lut_slot_bundle(slot);
+    int32_t rc = z52_zvl_import_cube(item, drive, slot, option, &hdr, bnd);
+    if (rc == Z52_CUBE_OK && slot >= Z52_LOG_LUT_USER_MIN && slot <= Z52_LOG_LUT_USER_MAX) {
+        volatile z52_log_lut_state_t *st = z52_log_lut_state();
+        uint32_t idx = slot - 1u;
+        uint32_t bit = 1u << idx;
+        st->loaded_mask   |= bit;
+        st->imported_mask |= bit;
+        st->slot_crc[idx]  = hdr.va_crc32;
+        st->slot_src[idx]  = Z52_LUT_SRC_SD_A;
+        st->sd_slot_loaded = 1u;
+        st->fit_count++;
+        copy_cstr_to_vol(st->slot_names[idx], hdr.name, Z52_LOG_LUT_NAME_CAP);
+        copy_cstr_to_vol(st->slot_shorts[idx], hdr.short_name, Z52_LOG_LUT_SHORT_CAP);
+        if (st->mode == slot) {
+            log_lut_update_active_va(st);
+            st->pending_preview = 1u;
+            st->hw_va_slot = 0u;
+            z52_log_lut_tick();
+        }
+        __asm__ volatile("dmb ishst" ::: "memory");
+    }
+    return rc;
+}
+
+static int32_t log_lut_mgr_delete_slot(uint32_t slot) {
+    if (slot < Z52_LOG_LUT_USER_MIN || slot > Z52_LOG_LUT_USER_MAX) return -1;
+    int32_t rc = z52_zvl_delete_slot(slot);
+    if (rc != 0) return rc;
+    volatile z52_log_lut_state_t *st = z52_log_lut_state();
+    log_lut_set_empty_slot(st, slot);
+    st->sd_slot_loaded = (st->imported_mask != 0u) ? 1u : 0u;
+    if (st->mode == slot) log_lut_select_slot(Z52_LOG_LUT_MODE_OFF);
+    return rc;
+}
+
+static const z52_import_option_t k_input_curves[] = {
+    { "Auto (filename)", Z52_INPUT_AUTO },
+    { "N-Log / BT.2020", Z52_INPUT_NLOG },
+    { "S-Log3 / S-Gamut3.Cine", Z52_INPUT_SLOG3 },
+    { "Log3G10 / RWG", Z52_INPUT_LOG3G10 },
+    { "SDR", Z52_INPUT_SDR },
+    { "Linear", Z52_INPUT_LINEAR },
+};
+
+static const z52_asset_mgr_desc_t k_log_lut_mgr = {
+    .option_title  = "LUT input curve",
+    .options       = k_input_curves,
+    .option_count  = sizeof(k_input_curves) / sizeof(k_input_curves[0]),
+    .import_dir    = "IMPORT\\VIDEO",
+    .ext_filter    = ".cube",
+    .slot_min      = Z52_LOG_LUT_USER_MIN,
+    .slot_max      = Z52_LOG_LUT_USER_MAX,
+    .get_slot_info = log_lut_mgr_get_slot_info,
+    .import_file   = log_lut_mgr_import_file,
+    .delete_slot   = log_lut_mgr_delete_slot,
+};
+
+uint32_t z52_log_lut_mgr_menu_get(void) { return 0u; }
+
+void z52_log_lut_mgr_menu_open(void) {
+    volatile z52_log_lut_state_t *st = z52_log_lut_state();
+    log_lut_init_if_needed(st);
+    log_lut_scan_slots(st);
+    z52_asset_mgr_open(&k_log_lut_mgr);
+}
+
+void z52_log_lut_mgr_menu_pick(uint32_t row) {
+    z52_asset_mgr_pick(&k_log_lut_mgr, row);
+}
+
+const char *z52_log_lut_mgr_menu_option_label(uint32_t row) {
+    return z52_asset_mgr_row_label(&k_log_lut_mgr, row);
+}
+
+const char *z52_log_lut_mgr_menu_short_label(uint32_t idx) {
+    (void)idx;
+    return z52_asset_mgr_short_label(&k_log_lut_mgr);
 }
 
 /* ---- LiveView HUD (ASSIST) -> (LUT) Icon & Visibility Hooks (Slots 43, 44, 63) ---- */
@@ -445,33 +510,17 @@ void z52_log_lut_png_asset_after(uint64_t *regs) {
     if (!out_va || (idx != (int32_t)FW_ICON_ASSIST_SOLID && idx != (int32_t)FW_ICON_ASSIST_OUTLINE)) {
         return;
     }
-    /* Bypass Nikon's decoded-PNG cache for (ASSIST)/(LUT)/(FC) so toggling badges
-     * always renders the live icon immediately. */
-    if (idx_va) {
-        *(volatile int32_t *)(uintptr_t)idx_va = -1;
-    }
+    if (idx_va) *(volatile int32_t *)(uintptr_t)idx_va = -1;
     uint32_t hud_st = z52_disp_va_get_lut_hud_state();
-    if (hud_st == Z52_LUT_HUD_STOCK) {
-        return;
-    }
+    if (hud_st == Z52_LUT_HUD_STOCK) return;
     const uint8_t *png = NULL;
     uint32_t       sz  = 0u;
     if (hud_st == Z52_LUT_HUD_SHOW_FC) {
-        if (idx == (int32_t)FW_ICON_ASSIST_SOLID) {
-            png = k_z52_png_fc_solid;
-            sz  = (uint32_t)sizeof(k_z52_png_fc_solid);
-        } else {
-            png = k_z52_png_fc_outline;
-            sz  = (uint32_t)sizeof(k_z52_png_fc_outline);
-        }
+        if (idx == (int32_t)FW_ICON_ASSIST_SOLID) { png = k_z52_png_fc_solid; sz = (uint32_t)sizeof(k_z52_png_fc_solid); }
+        else { png = k_z52_png_fc_outline; sz = (uint32_t)sizeof(k_z52_png_fc_outline); }
     } else if (hud_st == Z52_LUT_HUD_SHOW_LUT) {
-        if (idx == (int32_t)FW_ICON_ASSIST_SOLID) {
-            png = k_z52_png_lut_solid;
-            sz  = (uint32_t)sizeof(k_z52_png_lut_solid);
-        } else {
-            png = k_z52_png_lut_outline;
-            sz  = (uint32_t)sizeof(k_z52_png_lut_outline);
-        }
+        if (idx == (int32_t)FW_ICON_ASSIST_SOLID) { png = k_z52_png_lut_solid; sz = (uint32_t)sizeof(k_z52_png_lut_solid); }
+        else { png = k_z52_png_lut_outline; sz = (uint32_t)sizeof(k_z52_png_lut_outline); }
     }
     if (png && sz) {
         *(volatile uint16_t *)(uintptr_t)(out_va + 0x00u) = FW_PNG_ASSET_FLAGS_GRAY8;
@@ -481,21 +530,15 @@ void z52_log_lut_png_asset_after(uint64_t *regs) {
 }
 
 void z52_log_lut_assist_vis_set_before(uint64_t *regs) {
-    if (!regs) {
-        return;
-    }
+    if (!regs) return;
     uint32_t hud_st = z52_disp_va_get_lut_hud_state();
-    if (hud_st == Z52_LUT_HUD_STOCK) {
-        return;
-    }
+    if (hud_st == Z52_LUT_HUD_STOCK) return;
     regs[1] = 1ULL;
     if ((uint32_t)regs[0] == FW_HUD_SLOT_VIEW_ASSIST_STATE) {
         *(volatile uint8_t *)(uintptr_t)FW_HUD_STATE_ASSIST_VIS_VA = 1u;
     }
 }
 
-/* Slot 63 @ 0x40448F10 (inside 0x40448D84, right after E0/E1.visible and right before
- * 0x40448F14..50 propagates dirty=1 -> slot 0x45 dirty -> 0x4042D658 -> 0x4042EF14). */
 void z52_log_lut_slot45_commit_before(uint64_t *regs) {
     (void)regs;
     uint32_t hud_st  = z52_disp_va_get_lut_hud_state();

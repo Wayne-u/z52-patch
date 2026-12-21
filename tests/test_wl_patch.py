@@ -487,7 +487,7 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
                     "-Wall",
                     "-Wextra",
                     "-Werror",
-                    "-DZ52_RAM_LOG_LUT_SIZE=512u",
+                    "-DZ52_RAM_LOG_LUT_SIZE=1024u",
                     f"-I{td_p}",
                     f"-I{RUNTIME_DIR}",
                     f"-I{FW_DIR}",
@@ -585,14 +585,29 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
             ext_syms = dict(FW_FUNCS)
             ext_syms.update(
                 {
+                    "z52_fs_dcache_clean": 0x408D4F80,
+                    "z52_fs_dcache_inv": 0x408D4FC0,
                     "z52_fs_read_file": 0x408D5000,
+                    "z52_fs_exists": 0x408D5040,
+                    "z52_fs_stat_size": 0x408D5060,
+                    "z52_fs_mkdir_p": 0x408D5080,
+                    "z52_fs_unlink": 0x408D50C0,
+                    "z52_fs_list_dir": 0x408D50E0,
                     "z52_gate_arm_from_menu": 0x408D5100,
                     "z52_is_armed": 0x408D5200,
                     "z52_feature_enabled": 0x408D5300,
                 }
             )
             patch_bytes, hdr, syms = build_wl_patch(
-                [entry_c, RUNTIME_DIR / "z52_lut_io.c", RUNTIME_DIR / "z52_disp_va.c", LOG_LUT_DIR / "z52_log_lut.c"],
+                [
+                    entry_c,
+                    RUNTIME_DIR / "z52_lut_io.c",
+                    RUNTIME_DIR / "z52_disp_va.c",
+                    RUNTIME_DIR / "z52_ui_kit.c",
+                    RUNTIME_DIR / "z52_fs_replace.c",
+                    RUNTIME_DIR / "z52_cube_fit.c",
+                    LOG_LUT_DIR / "z52_log_lut.c",
+                ],
                 include_dirs=[RUNTIME_DIR, FW_DIR, LOG_LUT_DIR],
                 external_symbols=ext_syms,
                 loader_id=0x11223344,

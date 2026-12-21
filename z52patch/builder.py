@@ -12,6 +12,8 @@ from firmware.z52_c120.symbols import (
     CAVE_COPY_END,
     CORE_RAM_SIZE,
     DISP_VA_RAM_VA,
+    EXT_RAM_LIMIT_VA,
+    EXT_RAM_VA,
     FEATURE_RAM_LIMIT_VA,
     FW_FUNCS,
     ISP_MIPU_RAM_VA,
@@ -71,6 +73,9 @@ class RamAllocator:
         self,
         start_va: int = STATE_RAM_VA + CORE_RAM_SIZE,
         limit_va: int = FEATURE_RAM_LIMIT_VA,
+        ext_start_va: int = EXT_RAM_VA,
+        ext_limit_va: int = EXT_RAM_LIMIT_VA,
+        allow_ext: bool = False,
     ) -> None:
         require(
             limit_va <= FEATURE_RAM_LIMIT_VA,
@@ -80,29 +85,59 @@ class RamAllocator:
         self.start_va = start_va
         self.cursor = start_va
         self.limit_va = limit_va
+        self.ext_start_va = ext_start_va
+        self.ext_cursor = ext_start_va
+        self.ext_limit_va = ext_limit_va
+        self.allow_ext = allow_ext
         self.slots: dict[str, dict] = {}
 
-    def reserve(self, name: str, size: int, align: int = 64) -> int:
+    def reserve(self, name: str, size: int, align: int = 64, arena: str = "auto") -> int:
         require(name not in self.slots, f"Duplicate RAM slot: {name}")
         require(size > 0 and align > 0 and (align & (align - 1)) == 0, "Invalid RAM allocation")
         va = (self.cursor + align - 1) & ~(align - 1)
+        fits_primary = (va + size <= self.limit_va and va + size <= FEATURE_RAM_LIMIT_VA)
+        if arena == "primary" or (arena == "auto" and (fits_primary or not self.allow_ext)):
+            require(
+                fits_primary,
+                f"State RAM exhausted allocating {size}B for {name} "
+                f"(end {va + size:#x} > reserved Layer-2 base {FEATURE_RAM_LIMIT_VA:#x})",
+            )
+            self.cursor = va + size
+            self.slots[name] = {
+                "va": va,
+                "va_hex": hex(va),
+                "offset": va - STATE_RAM_VA,
+                "size": size,
+                "arena": "primary",
+            }
+            return va
         require(
-            va + size <= self.limit_va and va + size <= FEATURE_RAM_LIMIT_VA,
-            f"State RAM exhausted allocating {size}B for {name} "
-            f"(end {va + size:#x} > reserved Layer-2 base {FEATURE_RAM_LIMIT_VA:#x})",
+            self.allow_ext or arena == "ext",
+            f"Extended RAM disabled allocating {size}B for {name}",
         )
-        self.cursor = va + size
+        eva = (self.ext_cursor + align - 1) & ~(align - 1)
+        require(
+            eva + size <= self.ext_limit_va and eva + size <= EXT_RAM_LIMIT_VA,
+            f"Extended State RAM exhausted allocating {size}B for {name} "
+            f"(end {eva + size:#x} > EXT_RAM_LIMIT_VA {EXT_RAM_LIMIT_VA:#x})",
+        )
+        self.ext_cursor = eva + size
         self.slots[name] = {
-            "va": va,
-            "va_hex": hex(va),
-            "offset": va - STATE_RAM_VA,
+            "va": eva,
+            "va_hex": hex(eva),
+            "offset": eva - EXT_RAM_VA,
             "size": size,
+            "arena": "ext",
         }
-        return va
+        return eva
 
     @property
     def used_bytes(self) -> int:
         return self.cursor - self.start_va
+
+    @property
+    def ext_used_bytes(self) -> int:
+        return self.ext_cursor - self.ext_start_va
 
 
 def write_ram_slots_header(ram_slots: dict[str, dict], out_h: Path) -> Path:
@@ -184,7 +219,7 @@ class PatchBuilder:
         self.pkg = Z52Package(self.stock_raw, self.aes_48b, self.salt_8b)
         self.img = Image(self.pkg.eg_payload)
         self.cave = CaveAllocator()
-        self.ram = RamAllocator()
+        self.ram = RamAllocator(allow_ext=True)
         self.symbols: dict[str, int] = dict(FW_FUNCS)
         self.modules: list[dict] = []
         self._loader_extended = False

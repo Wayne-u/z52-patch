@@ -14,11 +14,17 @@
 /* ---- Shared RW State RAM (linear DRAM alias of cave_primary tail) ---- */
 #define Z52_STATE_RAM_VA          0x0A165F0000ULL
 #define Z52_STATE_RAM_SIZE        0x10000u
+#define Z52_EXT_RAM_VA            0x0A16580000ULL
+#define Z52_EXT_RAM_SIZE          0x20000u        /* 128 KB extended feature RAM (zeroed in early_reset) */
+#define Z52_UI_SHARED_RAM_VA      0x0A1659E000ULL /* Top 8 KB of ext RAM: Layer-2 UI kit & asset manager */
+#define Z52_UI_SHARED_RAM_SIZE    0x02000u
 
 /* ---- SNOR-persisted RAM settings words (1-byte-in-4-byte; bits 0..7 stock) ---- */
 #define FW_PERSIST_WORD_VA        0x0A03EA2374ULL /* item 0x0F0B */
-#define FW_PERSIST_WORD2_VA       0x0A03EA23C8ULL /* item 0x0F20 (8-slot LUT & N-RAW restore) */
+#define FW_PERSIST_WORD2_VA       0x0A03EA23C8ULL /* item 0x0F20 (N-RAW restore) */
 #define FW_PERSIST_WORD3_VA       0x0A03EA23F8ULL /* item 0x0F2C (Photo FX & LUT strength) */
+#define FW_PERSIST_WORD4_VA       0x0A03EA23FCULL /* item 0x0F2D (16-slot Photo/Video LUT) */
+#define FW_PERSIST_WORD5_VA       0x0A03EA2400ULL /* item 0x0F2E (16-slot Shutter sound & future) */
 
 /* ---- Native Menus & Domain-Isolated Leaf Sub-pages ---- */
 #define FW_PHOTO_PAGE_VA          0x0A028D0780ULL
@@ -213,6 +219,11 @@ extern uint32_t fw_fwver_is_update(uint32_t flag_id);
 #define FW_FWVER_COLOR_WHITE      0x3Au
 extern void     fw_row_enable(void *row, uint32_t disabled);
 extern uint32_t fw_entry_guard(void);
+extern void     fw_menu_highlight(void *window, uint32_t row, uint32_t selected);
+extern void     fw_menu_layout_rows(void *window);
+extern void     fw_menu_layout_view(void *window);
+extern void     fw_menu_scroll_cursor(void *window);
+extern void     fw_menu_scrollbar(void *window);
 extern void     fw_set_cursor(void *window, uint32_t item);
 extern uint32_t fw_menu_list_predicate(void);
 extern uint32_t fw_menu_frame_predicate(void);
@@ -228,6 +239,8 @@ extern void     fw_font_align(uint32_t language, uint32_t label, uint8_t *h, uin
 
 /* SD Card File I/O API (A:\ Slot 1, B:\ Slot 2) */
 #define FW_FS_O_RDONLY            0x000u
+/* C1.20 full-file write at 0x40C076C8, followed by write and close. */
+#define FW_FS_O_REPLACE           0x301u
 #define FW_FS_O_CREAT_WRONLY      0x101u
 #define FW_FS_ATTR_NONE           0x00u
 #define FW_FS_ATTR_ARCHIVE        0x20u
@@ -247,6 +260,7 @@ extern int32_t  fw_fs_unlink(const char *path);
 extern int32_t  fw_fs_stat(const char *path, void *stat_buf_0x240);
 extern int32_t  fw_fs_mkdir(const char *path);
 extern int32_t  fw_fs_rmdir(const char *path);
+extern int32_t  fw_fs_enum_dir(const char *dir_path, uint8_t attr_mask, int32_t (*cb)(const void *entry));
 extern int32_t  fw_fs_dir_exists(const char *path);
 extern int32_t  fw_fs_file_exists(const char *path);
 

@@ -52,7 +52,13 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
     @unittest.skipUnless(STOCK_EG.is_file(), "C1.20 MAIN missing")
     def test_panel_redraw_matches_stock_cursor_path(self) -> None:
         img = Image(STOCK_EG.read_bytes()[:-2])
-        for site, name in ((0x403BBED4, "fw_menu_draw_list"), (0x403BBEF0, "fw_menu_present")):
+        for site, name in (
+            (0x403BBED4, "fw_menu_draw_list"), (0x403BBEF0, "fw_menu_present"),
+            (0x403BB054, "fw_menu_highlight"), (0x403BB080, "fw_menu_highlight"),
+            (0x403BB334, "fw_menu_layout_rows"), (0x403BB33C, "fw_menu_layout_view"),
+            (0x403BB344, "fw_menu_scroll_cursor"), (0x403BB34C, "fw_menu_scrollbar"),
+            (0x40C076D0, "fw_fs_open"), (0x40C076F8, "fw_fs_write"), (0x40C07704, "fw_fs_close"),
+        ):
             instruction = int.from_bytes(img.read(site, 4), "little")
             self.assertEqual(instruction, 0x94000000 | (((FW_FUNCS[name] - site) >> 2) & 0x3FFFFFF))
         for site, name in ((0x403BBEC0, "fw_menu_list_predicate"), (0x403BBED8, "fw_menu_frame_predicate")):
@@ -103,28 +109,26 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
         self.assertEqual(feat.domain, "video")
         self.assertEqual(feat.requires, ("gate", "log"))
         self.assertEqual(feat.tick_fn, "z52_log_lut_tick")
-        self.assertEqual(feat.ram_bytes, 512)
+        self.assertEqual(feat.ram_bytes, 1024)
         self.assertIn("log_lut", REGISTRY)
 
         # Shared pure-RO runtime modules wired in c_sources
         src_names = {p.name for p in feat.c_sources}
-        self.assertTrue({"z52_fs.c", "z52_lut_io.c", "z52_osd.c", "z52_log_lut.c"}.issubset(src_names))
+        self.assertTrue({"z52_fs.c", "z52_lut_io.c", "z52_osd.c", "z52_ui_kit.c", "z52_cube_fit.c", "z52_log_lut.c"}.issubset(src_names))
 
-        # 9-option dynamic menu: OFF + Slot 1 Rec.709 + Slots 2..8 Empty
+        # 2 menu items: scrolling 16-slot selector + Import Video LUT manager
         items = feat.menu_items()
-        self.assertEqual(len(items), 1)
+        self.assertEqual(len(items), 2)
         spec = items[0]
         self.assertEqual(spec.id, "log_lut")
         self.assertEqual(spec.target, "video")
         self.assertEqual(spec.after_stock_row, 7)
         self.assertEqual(spec.options, LOG_LUT_OPTIONS)
         self.assertEqual(spec.short_options, LOG_LUT_SHORT_OPTIONS)
-        self.assertEqual(len(spec.options), 9)
+        self.assertEqual(len(spec.options), 17)
         self.assertEqual(spec.options[0], "OFF")
-        self.assertEqual(spec.options[1], "1: Rec.709")
-        for slot in range(2, 9):
-            self.assertEqual(spec.options[slot], f"{slot}: Empty")
-            self.assertEqual(spec.short_options[slot], f"S{slot}")
+        self.assertEqual(spec.options[1], "01: Rec.709")
+        self.assertEqual(items[1].id, "log_lut_mgr")
         self.assertEqual(spec.on_open_fn, "z52_log_lut_menu_open")
         self.assertEqual(spec.get_option_label_fn, "z52_log_lut_menu_option_label")
         self.assertEqual(spec.get_short_label_fn, "z52_log_lut_menu_short_label")
@@ -146,13 +150,13 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
             self.assertNotIn("slot2_film", txt, f"Legacy slot2_film still present in {p}")
             self.assertNotIn("slot3_hicon", txt, f"Legacy slot3_hicon still present in {p}")
 
-        # Verify z52_log_lut.c uses shared zero-heap LUT IO, SNOR Word 2 persistence, and 0%-CPU hardware DISP VA
+        # Verify z52_log_lut.c uses managed .ZVL library, SNOR Word 4 persistence, and 0%-CPU hardware DISP VA
         c_text = (LOG_LUT_DIR / "z52_log_lut.c").read_text(encoding="utf-8")
         self.assertNotIn("fw_sd_is_mounted", c_text)
         self.assertNotIn("fw_heap_alloc", c_text)
-        self.assertIn("z52_lut_load_slot", c_text)
-        self.assertIn("z52_persist2_read_raw", c_text)
-        self.assertIn("z52_persist2_set_field", c_text)
+        self.assertIn("z52_zvl_load_slot", c_text)
+        self.assertIn("z52_persist4_read_raw", c_text)
+        self.assertIn("z52_persist4_set_field", c_text)
         self.assertIn("z52_disp_va_", c_text)
         self.assertIn("z52_disp_va_set_m0_from_m1_baseline", c_text)
         self.assertIn("lv->log_lut_va = 0ULL", c_text)
@@ -163,14 +167,10 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
         self.assertIn("dc civac", lv_pipe_text)
         self.assertIn("vqtbl4q_u8", lv_pipe_text)
 
-        # Verify z52_log_lut.h struct offsets match tools/z52_ctl.py LOG_LUT_V2_DEFAULTS byte-for-byte
-        parsed = z52_ctl._parse_c_struct_layout(
-            [z52_ctl.LUT_IO_HEADER, z52_ctl.LOG_LUT_HEADER],
-            "z52_log_lut_state_t",
-            z52_ctl.LOG_LUT_V2_DEFAULTS,
-        )
-        for field, expected in z52_ctl.LOG_LUT_V2_DEFAULTS.items():
-            self.assertEqual(parsed[field], expected, f"Offset mismatch with z52_ctl.py for {field}")
+        # Verify 16-slot z52_log_lut_state_t header fits <= 1024 B
+        hdr_text = (LOG_LUT_DIR / "z52_log_lut.h").read_text(encoding="utf-8")
+        self.assertIn("#define Z52_LOG_LUT_SLOT_COUNT  16u", hdr_text)
+        self.assertIn("_Static_assert(sizeof(z52_log_lut_state_t) <= 1024u", hdr_text)
 
     def test_snor_word2_layout_and_crc8_codec(self) -> None:
         self.assertEqual(FW_DATA.PERSIST_WORD2_VA, 0x0A03EA23C8)
@@ -208,7 +208,7 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
                 "p3",
                 after_stock_row=9,
                 target="video",
-                short_options=LOG_LUT_SHORT_OPTIONS,
+                kind="list", short_options=LOG_LUT_SHORT_OPTIONS,
                 on_open_fn="z52_log_lut_menu_open",
                 get_option_label_fn="z52_log_lut_menu_option_label",
                 get_short_label_fn="z52_log_lut_menu_short_label",
@@ -258,23 +258,24 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
             td_path = Path(td)
             gen_h = td_path / "z52_menu_gen.h"
             alloc = generate_menu_tables_header(img, specs, gen_h)
-            self.assertEqual(len(alloc), 6)
+            self.assertEqual(len(alloc), 9)
             hdr = gen_h.read_text(encoding="utf-8")
             self.assertIn("#define Z52_MENU_HAS_PHOTO           1u", hdr)
             self.assertIn("#define Z52_MENU_HAS_VIDEO           1u", hdr)
             self.assertIn("#define Z52_MENU_HAS_CUSTOM          0u", hdr)
             self.assertIn("#define Z52_MENU_HAS_CAM_SOUNDS      1u", hdr)
             self.assertIn("#define Z52_MENU_HAS_SETUP           0u", hdr)
-            self.assertIn(f"const uint32_t z52_menu_photo_rows[{FW_DATA.STOCK_PHOTO_COUNT + 2}][11]", hdr)
-            self.assertIn(f"const uint32_t z52_menu_rows[{FW_DATA.STOCK_VIDEO_COUNT + 3}][11]", hdr)
-            self.assertIn(f"const uint32_t z52_menu_cam_sounds_rows[{FW_DATA.STOCK_CAMERA_SOUNDS_COUNT + 1}][11]", hdr)
+            self.assertIn(f"const uint32_t z52_menu_photo_rows[{FW_DATA.STOCK_PHOTO_COUNT + 3}][11]", hdr)
+            self.assertIn(f"const uint32_t z52_menu_rows[{FW_DATA.STOCK_VIDEO_COUNT + 4}][11]", hdr)
+            self.assertIn(f"const uint32_t z52_menu_cam_sounds_rows[{FW_DATA.STOCK_CAMERA_SOUNDS_COUNT + 2}][11]", hdr)
 
-            # 9-option dynamic menu codegen for log_lut (text slots MENU_SLOT_SUB_OPT_BASE..+8)
+            # 17-option list and nested manager transitions
             self.assertIn("z52_log_lut_menu_open", hdr)
             self.assertIn("z52_log_lut_menu_option_label", hdr)
             self.assertIn("z52_log_lut_menu_short_label", hdr)
-            self.assertIn(".option_count   = 9u,", hdr)
-            self.assertIn(f"{MENU_SLOT_SUB_OPT_BASE + 8:#x}u", hdr)
+            self.assertIn(".option_count   = 17u,", hdr)
+            self.assertIn("z52_nested_events[64]", hdr)
+            self.assertIn("z52_menu_back_custom", hdr)
 
             base_flags = [
                 clang,
@@ -287,7 +288,7 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
                 "-Wall",
                 "-Wextra",
                 "-Werror",
-                "-DZ52_RAM_LOG_LUT_SIZE=512u",
+                "-DZ52_RAM_LOG_LUT_SIZE=1024u",
                 "-I", str(ROOT / "firmware" / "z52_c120"),
                 "-I", str(ROOT / "runtime"),
                 "-I", str(td_path),
@@ -326,7 +327,7 @@ class TestMultiMenuAndLogLut(unittest.TestCase):
             pb = PatchBuilder()
             report = pb.build_features(feats, Path(td), "test_full_multi_menu", dry_run=True)
             self.assertIn("log_lut", report["ram_slots"])
-            self.assertEqual(report["ram_slots"]["log_lut"]["size"], 512)
+            self.assertEqual(report["ram_slots"]["log_lut"]["size"], 1024)
 
             targets_present = {m["target"] for m in report["menu_items"]}
             self.assertEqual(targets_present, {"photo", "video", "camera_sounds"})

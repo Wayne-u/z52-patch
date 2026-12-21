@@ -15,6 +15,8 @@ uint32_t        z52_menu_guard_custom(void);
 uint32_t        z52_menu_guard_parent(void);
 void            z52_menu_pick_custom(struct z52_nav *n);
 
+#include "z52_ui_kit.h"
+void z52_menu_back_custom(struct z52_nav *n);
 #include "z52_menu_gen.h"
 
 static const uint64_t k_sub_page_va[Z52_SUB_DOMAIN_COUNT] = {
@@ -213,6 +215,88 @@ static uint64_t z52_menu_parent_refresh(
     return ret;
 }
 
+static uint32_t leaf_count(const z52_menu_item_desc_t *desc) {
+    if (desc->kind == Z52_MENU_KIND_MANAGER) return Z52_UI_MAX_DIR_FILES;
+    if (desc->kind == Z52_MENU_KIND_LIST) return z52_ui_ram()->count;
+    return desc->option_count;
+}
+
+#if Z52_HAS_MANAGER
+static void manager_render(void *window, const z52_menu_item_desc_t *desc) {
+    z52_ui_shared_ram_t *r = z52_ui_ram();
+    uint64_t page = k_sub_page_va[desc->sub_domain];
+    const uint64_t *events = r->am_view == Z52_AM_VIEW_HOME ? desc->sub_events : z52_nested_events;
+    *(volatile uint64_t *)(uintptr_t)(page + 0x18u) = (uintptr_t)events;
+    const char *title = r->am_status[0] ? r->am_status :
+        r->am_view == Z52_AM_VIEW_IMPORT_OPTIONS ? r->am_owner->option_title :
+        r->am_view == Z52_AM_VIEW_IMPORT_FILES ? "Select file" :
+        r->am_view == Z52_AM_VIEW_IMPORT_SLOTS ? "Save to slot" :
+        r->am_view == Z52_AM_VIEW_DELETE_SLOTS ? "Delete from library" : desc->title;
+    fw_text_store(title, Z52_SLOT_SUB_TITLE, FW_TEXT_STYLE_TITLE);
+    void *tw = fw_widget_find(FW_MENU_TITLE_WIDGET, (uint8_t *)window + 0x18);
+    if (tw) {
+        fw_text_bind(tw, 0);
+        fw_text_bind(tw, Z52_SLOT_SUB_TITLE);
+    }
+    void *sub = fw_widget_find(Z52_LIST_SUBTITLE_WIDGET, (uint8_t *)window + 0x18);
+    if (sub) {
+        const char *context = r->count <= 6u ? z52_asset_mgr_context() : NULL;
+        if (context) {
+            z52_menu_set_label(context, Z52_LIST_SUBTITLE);
+            fw_text_bind(sub, 0);
+            fw_text_bind(sub, Z52_LIST_SUBTITLE);
+        }
+        fw_widget_show(sub, context != NULL);
+    }
+    /* Widgets are created once on entry. Hide the unused tail from both
+     * drawing and native navigation, including wrap-around. */
+    for (uint32_t i = 0; i < Z52_UI_MAX_DIR_FILES; ++i) {
+        fw_hide_row(window, i, i >= r->count);
+        if (i >= r->count) continue;
+        void *arrow = fw_row_value(window, desc->opt_item_base + i, FW_MENU_CHEVRON_WIDGET);
+        uint32_t branch = r->am_view == Z52_AM_VIEW_HOME ||
+                          r->am_view == Z52_AM_VIEW_IMPORT_FILES ||
+                          r->am_view == Z52_AM_VIEW_IMPORT_OPTIONS;
+        if (arrow) fw_widget_show(arrow, branch);
+        z52_menu_set_label(desc->get_option_label(i), Z52_LIST_BASE + i);
+        void *w = fw_widget_find(desc->opt_item_base + i, (uint8_t *)window + 0x18);
+        if (w) {
+            fw_text_bind(w, 0);
+            fw_text_bind(w, Z52_LIST_BASE + i);
+        }
+    }
+    *(volatile uint16_t *)(uintptr_t)(page + 0x20u) = (uint16_t)r->count;
+    fw_set_cursor(window, desc->opt_item_base + r->cursor);
+}
+
+/* Repeat the clean-list layout sequence at the end of native entry. */
+static void manager_redraw(void *window, const z52_menu_item_desc_t *desc) {
+    uint8_t *w = window;
+    uint32_t old = *(volatile uint16_t *)(w + 0x32) + *(volatile uint16_t *)(w + 0x58);
+    if (old < Z52_UI_MAX_DIR_FILES) fw_menu_highlight(window, old, 0u);
+    manager_render(window, desc);
+    fw_menu_highlight(window, z52_ui_ram()->cursor, 1u);
+    fw_menu_layout_rows(window);
+    fw_menu_layout_view(window);
+    fw_menu_scroll_cursor(window);
+    fw_menu_scrollbar(window);
+    fw_menu_draw_list((uint8_t *)window + 0x18, fw_menu_list_predicate);
+    fw_menu_present(fw_menu_frame_predicate, 3u, 7u);
+}
+
+void z52_menu_back_custom(struct z52_nav *n) {
+    if (!n || !n->window) return;
+    uint8_t *w = n->window;
+    uint32_t idx = z52_menu_state()->active_custom_idx;
+    if (idx >= Z52_MENU_ITEM_COUNT) return;
+    const z52_menu_item_desc_t *desc = &k_z52_menu_items[idx];
+    if (desc->kind != Z52_MENU_KIND_MANAGER ||
+        find_active_custom_item_in_domain(desc->sub_domain) != (int)idx) return;
+    z52_asset_mgr_back(*(volatile uint16_t *)(w + 0x32) + *(volatile uint16_t *)(w + 0x58));
+    manager_redraw(w, desc);
+}
+#endif
+
 static uint64_t z52_menu_sub_entry_domain(
     void *window, uint32_t sub_domain, uint64_t (*stock_entry)(void *)) {
     int idx = find_active_custom_item_in_domain(sub_domain);
@@ -228,6 +312,12 @@ static uint64_t z52_menu_sub_entry_domain(
         fw_text_bind(title, Z52_SLOT_SUB_TITLE);
         fw_widget_show(title, 1u);
     }
+#if Z52_HAS_MANAGER
+    if (desc->kind == Z52_MENU_KIND_MANAGER) {
+        manager_render(window, desc);
+        return 0ULL;
+    }
+#endif
     if (desc->kind == Z52_MENU_KIND_PANEL) {
         if (fw_entry_guard() != 1u) {
             uint64_t w = (uint64_t)(uintptr_t)window;
@@ -237,7 +327,7 @@ static uint64_t z52_menu_sub_entry_domain(
         }
         return 0ULL;
     }
-    uint32_t active_id = desc->opt_item_base + clamped_value(desc);
+    uint32_t active_id = desc->opt_item_base + (desc->kind == Z52_MENU_KIND_LIST ? z52_ui_ram()->cursor : clamped_value(desc));
     if (fw_entry_guard() != 1u) {
         uint64_t w = (uint64_t)(uintptr_t)window;
         *(volatile uint16_t *)(uintptr_t)(w + 0x32u) = 0u;
@@ -275,20 +365,26 @@ static void z52_menu_open_custom(uint32_t item_idx) {
         desc->on_open();
     }
 
+    const void *elements = z52_menu_sub_elements;
+#if Z52_HAS_MANAGER
+    if (desc->kind == Z52_MENU_KIND_MANAGER) elements = z52_manager_elements;
+#endif
     set_sub_descriptor_for(
         desc->sub_domain,
-        (uint64_t)(uintptr_t)z52_menu_sub_elements,
+        (uint64_t)(uintptr_t)elements,
         (uint64_t)(uintptr_t)desc->sub_items,
         (uint64_t)(uintptr_t)desc->sub_events,
-        (uint16_t)desc->option_count,
+        (uint16_t)leaf_count(desc),
         1u
     );
-    for (uint32_t i = 0u; i < desc->option_count; i++) {
+    if (desc->kind == Z52_MENU_KIND_MANAGER) return;
+    uint32_t base = desc->kind == Z52_MENU_KIND_LIST ? Z52_LIST_BASE : Z52_SLOT_SUB_OPT_BASE;
+    for (uint32_t i = 0u; i < leaf_count(desc); i++) {
         const char *lbl = desc->get_option_label ? desc->get_option_label(i) : NULL;
         if (!lbl || lbl[0] == '\0') {
             lbl = desc->options[i];
         }
-        z52_menu_set_label(lbl, Z52_SLOT_SUB_OPT_BASE + i);
+        z52_menu_set_label(lbl, base + i);
     }
 }
 
@@ -323,12 +419,13 @@ void z52_menu_pick_custom(struct z52_nav *n) {
         return;
     }
     const z52_menu_item_desc_t *desc = &k_z52_menu_items[(uint32_t)idx];
-    if (*(volatile const uint16_t *)(uintptr_t)(page_va + 0x20ULL) != (uint16_t)desc->option_count) {
+    uint32_t visible = desc->kind == Z52_MENU_KIND_MANAGER ? z52_ui_ram()->count : leaf_count(desc);
+    if (*(volatile const uint16_t *)(uintptr_t)(page_va + 0x20ULL) != visible) {
         return;
     }
     uint32_t row = (uint32_t)*(volatile const uint16_t *)(uintptr_t)(w + 0x32u) +
                    (uint32_t)*(volatile const uint16_t *)(uintptr_t)(w + 0x58u);
-    if (row >= desc->option_count) {
+    if (row >= visible || row >= leaf_count(desc)) {
         return;
     }
     if (desc->sub_items[row][6] != desc->opt_item_base + row) {
@@ -343,6 +440,11 @@ void z52_menu_pick_custom(struct z52_nav *n) {
     if (desc->on_pick) {
         desc->on_pick(row);
     }
+#if Z52_HAS_MANAGER
+    if (desc->kind == Z52_MENU_KIND_MANAGER) {
+        manager_redraw(n->window, desc);
+    }
+#endif
     if (desc->kind == Z52_MENU_KIND_PANEL) {
         for (uint32_t i = 0u; i < desc->option_count; i++) {
             const char *lbl = desc->get_option_label ? desc->get_option_label(i) : NULL;

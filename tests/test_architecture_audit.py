@@ -526,7 +526,7 @@ class TestModuleIsolationAndPresets(unittest.TestCase):
     def test_ram_allocator_bounds_for_all_presets(self) -> None:
         for pname, feats in PRESETS.items():
             resolved = resolve_features(list(feats))
-            ram = RamAllocator()
+            ram = RamAllocator(allow_ext=True)
             for feat in resolved:
                 if feat.ram_bytes > 0:
                     ram.reserve(feat.name, feat.ram_bytes, align=feat.ram_align)

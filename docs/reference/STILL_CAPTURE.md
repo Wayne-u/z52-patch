@@ -190,4 +190,4 @@ HSFC+ Normal 下 HE NEF 内嵌全尺寸预览（`Y+0x38` 零拷贝放入 SubIFD�
 2. **文件 ID 终态**：已取得 ID 数 = 完成 + 已撤销 + 明确失败 + 仍在途。
 3. **`E` 所有权**：已转交 `E` 数 = 已归还 + 仍持有。`PID 0x3F/0x3E/0x29/0x35` 水位应回到空闲基线。
 
-相关故障见 [PITFALLS P-STILL](../PITFALLS.md#静照与-raw-预拍)。
+相关故障见 [P-STILL-01](../PITFALLS.md#p-still-01-raw-预拍拍后卡死且无文件)。

@@ -593,7 +593,13 @@ def emulate_slices(img: Image, patch_manifest: Path | None = None) -> None:
         _, code, _ = unpack_wl_patch(raw)
         cpu.mem_write(hdr.load_va, code)
         cpu.mem_map(STATE_RAM_VA, 0x10000)
-        state = doc["ram_slots"]["raw_precapture"]["va"]
+        slot = doc["ram_slots"]["raw_precapture"]
+        state = slot["va"]
+        if slot.get("arena") == "ext":
+            # Full presets can place the RAW ring outside the core RAM page.
+            first = state & ~4095
+            end = (state + slot["size"] + 4095) & ~4095
+            cpu.mem_map(first, end - first, uc.UC_PROT_READ | uc.UC_PROT_WRITE)
         # The HUD revision added qual_menu_win before frames without changing
         # Z5RP v2. Distinguish the two layouts by the registered flag hook.
         active = state + 156

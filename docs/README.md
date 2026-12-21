@@ -16,7 +16,7 @@
 | --- | --- |
 | [包格式与地址](reference/FIRMWARE_FORMAT.md) | 原厂包与 5 个成员、代码洞与冷启动拷贝、MMU 与 WB/NC 别名、调试地址、`WL52` 头、QEMU 合成 SNOR 与硬件差异 |
 | [原生菜单与 HUD](reference/UI_MENU.md) | 菜单声明与事件表、页号、动态文本槽、版本页、N-RAW 行表、视口与字库、LiveView HUD 与 PNG 图标 |
-| [ISP 与色彩](reference/ISP_COLOR.md) | `.ZLUT` 格式、`MIPU_LV` 照片预览、Multi-Log 曲线与 ΔE00 校准、DISP Mode-0/1、伪色与 JPEG 插值 |
+| [ISP 与色彩](reference/ISP_COLOR.md) | `.ZPL`/`.ZVL` 机内拟合、`MIPU_LV`/2A 照片调色、Multi-Log 曲线与 ΔE00 校准、DISP Mode-0/1、伪色与柔光/颗粒 |
 | [传感器与视频](reference/SENSOR_VIDEO.md) | 菜单到传感器的切换阶段、预览与 NEV、MP4 代理、Area 与几何表、帧率码率与内存池、Z6 III 移植边界 |
 | [静照与 RAW 预拍](reference/STILL_CAPTURE.md) | 交互与文件结果、IMB 内存池与带宽、前后端交接、文件预约、HE 长度、写入与回收、实现要点 |
 

@@ -34,15 +34,15 @@ The `full` preset includes all ten modules below. See [feature status](docs/FEAT
 | Area | Feature | How it works |
 | --- | --- | --- |
 | Deployment | **Resident Loader v2 and SD patch** | Flash the Loader once, then load `SD:/Z52/WL.PATCH` with a matching `loader_id`. The camera retains stock behavior if the card or patch is missing, validation fails or `WL.SKIP` is present. |
-| Core | **Startup and persistence (`gate`)** | Controls startup, clears state on warm wake, saves settings across power cycles using multi-word SNOR persistence (Words 1–3, including photo mist/grain and photo LUT strength), reports status on the firmware version page (`0x2ED`) and caches Live View frames. |
+| Core | **Startup and persistence (`gate`)** | Controls startup, clears state on warm wake (64 KiB primary state RAM + 128 KiB extended feature RAM), saves settings across power cycles using multi-word SNOR persistence (Words 1–5), reports status on the firmware version page (`0x2ED`) and caches Live View frames. |
 | Recording | **Multi-Log (`log`)** | Adds **S-Log3** and **Log3G10** alongside N-Log. Calibration used a 40-patch color chart and ΔE00. |
-| Monitoring | **Eight video LUT slots (`log_lut`)** | Built-in Rec.709 plus SD slots `2–8` (`.ZLUT v3`). DISP uses Mode-1 for Log and Mode-0 for SDR with no in-camera fitting. |
+| Monitoring | **16 video LUT slots (`log_lut`)** | Built-in `01: Rec.709` plus slots `02–16` imported directly on-camera from `SD:/IMPORT/VIDEO/*.cube` (OKLab-fitted `.ZVL` stored in `Z52/LIB/VIDEO/`). Scrolling selector and 2-tap delete; DISP uses Mode-1 for Log and Mode-0 for SDR. |
 | Video | **N-RAW OpenGate (`nraw_opengate`)** | Enables FX `6K` and `4K` in `3:2` OpenGate and `16:9` at `24p`, `25p` or `30p`. Includes four bitrate settings (`Normal`, `Basic`, `Low`, `Fine`), compatible settings storage and MP4 proxy sample aspect ratio (SAR) correction to `27:32`. |
-| Photo color | **Eight photo 3D LUT slots (`photo_lut`)** | Built-in `Cine Teal`, `Kodak Warm` and `B&W High` in slots `1–3`; SD slots `1–8` use `17³` `.ZPLUT v4` files and can override the built-ins. Hardware `MIPU_LV` preview and still `MIPU 2A` grading (zero on-camera fitting) support `25%`/`50%`/`75%`/`100%` strength, automatic `Neutral`/`Flat` base handling and the HUD `[PC] LUT` icon. |
+| Photo color | **16 photo 3D LUT slots (`photo_lut`)** | Slots `01–16` imported directly on-camera from `SD:/IMPORT/PHOTO/*.cube` (OKLab-fitted 4-strength MIPU 2A `.ZPL` stored in `Z52/LIB/PHOTO/`). Scrolling selector and 2-tap delete; hardware `MIPU_LV` preview and still `MIPU 2A` grading support `25%`/`50%`/`75%`/`100%` strength, native Neutral (`0x03C2`) Stage-0 base injection with Stage-2 isolation and the HUD `[PC] LUT` icon. |
 | Photo effects | **Mist and film grain (`photo_fx`)** | White/Black Mist (`1/4`, `1/2`, `1`) and Film Grain (Fuji 400 / HP5, `Low`/`Med`/`High`). Retained-frame Live View preview on slots 53/17, a 16-pixel NEON kernel and single-shot JPEG pre-encode. OSD badges `(MIST)`/`(GRN)`/`(M+G)` sit below Assist. HSFC+ C15/C30 automatically bypass preview, badge and JPEG, then resume in other release modes. |
 | Bursts | **RAW pre-release capture (`raw_precapture`)** | Captures HE `RAW+NORMAL` or `RAW` without recompression in `C15` and `C30`. Uses the camera's image quality, release mode and `d3` timing controls. |
 | Exposure | **Live View false color (`false_color`)** | Renders `ARRI IRE` or `SmallHD IRE` at 60 fps and pauses the video monitoring LUT while active. |
-| Audio | **Electronic shutter sounds (`shutter_sound`)** | Three 48 kHz, 16-bit stereo presets include `Leica M`, `Mech DSLR` and `Film Click`. Silent mode disables the control. |
+| Audio | **16 electronic shutter sound slots (`shutter_sound`)** | 48 kHz, 16-bit stereo: built-in presets `01–03` (`Leica M`, `Mech DSLR`, `Film Click`) plus slots `04–16` imported on-camera from `SD:/IMPORT/SOUND/*.wav` (converted to `.ZSM` in `Z52/LIB/SOUND/`). Disabled in silent mode. |
 | Interface | **Chinese UI and Live View HUD (`ui_zh` / HUD)** | Static builds support Simplified Chinese and English ASCII font fixes through `ui_zh`. The HUD shows `6K`/`4K` OpenGate icons, `S·LOG3`/`LOG3G10` names, `(FC)`/`(LUT)` badges and the `[PC] LUT` Picture Control icon. |
 
 > [!NOTE]
@@ -102,12 +102,18 @@ python3 patch.py --build-patch --preset full \
 ### SD card layout
 
 ```text
+IMPORT/                     User source files (read-only on camera; never modified or deleted)
+├── PHOTO/*.cube            Source 3D LUTs for photo import (17³ / 33³ / 65³ .cube)
+├── VIDEO/*.cube            Source 3D LUTs for video monitoring import (17³ / 33³ / 65³ .cube)
+└── SOUND/*.wav             Source shutter sounds (8/16/24-bit mono/stereo .wav)
+
 Z52/
 ├── WL.PATCH                Dynamic patch matching the installed Loader v2 loader_id
 ├── WL.SKIP                 Optional. Bypass the patch while keeping the Loader installed
-└── LUTS/
-    ├── PHOTO/LUT01.ZPLUT   Photo slots 1–8 (.ZPLUT v4; override built-ins 1–3 or fill 4–8)
-    └── VIDEO/LUT02.ZLUT    Video monitoring slots 2–8 (.ZLUT v3)
+└── LIB/                    Converted library files managed by the camera's Import/Delete menus
+    ├── PHOTO/S01..S16.ZPL  Photo 3D LUTs (3,264 B; 4-strength MIPU 2A hardware grades)
+    ├── VIDEO/S02..S16.ZVL  Video monitoring LUTs (512 B; LCD+EVF DISP hardware parameters)
+    └── SOUND/S04..S16.ZSM  Shutter sounds (7,776 B; 48 kHz 16-bit stereo PCM)
 ```
 
 ### Disable or roll back a patch
@@ -123,42 +129,35 @@ Z52/
 
 | Menu path | Options and behavior |
 | --- | --- |
-| Photo shooting → `Photo LUT` | `OFF` or slots `1–8`. Slots `1–3` include `Cine Teal`, `Kodak Warm` and `B&W High`; external `.ZPLUT v4` files can override them. Slots `4–8` use SD card files. |
+| Photo shooting → `Photo LUT` | Scrolling selector for `OFF` or imported slots `01–16` (saved in SNOR Word 4). |
+| Photo shooting → `Import Photo LUT` | Browse `SD:/IMPORT/PHOTO/*.cube` to import into slots `01–16`, or 2-tap confirm delete an imported slot (source untouched). |
 | Photo shooting → `LUT strength` | `25%`, `50%`, `75%`, `100%` (saved in SNOR Word 3). |
 | Photo shooting → `Mist filter` | Two-row panel: `Type` cycles `OFF`/`White`/`Black`; `Strength` cycles `1/4`, `1/2`, `1`. Preview and JPEG share the strength values; C15/C30 hides the preview and badge. |
 | Photo shooting → `Film grain` | Two-row panel: `Style` cycles `OFF`/`Fuji 400`/`HP5`; `Strength` cycles `Low`/`Med`/`High`. Dynamic grain preview changes seed per frame; C15/C30 hides the preview and badge. |
 | Photo shooting → Image quality, release mode `C15`/`C30` and `d3` | Use the existing menus. Select `RAW+NORMAL`, `RAW` or `NORMAL` in C15/C30 and set the pre-release duration with d3. |
 | Video recording → `Log settings` | `N-Log`, `S-Log3`, `Log3G10` |
-| Video recording → `Video Log LUT` | `OFF`, built-in `Rec.709` in slot `1` or SD slots `2–8`. Works in Log and SDR. False color pauses the LUT. |
+| Video recording → `Video Log LUT` | Scrolling selector for `OFF`, built-in `01: Rec.709` or imported slots `02–16` (SNOR Word 4). Works in Log and SDR. False color pauses the LUT. |
+| Video recording → `Import Video LUT` | Browse `SD:/IMPORT/VIDEO/*.cube` to import into slots `02–16`, or 2-tap confirm delete an imported slot. |
 | Video recording → `False color` | `OFF`, `ARRI IRE`, `SmallHD IRE` |
 | Video file type → `N-RAW` → Frame size/frame rate | FX `6K`/`4K`, `3:2` or `16:9`, at `30p`/`25p`/`24p` |
 | Video recording → `Video quality (N-RAW)` | `Normal`, `Basic`, `Low`, `Fine`. See [estimated write rates](docs/reference/SENSOR_VIDEO.md#n-raw-四档写入量估算). |
-| Setup → Camera sounds → `Shutter sound` | `Stock`, `Leica M`, `Mech DSLR`, `Film Click`. Unavailable in silent mode. |
+| Setup → Camera sounds → `Shutter sound` | Scrolling selector for `OFF`, built-in `01–03` (`Leica M`, `Mech DSLR`, `Film Click`) or imported slots `04–16` (SNOR Word 5). Unavailable in silent mode. |
+| Setup → Camera sounds → `Import shutter WAV` | Browse `SD:/IMPORT/SOUND/*.wav` to import into slots `04–16`, or 2-tap confirm delete an imported slot. |
 | Setup → Firmware version | The fourth line from the bottom shows `WL` with status such as `Loader v2 + Patch OK (<T>T/<H>H)`, or `CF` for static builds. |
 
 ---
 
-## Prepare LUTs and shutter sounds
+## Import LUTs and shutter sounds
 
-Photo slots `1–8` use `17³` `.ZPLUT v4` files (3,264 bytes) with four host-fitted MIPU 2A hardware grades from the original `.cube`. Video slots `2–8` use `17³` `.ZLUT v3` files (15,251 bytes) with a 448-byte DISP hardware parameter block. The camera performs no fitting. Pass the SD card root or a staging directory to `-o`. The tool creates the subdirectories.
+Photo LUTs, video monitoring LUTs and custom shutter sounds are **imported directly on-camera from the SD card** without host-side pre-conversion:
 
-```bash
-# Photo 3D LUT (slots 1–8)
-python3 tools/cube2zlut.py film.cube --kind photo --slot 4 \
-  --title "Portra 400" --short-name Prt400 -o build/sd_card
+1. Copy standard `.cube` (`17³`/`33³`/`65³`) or `.wav` (8/16/24-bit, mono/stereo) files to `IMPORT/PHOTO/`, `IMPORT/VIDEO/` or `IMPORT/SOUND/` on the SD card.
+2. Open `Import Photo LUT`, `Import Video LUT` or `Import shutter WAV` in the camera menu. Scroll with Up and Down. Right or OK opens the highlighted item. Left restores the previous list and cursor. The browser lists up to 64 matching files.
+3. For video, choose the LUT input curve after selecting a file. Auto uses filename hints. N-Log, S-Log3, Log3G10, SDR and Linear override the hint without changing recording settings.
+4. Choose `+ New` for the first free slot or select an existing slot and confirm replacement with OK. Left cancels confirmation. The camera saves the converted file under `Z52/LIB/`.
+5. Photo LUTs automatically inject the native Neutral (`0x03C2`) Stage-0 recipe and isolate active Picture Controls and Cloud Recipes. Deleting a slot uses a 2-tap confirmation and removes only the library file under `Z52/LIB/`, **leaving `IMPORT/` source files untouched**.
 
-# Video monitoring LUT (slots 2–8)
-python3 tools/cube2zlut.py cine.cube --kind video --slot 2 --input-log slog3 \
-  --title "Film Look" --short-name FILM -o build/sd_card
-
-# Inspect the LUT header, CRC and embedded parameters (photo or video)
-python3 tools/cube2zlut.py --inspect build/sd_card/Z52/LUTS/PHOTO/LUT01.ZPLUT
-
-# Convert a shutter sound to a 48 kHz, 16-bit stereo C header
-python3 tools/prepare_wav.py input.wav --out-header custom_shutter.h
-```
-
-The LUT reader falls back to `.ZLT`, `~1.ZLU` and `.ZLU` short names. To regenerate built-in assets, use `python3 tools/prepare_wav.py --gen-builtin` and `python3 tools/cube2zlut.py --gen-builtin`. **These commands overwrite embedded source tables.** Write test LUTs to a separate temporary directory.
+Use [nx-jpeg](tools/nx-jpeg/README.md) for batch full-resolution 16-bit TIFF export from legacy NEF files. `tools/prepare_wav.py --gen-builtin` is only needed when regenerating the three built-in shutter sound C tables.
 
 ---
 
@@ -186,9 +185,9 @@ Z52_CUSTOM_FIRMWARE/
 │   └── crypto.py / package.py / verify.py   Unpacking, repacking and independent verification
 ├── runtime/                        Layer 2. Read-only camera services without libc or libm
 │   ├── z52_gate.c / z52_loader.c   Startup gate, warm wake reset, periodic scheduling and Loader v2
-│   ├── z52_ram.h / z52_mem.h       64 KiB state layout, DMA write-back aliases and cache maintenance
-│   ├── z52_menu_kit.c / z52_fwver.c   Native menus across domains and firmware version page (0x2ED)
-│   ├── z52_persist.c / z52_fs.c / z52_lut_io.c   Multi-word SNOR persistence (Words 1–3) and SD/LUT reads
+│   ├── z52_ram.h / z52_mem.h       64 KiB primary + 128 KiB extended RAM, DMA WB aliases and cache maintenance
+│   ├── z52_menu_kit.c / z52_ui_kit.c / z52_fwver.c   Native menus, scrolling selector/asset manager and version page (0x2ED)
+│   ├── z52_persist.c / z52_fs.c / z52_cube_fit.c / z52_wav_io.c   SNOR Words 1–5 persistence, dir enum/unlink and on-camera .cube/.wav conversion
 │   └── z52_disp_va.c / z52_isp_mipu.c / z52_lv_pipe.c / z52_still.c   Display, Live View and still capture drivers
 ├── features/                       Layer 3. Ten modules without raw addresses or cross-feature includes
 │   ├── __init__.py                 ALL_FEATURES, PRESETS, conflict and dependency resolution

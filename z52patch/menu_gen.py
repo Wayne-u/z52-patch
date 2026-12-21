@@ -30,16 +30,19 @@ if TYPE_CHECKING:
     from .builder import BuildContext, PatchBuilder
 
 # Nikon EXPEED 7 dynamic text slot pool (0..299 total; stock uses 0..24;
-# 268..269 reserved for z52_fwver.c; 230..267 reserved for patch menu UI)
-MENU_SLOT_SUB_TITLE = 230
-MENU_SLOT_SUB_OPT_BASE = 231   # 231..239: shared across leaf sub-pages (max 9 options)
+# 268..269 reserved for z52_fwver.c; 105..267 reserved for patch menu UI)
+MENU_SLOT_SUB_TITLE = 170
+MENU_SLOT_SUB_OPT_BASE = 171   # 171..179: shared across leaf sub-pages (max 9 options)
 MENU_MAX_OPTIONS = 9
-MENU_SLOT_ITEM_BASE = 240      # 240..267: dynamically allocated by TextSlotAllocator (28 slots)
+MENU_SLOT_ITEM_BASE = 180      # 180..267: dynamically allocated by TextSlotAllocator (88 slots = 44 items)
 MENU_SLOT_MAX = 267
 MENU_ITEM_ID_BASE = 12181      # 0x2F95+, guaranteed unused on Z5 II C1.20
 
-MENU_VALID_KINDS = ("choice", "toggle", "panel")
+MENU_LIST_CAPACITY = 64
+MENU_VALID_KINDS = ("choice", "toggle", "panel", "list", "manager")
 MENU_KIND_CODES = {
+    "list": "Z52_MENU_KIND_LIST",
+    "manager": "Z52_MENU_KIND_MANAGER",
     "choice": "Z52_MENU_KIND_CHOICE",
     "toggle": "Z52_MENU_KIND_TOGGLE",
     "panel":  "Z52_MENU_KIND_PANEL",
@@ -136,10 +139,13 @@ class MenuItemSpec:
         require(bool(self.title), f"MenuItemSpec '{self.id}' title must not be empty")
         require(self.kind in MENU_VALID_KINDS, f"MenuItemSpec '{self.id}' invalid kind: {self.kind!r}")
         require(self.target in MENU_VALID_TARGETS, f"MenuItemSpec '{self.id}' invalid target: {self.target!r}")
+        limit = 17 if self.kind == "list" else MENU_MAX_OPTIONS
         require(
-            1 <= len(self.options) <= MENU_MAX_OPTIONS,
-            f"MenuItemSpec '{self.id}' must have 1..{MENU_MAX_OPTIONS} options",
+            1 <= len(self.options) <= limit,
+            f"MenuItemSpec '{self.id}' must have 1..{limit} options",
         )
+        if self.kind in ("list", "manager"):
+            require(bool(self.on_open_fn and self.get_option_label_fn), "Dynamic lists need open and label callbacks")
         if self.short_options:
             require(
                 len(self.short_options) == len(self.options),
@@ -208,6 +214,7 @@ def allocate_menu_items(
         label_slot = alloc_pool.reserve(f"menu:{spec.id}", 2)
         value_slot = label_slot + 1
 
+        capacity = MENU_LIST_CAPACITY if spec.kind == "manager" else len(spec.options)
         reuse_pool = meta.get("reuse_hidden_items", ())
         r_idx = hidden_cursor[spec.target]
         reused_stock_row: int | None = None
@@ -215,17 +222,18 @@ def allocate_menu_items(
             reused_stock_row, parent_id = reuse_pool[r_idx]
             hidden_cursor[spec.target] = r_idx + 1
             opt_base = next_item_id
-            next_item_id = opt_base + len(spec.options)
+            next_item_id = opt_base + capacity
         else:
             parent_id = next_item_id
             opt_base = parent_id + 1
-            next_item_id = opt_base + len(spec.options)
+            next_item_id = opt_base + capacity
         sub_domain = meta["sub_domain"]
         short_opts = list(spec.short_options) if spec.short_options else list(spec.options)
 
         allocated.append(
             {
                 "index": idx,
+                "capacity": capacity,
                 "id": spec.id,
                 "title": spec.title,
                 "kind": spec.kind,
@@ -366,7 +374,15 @@ def generate_menu_tables_header(
             out.append(f"    {{{e:#x}ull, {h_expr}, {g_expr}, {f_val:#x}ull}},")
         return out
 
+    leaf_slots = TextSlotAllocator(MENU_SLOT_SUB_TITLE - MENU_LIST_CAPACITY - 1, MENU_SLOT_SUB_TITLE - 1)
+    subtitle = leaf_slots.reserve("menu:subtitle", 1)
+    list_base = leaf_slots.reserve("menu:scroll", MENU_LIST_CAPACITY)
+    managers = any(item["kind"] == "manager" for item in allocated)
     lines: list[str] = [
+        f"#define Z52_HAS_MANAGER {int(managers)}",
+        f"#define Z52_LIST_BASE {list_base}u",
+        f"#define Z52_LIST_SUBTITLE {subtitle}u",
+        "#define Z52_LIST_SUBTITLE_WIDGET 0x7fcu",
         "/* Auto-generated at build time from stock eg2270_0120i0.bi. Do not edit or commit. */",
         "#ifndef Z52_MENU_GEN_H",
         "#define Z52_MENU_GEN_H",
@@ -374,7 +390,7 @@ def generate_menu_tables_header(
         f"#define Z52_MENU_ITEM_COUNT      {len(allocated)}u",
         f"#define Z52_SLOT_SUB_TITLE       {MENU_SLOT_SUB_TITLE}u",
         f"#define Z52_SLOT_SUB_OPT_BASE    {MENU_SLOT_SUB_OPT_BASE}u",
-        f"#define Z52_MENU_SLOT_FONT_FIRST {MENU_SLOT_SUB_OPT_BASE}u",
+        f"#define Z52_MENU_SLOT_FONT_FIRST {subtitle}u",
         f"#define Z52_MENU_SLOT_FONT_LAST  {MENU_SLOT_MAX}u",
     ]
     for target in MENU_VALID_TARGETS:
@@ -524,6 +540,15 @@ def generate_menu_tables_header(
         *emit_c_event_table("z52_menu_panel_trans", panel_sub_tr, {canonical_ok_fn: "z52_menu_pick_custom"}),
     ])
 
+    if managers:
+        left = next(h for e, h, g, f in panel_sub_tr if e == 0x2B1 and f == 0x6E3)
+        nested = [(e, h, g, 0x6E2 if h == left else f) for e, h, g, f in panel_sub_tr]
+        lines.extend(emit_c_event_table("z52_nested_trans", nested, {
+            canonical_ok_fn: "z52_menu_pick_custom", left: "z52_menu_back_custom"}))
+        lines.append(f"static const uint64_t z52_nested_events[{MENU_LIST_CAPACITY}] = {{")
+        lines.extend(["    Z52_FN(z52_nested_trans),"] * MENU_LIST_CAPACITY)
+        lines.append("};")
+
     lines.extend([
         "",
         "/* Shared clean leaf sub-page visual elements (title bound to Z52_SLOT_SUB_TITLE) */",
@@ -534,27 +559,44 @@ def generate_menu_tables_header(
         lines.append(f"    {fmt_c_row(patched)},")
     lines.append("};")
 
+    if managers:
+        # Reuse the native title element in the spare line above short lists.
+        # It is outside the row table, so it can never receive the cursor.
+        title = list(next(e for e in elements if e[1] == 1))
+        title[0], title[1], title[14] = subtitle, 2, 0x7FC
+        for off in (6, 8):
+            title[off] += 58 << 16
+            title[off + 1] = ((title[off + 1] + (58 << 16)) & 0xFFFF0000) | 704
+        lines.append("static const uint32_t z52_manager_elements[5][17] = {")
+        for e in elements[:-1]:
+            patched = (MENU_SLOT_SUB_TITLE, 2, *e[2:]) if e[1] == 1 else e
+            lines.append(f"    {fmt_c_row(patched)},")
+        lines.extend([f"    {fmt_c_row(title)},", "    {0},", "};"])
+
     # Per-item option rows, event tables, and full + short string arrays
     for item in allocated:
         idx = item["index"]
-        n_opt = len(item["options"])
-        ok_sym = "z52_menu_panel_trans" if item["kind"] == "panel" else "z52_menu_ok_trans"
+        n_opt = item["capacity"]
+        base = list_base if item["kind"] in ("list", "manager") else MENU_SLOT_SUB_OPT_BASE
+        ok_sym = "z52_menu_panel_trans" if item["kind"] in ("panel", "manager") else "z52_menu_ok_trans"
         lines.append("")
         lines.append(
             f"/* Custom item {idx}: {item['id']} "
             f"(target={item['target']}, domain={item['sub_domain']}, kind={item['kind']}) */"
         )
         lines.append(f"static const uint32_t z52_menu_items_item_{idx}[{n_opt}][11] = {{")
+        # Stock photo reset row has the trailing chevron without a value widget.
+        manager = item["kind"] == "manager"
         for oi in range(n_opt):
             opt_row = (
-                MENU_SLOT_SUB_OPT_BASE + oi,
+                base + oi,
                 sub_item0[1],
                 sub_item0[2],
                 sub_item0[3],
-                sub_item0[4] | 0x200,
+                sub_item0[4] | 0x200 | (0x40 if manager else 0),
                 sub_item0[5],
                 item["opt_item_base"] + oi,
-                sub_item0[7],
+                0x40004 if manager else sub_item0[7],
                 sub_item0[8],
                 sub_item0[9],
                 sub_item0[10],

@@ -48,6 +48,15 @@ FEATURE_RAM_LIMIT_VA = ISP_MIPU_RAM_VA    # Feature arena strictly below +0xD000
 LUT_POOL_VA = 0x0A165A0000
 LUT_POOL_SIZE = 0x00040000
 
+# Extended 128 KB Feature State RAM (linear RW alias of 0x40B80000..0x40B9FFFF;
+# zeroed on cold boot & warm resume by z52_gate_early_reset_trampoline).
+# Top 8 KB (0x0A1659E000..0x0A1659FFFF) reserved for Layer-2 UI kit & asset manager session RAM.
+EXT_RAM_VA = 0x0A16580000
+EXT_RAM_SIZE = 0x00020000
+UI_SHARED_RAM_VA = 0x0A1659E000
+UI_SHARED_RAM_SIZE = 0x00002000
+EXT_RAM_LIMIT_VA = UI_SHARED_RAM_VA
+
 LOADER_BOUNDARY_VA = 0x41158498
 
 # ---------------------------------------------------------------------------
@@ -110,6 +119,11 @@ FW_FUNCS: dict[str, int] = {
     "fw_fwver_is_update":       0x403F8D2C,  # Query UI flag (0x111: non-zero on SD update confirm)
     "fw_row_enable":            0x403FE3DC,  # Enable/disable menu row widget
     "fw_entry_guard":           0x403B89FC,  # Sub-page entry cursor guard
+    "fw_menu_highlight": 0x403BA7C0,  # cursor move pair at 403BB054/80
+    "fw_menu_layout_rows": 0x403B90B4,
+    "fw_menu_layout_view": 0x403B9378,
+    "fw_menu_scroll_cursor": 0x403B9464,
+    "fw_menu_scrollbar": 0x403B95CC,
     "fw_set_cursor":            0x403BA890,  # Set cursor position on menu item
     "fw_menu_draw_list":         0x403A71E4,  # window + 0x18, predicate (403BBED4)
     "fw_menu_list_predicate":    0x403FC9E8,
@@ -161,6 +175,7 @@ FW_FUNCS: dict[str, int] = {
     "fw_fs_stat":         0x402E423C,  # int32_t (path, stat_buf_0x240) -> 0 (u64 size @ +0x218)
     "fw_fs_mkdir":        0x402E4338,  # int32_t (path) -> 0
     "fw_fs_rmdir":        0x402E4388,  # int32_t (path) -> 0
+    "fw_fs_enum_dir":     0x402E44E4,  # int32_t (dir_path, attr_mask, cb(const void *entry)) -> 0 / 0x80000030
     "fw_fs_dir_exists":   0x402E45A8,  # int32_t (path) -> 0 if exists
     "fw_fs_file_exists":  0x402E45F4,  # int32_t (path) -> >= 0 if exists
 

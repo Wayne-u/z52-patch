@@ -341,7 +341,7 @@ def cmd_build_patch(args: argparse.Namespace) -> None:
         generate_loader_slots_header(stage_gen / "z52_loader_slots_gen.h", LOADER_HOOK_SLOTS)
 
         # Reserve feature RAM slots in STATE_RAM_VA + CORE_RAM_SIZE (including gate's NV12 fast_lut cache)
-        ram = RamAllocator()
+        ram = RamAllocator(allow_ext=True)
         for feat in resolved:
             if feat.ram_bytes > 0:
                 ram.reserve(feat.name, feat.ram_bytes, align=feat.ram_align)

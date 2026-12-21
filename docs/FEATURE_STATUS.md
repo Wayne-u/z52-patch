@@ -14,11 +14,11 @@
 | `gate` | 开机门控、暖唤醒清零、持久化、版本页 `0x2ED`、取景帧缓存 | 通过 | 通过 | 通过 | [架构](ARCHITECTURE.md#状态-ram) |
 | `ui_zh` | 简体中文界面与英文 ASCII 字库修正 | 通过 | 通过 | 通过 | [菜单](reference/UI_MENU.md#中日文界面下的-ascii-标签字库fw_lang_en--1) |
 | `log` | Multi-Log 录制曲线：N-Log / S-Log3 / Log3G10，已用 40 色色卡做 ΔE00 校准 | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#视频录制曲线) |
-| `log_lut` | 8 槽视频监看 LUT（内置 Rec.709 + `.ZLUT v3`），Log 走 DISP Mode-1，SDR 走 Mode-0 | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#视频监看) |
-| `photo_lut` | 8 槽照片 2A LUT（`.ZPLUT` v4，6-DOF `CPXS` + `M1` CIEDE2000 联合拟合、25/50/75/100% 强度、内置 Slide 50 / Neg 400 与 `cube2zlut.py` 默认启用 `base_profile=1` 原生 Stage-0 Neutral `0x03C2` 完整 `0x158` B 配方注入与 Stage-2 曲线隔离、返回即还原且隔离云创滤镜/用户 NP3、`BE_RECPC` 批冻结、HUD 优化校准图标替换为 `[PC] LUT`） | 通过（含 Stage-0/S2 注入） | 未测（用户实机验证） | 2A 单拍/连拍/预拍通过；Stage-0 隔离云创滤镜实机已验证；原生 Neutral 完整成片待实机确认 | [ISP](reference/ISP_COLOR.md#照片预览) |
+| `log_lut` | 16 槽视频监看 LUT（内置 `1: Rec.709` + 槽 `2..16` 机内 `.cube` 流式 OKLab 拟合 `.ZVL` 导入/删除，不动源文件），Log 走 DISP Mode-1，SDR 走 Mode-0 | 通过 | 通过（曲线、同槽覆盖，SD 桩） | 待实机验证 | [ISP](reference/ISP_COLOR.md#视频监看) |
+| `photo_lut` | 16 槽照片 2A LUT（纯导入库，无内置预设，机内 `.cube` 流式 OKLab 拟合 4 档强度 `.ZPL` 导入/删除，优先取文件名 并中段省略优化名称，默认原生 Stage-0 Neutral `0x03C2` 注入与 Stage-2 曲线隔离、HUD `[PC] LUT`） | 通过 | 通过（列表与返回） | 待实机验证 | [ISP](reference/ISP_COLOR.md#照片预览) |
 | `photo_fx` | 白柔/黑柔光滤镜（`1/4`、`1/2`、`1`）与胶片颗粒（Fuji 400 / HP5 三档）：支持实时取景监看（槽 53 处理队列保留帧、16 像素 NEON 叠加内核、槽 17 复核并提交、动态颗粒）与单拍 JPEG 预编码（槽 0/1，HSFC+ 自动旁路），Assist 下方独立 OSD 徽标 `(MIST)`/`(GRN)`/`(M+G)`；HSFC+ C15/C30 下同时旁路取景预览与徽标，切回其他模式自动恢复 | 通过（含 C15/C30 禁用与恢复） | 通过（含 C15/C30 帧计数冻结、状态清零及徽标清除/恢复） | 通过（柔光、HP5 高及叠加均稳定无闪烁，保留约一帧延迟；C15/C30 取景旁路待实机确认） | [ISP](reference/ISP_COLOR.md#伪色与-jpeg) |
 | `false_color` | ARRI IRE / SmallHD IRE 实时取景伪色，60 FPS | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#伪色与-jpeg) |
-| `shutter_sound` | 48 kHz 16-bit 立体声自定义电子快门音（3 个内置预设） | 通过 | 通过 | 通过 | [PITFALLS](PITFALLS.md#p-aud-01-电子快门无声) |
+| `shutter_sound` | 16 槽电子快门音（`OFF` + 3 个内置预设 + 槽 `4..16` 机内 `.wav` 重采样 `.ZSM` 导入/删除，不动源文件） | 通过 | 未测（用户实机验证） | 待实机验证 | [PITFALLS](PITFALLS.md#p-aud-01-电子快门无声) |
 | `nraw_opengate` | FX 4K/6K 的 16:9 与 3:2 OpenGate N-RAW、4 档码率、兼容保存、MP4 代理 SAR | 通过 | 通过 | 通过 | [传感器](reference/SENSOR_VIDEO.md) |
 | `raw_precapture` | C15/C30 零重压缩 HE RAW 预拍，联动原生画质、释放模式与 d3 | 通过 | 通过（无法写卡） | 通过 | [静照](reference/STILL_CAPTURE.md) |
 | LiveView HUD | 6K/4K OpenGate 原生图标、`S·LOG3`/`LOG3G10` 曲线名、`(FC)`/`(LUT)` 徽标 | 通过 | 通过 | 通过 | [菜单](reference/UI_MENU.md#liveview-hud-与原生菜单解锁隐藏开发指南可复用接口) |
@@ -60,14 +60,13 @@
 | 资源 | 容量 | 当前占用 | 余量 | 说明 |
 | --- | ---: | ---: | ---: | --- |
 | Loader 逻辑槽 | 64 槽 | 53 槽（98 个物理点） | 11 槽 | 槽 19、62 保留原厂语义；槽 3/4/7/9 为 Still MIPU；槽 12/13 为 PC Stage-0 |
-| Loader 代码洞（`0x408D4000..0x408FFFFF`） | 180,224 B | 24,840 B | 155,384 B | 门控、FS、持久化、版本页、跳板 |
+| Loader 代码洞（`0x408D4000..0x408FFFFF`） | 180,224 B | 29,144 B | 151,080 B | 门控（含 128 KiB 扩展 RAM 清零）、FS（含目录枚举/unlink）、持久化、版本页、跳板 |
 | Loader 状态页（`+0xF000`） | 4,096 B | 3,552 B | 544 B | `st`/`ticks`/`hooks`/`api`/守卫 |
-| 功能区 State RAM（`+0x0100..+0xCFFF`） | 52,992 B | 52,864 B（止 `+0xCF80`） | 128 B | 见下表 |
+| 主功能区 State RAM（`+0x0100..+0xCFFF`） | 52,992 B | ~48,640 B | ~4,352 B | 绝不侵入 `+0xD000` |
+| 扩展功能区 RAM（`0x0A16580000..0x0A1659DFFF`） | 122,880 B | ~5,888 B | ~116,992 B | `early_reset` 清零；顶 8 KiB（`0x0A1659E000`）专供 Layer-2 `z52_ui_kit` |
 | 驱动专属 RAM（`+0xD000..+0xEFFF`） | 8,192 B | `MIPU_LV` + `DISP_VA` 各 4 KiB | 0 | 功能区禁入 |
-| LUT 池（`0x0A165A0000..0x0A165DFFFF`） | 256 KiB | 照片 128 + 视频 112 + 临时 16 KiB | 0 | 锁在核心区 `0x0A165F0098` |
-| SNOR Word 1（`0x0F0B`） | 13 bit | 10 bit（bits 4–5 已闲置） | 3 bit（4–5, 12） | 见[持久化](ARCHITECTURE.md#断电持久化) |
-| SNOR Word 2（`0x0F20`） | 13 bit | 13 bit | 0 | 同上 |
-| SNOR Word 3（`0x0F2C`） | 13 bit | 8 bit | 5 bit（8–12） | `photo_fx`（柔光/颗粒）与 `photo_lut` 强度 |
+| LUT 池（`0x0A165A0000..0x0A165DFFFF`） | 256 KiB | 照片 16 槽 64 KiB + 视频 15 槽 7.5 KiB + 照片暂存 4 KiB + 临时 16 KiB | 164.5 KiB | 锁在核心区 `0x0A165F0098` |
+| SNOR Word 1..5（`0x0F0B/20/2C/2D/2E`） | 65 bit | 41 bit | 24 bit | Word 4 存 16 槽照片/视频 LUT，Word 5 存 16 槽快门音，见[持久化](ARCHITECTURE.md#断电持久化) |
 
 | 模块 | `ram_bytes` | 逻辑槽 | SNOR 位 | 菜单入口 |
 | --- | ---: | --- | --- | --- |

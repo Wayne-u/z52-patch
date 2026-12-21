@@ -396,3 +396,274 @@ int32_t z52_fs_mkdir(const char *rel_path, char drive) {
     }
     return fw_fs_mkdir(full);
 }
+
+int32_t z52_fs_mkdir_p(const char *rel_path, char preferred_drive) {
+    if (!rel_path || rel_path[0] == '\0') return Z52_FS_ERR_ARG;
+    if (preferred_drive == 'Q') return Z52_FS_OK;
+
+    char drv = preferred_drive;
+    if (drv != 'A' && drv != 'B') {
+        if (fs_slot_is_ready(0u)) {
+            drv = 'A';
+        } else if (fs_slot_is_ready(1u)) {
+            drv = 'B';
+        } else {
+            return Z52_FS_ERR_NOT_MOUNTED;
+        }
+    }
+
+    const char *norm = fs_strip_drive_prefix(rel_path);
+    char part[Z52_FS_PATH_MAX];
+    char full[Z52_FS_PATH_MAX];
+    uint32_t plen = 0u;
+
+    for (uint32_t i = 0u; ; i++) {
+        char c = norm[i];
+        if (c == '\\' || c == '/' || c == '\0') {
+            if (plen > 0u) {
+                part[plen] = '\0';
+                if (fs_build_path(full, sizeof(full), drv, part)) {
+                    if (fw_fs_dir_exists(full) != 0) {
+                        (void)fw_fs_mkdir(full);
+                    }
+                }
+            }
+            if (c == '\0') break;
+            if (plen + 1u < sizeof(part)) {
+                part[plen++] = '\\';
+            }
+        } else if (plen + 1u < sizeof(part)) {
+            part[plen++] = c;
+        }
+    }
+    return Z52_FS_OK;
+}
+
+int32_t z52_fs_unlink(const char *rel_path, char preferred_drive) {
+    if (!rel_path) return Z52_FS_ERR_ARG;
+    if (preferred_drive == 'Q') return Z52_FS_OK;
+
+    char drives[2];
+    uint32_t count = 2u;
+    if (preferred_drive == 'A' || preferred_drive == 'B') {
+        drives[0] = preferred_drive;
+        count = 1u;
+    } else {
+        drives[0] = 'A';
+        drives[1] = 'B';
+    }
+
+    char full[Z52_FS_PATH_MAX];
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t slot = (drives[i] == 'B') ? 1u : 0u;
+        if (!fs_slot_is_ready(slot)) continue;
+        if (!fs_build_path(full, sizeof(full), drives[i], rel_path)) continue;
+        if (fw_fs_file_exists(full) < 0) continue;
+        int32_t rc = fw_fs_unlink(full);
+        return (rc == 0) ? Z52_FS_OK : Z52_FS_ERR_WRITE;
+    }
+    return Z52_FS_ERR_OPEN;
+}
+
+/* ---- Directory enumeration (pure-RO via lut_scratch_lock + tail ctx at 0x0A165DFFC0) ---- */
+#define Z52_FS_DIR_CTX_VA   0x0A165DFFC0ULL
+#define Z52_FS_DIR_LOCK_VA  (Z52_STATE_RAM_VA + 0x98ULL)
+
+typedef struct z52_fs_dir_ctx {
+    z52_fs_dir_item_t *out_items;
+    const char        *ext_filter;
+    uint32_t           max_items;
+    uint32_t           count;
+} z52_fs_dir_ctx_t;
+
+static int fs_ends_with_nocase(const char *s, const char *suffix) {
+    if (!suffix || suffix[0] == '\0') return 1;
+    uint32_t sl = 0u, xl = 0u;
+    while (s[sl] != '\0') sl++;
+    while (suffix[xl] != '\0') xl++;
+    if (sl < xl) return 0;
+    for (uint32_t i = 0u; i < xl; i++) {
+        char a = s[sl - xl + i];
+        char b = suffix[i];
+        if (a >= 'a' && a <= 'z') a = (char)(a - ('a' - 'A'));
+        if (b >= 'a' && b <= 'z') b = (char)(b - ('a' - 'A'));
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static int32_t fs_dir_enum_cb(const void *entry) {
+    volatile z52_fs_dir_ctx_t *ctx = (volatile z52_fs_dir_ctx_t *)(uintptr_t)Z52_FS_DIR_CTX_VA;
+    if (!entry || !ctx->out_items || ctx->count >= ctx->max_items) {
+        return 1; /* Stop enumeration */
+    }
+    const uint8_t *e = (const uint8_t *)entry;
+    uint8_t attr = e[0x20E];
+    if ((attr & 0x10u) != 0u) {
+        return 0; /* Skip directories */
+    }
+
+    char short_buf[Z52_FS_DIR_SHORT_MAX];
+    uint32_t si = 0u;
+    while (si + 1u < sizeof(short_buf) && e[si] != 0u) {
+        short_buf[si] = (char)e[si];
+        si++;
+    }
+    short_buf[si] = '\0';
+
+    char name_buf[Z52_FS_DIR_NAME_MAX];
+    uint32_t has_lfn = 0u;
+    uint16_t first_u16 = (uint16_t)e[0x0E] | ((uint16_t)e[0x0F] << 8u);
+    if (first_u16 != 0u) {
+        has_lfn = 1u;
+        uint32_t ni = 0u;
+        for (uint32_t k = 0u; k < 255u && ni + 1u < sizeof(name_buf); k++) {
+            uint16_t ch = (uint16_t)e[0x0E + k * 2u] | ((uint16_t)e[0x0F + k * 2u] << 8u);
+            if (ch == 0u) break;
+            if (ch >= 0x20u && ch <= 0x7Eu) {
+                name_buf[ni++] = (char)ch;
+            } else {
+                name_buf[ni++] = '_';
+            }
+        }
+        name_buf[ni] = '\0';
+    } else {
+        for (uint32_t k = 0u; k <= si && k < sizeof(name_buf); k++) {
+            name_buf[k] = short_buf[k];
+        }
+        name_buf[sizeof(name_buf) - 1u] = '\0';
+    }
+
+    if (name_buf[0] == '\0') return 0;
+    /* Skip "." / ".." and macOS AppleDouble "._*" files */
+    if (name_buf[0] == '.' && (name_buf[1] == '\0' || name_buf[1] == '.' || name_buf[1] == '_')) {
+        return 0;
+    }
+    if (ctx->ext_filter && !fs_ends_with_nocase(name_buf, ctx->ext_filter) &&
+        !fs_ends_with_nocase(short_buf, ctx->ext_filter)) {
+        return 0;
+    }
+
+    z52_fs_dir_item_t *dst = &ctx->out_items[ctx->count];
+    for (uint32_t k = 0u; k < sizeof(dst->name); k++) {
+        dst->name[k] = name_buf[k];
+    }
+    for (uint32_t k = 0u; k < sizeof(dst->short_name); k++) {
+        dst->short_name[k] = short_buf[k];
+    }
+    uint64_t fsz = 0ULL;
+    for (uint32_t b = 0u; b < 8u; b++) {
+        fsz |= ((uint64_t)e[0x218u + b]) << (b * 8u);
+    }
+    dst->size  = (fsz > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)fsz;
+    dst->flags = has_lfn;
+    ctx->count++;
+    return (ctx->count >= ctx->max_items) ? 1 : 0;
+}
+
+int32_t z52_fs_list_dir(
+    const char        *rel_dir,
+    const char        *ext_filter,
+    z52_fs_dir_item_t *out_items,
+    uint32_t           max_items,
+    uint32_t          *out_count,
+    char              *out_drive) {
+    if (!rel_dir || !out_items || max_items == 0u || !out_count) {
+        return Z52_FS_ERR_ARG;
+    }
+    *out_count = 0u;
+    if (out_drive) *out_drive = '\0';
+
+    /* 1. QEMU QSD2 VFS directory scan */
+    volatile z52_qemu_vfs_t *vfs = z52_qemu_vfs();
+    if (vfs->magic == Z52_QEMU_VFS_MAGIC) {
+        const char *norm_dir = fs_strip_drive_prefix(rel_dir);
+        uint32_t dlen = 0u;
+        while (norm_dir[dlen] != '\0') dlen++;
+        while (dlen > 0u && (norm_dir[dlen - 1u] == '\\' || norm_dir[dlen - 1u] == '/')) dlen--;
+
+        uint32_t cnt = vfs->count;
+        if (cnt > Z52_QEMU_VFS_MAX_FILES) cnt = Z52_QEMU_VFS_MAX_FILES;
+        uint32_t found = 0u;
+        for (uint32_t i = 0u; i < cnt && found < max_items; i++) {
+            volatile const z52_qemu_vfs_entry_t *e = &vfs->entries[i];
+            if ((e->flags & Z52_QEMU_VFS_FLAG_VALID) == 0u ||
+                (e->flags & Z52_QEMU_VFS_FLAG_DISABLED) != 0u) {
+                continue;
+            }
+            char ep[Z52_QEMU_VFS_PATH_MAX];
+            for (uint32_t k = 0u; k < Z52_QEMU_VFS_PATH_MAX; k++) {
+                ep[k] = e->rel_path[k];
+            }
+            ep[Z52_QEMU_VFS_PATH_MAX - 1u] = '\0';
+            const char *en = fs_strip_drive_prefix(ep);
+            /* Match prefix "<norm_dir>\" */
+            uint32_t ok = 1u;
+            for (uint32_t k = 0u; k < dlen; k++) {
+                char a = norm_dir[k];
+                char b = en[k];
+                if (a == '/') a = '\\';
+                if (b == '/') b = '\\';
+                if (a >= 'a' && a <= 'z') a = (char)(a - ('a' - 'A'));
+                if (b >= 'a' && b <= 'z') b = (char)(b - ('a' - 'A'));
+                if (a != b) { ok = 0u; break; }
+            }
+            if (!ok || (en[dlen] != '\\' && en[dlen] != '/')) continue;
+            const char *fname = en + dlen + 1u;
+            /* Ignore nested subdirectories */
+            uint32_t has_sep = 0u;
+            for (uint32_t k = 0u; fname[k] != '\0'; k++) {
+                if (fname[k] == '\\' || fname[k] == '/') { has_sep = 1u; break; }
+            }
+            if (has_sep || fname[0] == '\0') continue;
+            if (ext_filter && !fs_ends_with_nocase(fname, ext_filter)) continue;
+
+            z52_fs_dir_item_t *dst = &out_items[found++];
+            uint32_t k = 0u;
+            while (k + 1u < sizeof(dst->name) && fname[k] != '\0') {
+                dst->name[k] = fname[k];
+                k++;
+            }
+            dst->name[k] = '\0';
+            dst->short_name[0] = '\0';
+            dst->size  = e->payload_size;
+            dst->flags = 1u;
+        }
+        *out_count = found;
+        if (out_drive && found > 0u) *out_drive = 'Q';
+        return Z52_FS_OK;
+    }
+
+    /* 2. Real EXPEED 7 SD Slot A then Slot B */
+    volatile uint32_t *lock = (volatile uint32_t *)(uintptr_t)Z52_FS_DIR_LOCK_VA;
+    if (__atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        return Z52_FS_ERR_OPEN;
+    }
+
+    char full[Z52_FS_PATH_MAX];
+    int32_t ret = Z52_FS_ERR_OPEN;
+    for (uint32_t d_idx = 0u; d_idx < 2u; d_idx++) {
+        char drv = (d_idx == 0u) ? 'A' : 'B';
+        if (!fs_slot_is_ready(d_idx)) continue;
+        if (!fs_build_path(full, sizeof(full), drv, rel_dir)) continue;
+        if (fw_fs_dir_exists(full) != 0) continue;
+
+        volatile z52_fs_dir_ctx_t *ctx = (volatile z52_fs_dir_ctx_t *)(uintptr_t)Z52_FS_DIR_CTX_VA;
+        ctx->out_items  = out_items;
+        ctx->ext_filter = ext_filter;
+        ctx->max_items  = max_items;
+        ctx->count      = 0u;
+        __asm__ volatile("dmb ishst" ::: "memory");
+
+        int32_t erc = fw_fs_enum_dir(full, Z52_FS_DIR_ATTR_FILES, fs_dir_enum_cb);
+        if (erc == 0 || (uint32_t)erc == 0x80000030u) {
+            *out_count = ctx->count;
+            if (out_drive) *out_drive = drv;
+            ret = Z52_FS_OK;
+            if (ctx->count > 0u) break;
+        }
+    }
+
+    __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
+    return ret;
+}

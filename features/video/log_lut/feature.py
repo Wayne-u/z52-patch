@@ -11,39 +11,34 @@ from z52patch.menu_gen import MenuItemSpec
 FEAT_DIR = Path(__file__).resolve().parent
 
 LOG_LUT_TITLE_EN = "Video Log LUT"
-LOG_LUT_OPTIONS = (
-    "OFF",
-    "1: Rec.709",
-    "2: Empty",
-    "3: Empty",
-    "4: Empty",
-    "5: Empty",
-    "6: Empty",
-    "7: Empty",
-    "8: Empty",
-)
-LOG_LUT_SHORT_OPTIONS = ("OFF", "709", "S2", "S3", "S4", "S5", "S6", "S7", "S8")
+LOG_LUT_OPTIONS = ("OFF", "01: Rec.709", *(f"S{i:02d}" for i in range(2, 17)))
+LOG_LUT_SHORT_OPTIONS = ("OFF", "709", *(f"S{i:02d}" for i in range(2, 17)))
+LOG_LUT_MGR_OPTIONS = ("Import from SD", "Delete")
+LOG_LUT_MGR_SHORTS = ("0/15",) * 2
 
 
 class VideoLogLutFeature(Feature):
     name = "log_lut"
     domain = "video"
     description = (
-        "ZR-style 8-Slot Customizable Video Log Monitor LUT (0%-CPU EXPEED 7 Hardware DISP "
-        "View Assist: Slot 1 exact stock/Multi-Log Rec.709 + Slots 2..8 user .ZLUT fitted "
-        "once into Curve A + 3x3 Matrix + Curve B, monitoring-only with SNOR Word 2 persistence)"
+        "16-Slot Customizable Video Log Monitor LUT (0%-CPU EXPEED 7 Hardware DISP "
+        "View Assist: Slot 1 exact stock/Multi-Log Rec.709 + Slots 2..16 in-camera .cube "
+        "OKLab-fitted .ZVL library with SNOR Word 4 persistence)"
     )
     requires = ("gate", "log")
     c_sources = (
         ROOT / "runtime" / "z52_fs.c",
+        ROOT / "runtime" / "z52_fs_replace.c",
         ROOT / "runtime" / "z52_lut_io.c",
         ROOT / "runtime" / "z52_osd.c",
         ROOT / "runtime" / "z52_disp_va.c",
+        ROOT / "runtime" / "z52_ui_kit.c",
+        ROOT / "runtime" / "z52_cube_fit.c",
         FEAT_DIR / "z52_log_lut.c",
     )
     include_dirs = (FEAT_DIR,)
     tick_fn = "z52_log_lut_tick"
-    ram_bytes = 512
+    ram_bytes = 1024
 
     def menu_items(self) -> list[MenuItemSpec]:
         return [
@@ -55,13 +50,28 @@ class VideoLogLutFeature(Feature):
                 get_fn="z52_log_lut_menu_get",
                 pick_fn="z52_log_lut_menu_pick",
                 after_stock_row=7,
-                kind="choice",
+                kind="list",
                 category="video",
                 target="video",
                 on_open_fn="z52_log_lut_menu_open",
                 get_option_label_fn="z52_log_lut_menu_option_label",
                 get_short_label_fn="z52_log_lut_menu_short_label",
-            )
+            ),
+            MenuItemSpec(
+                id="log_lut_mgr",
+                title="Import Video LUT",
+                options=LOG_LUT_MGR_OPTIONS,
+                short_options=LOG_LUT_MGR_SHORTS,
+                get_fn="z52_log_lut_mgr_menu_get",
+                pick_fn="z52_log_lut_mgr_menu_pick",
+                after_stock_row=7,
+                kind="manager",
+                category="video",
+                target="video",
+                on_open_fn="z52_log_lut_mgr_menu_open",
+                get_option_label_fn="z52_log_lut_mgr_menu_option_label",
+                get_short_label_fn="z52_log_lut_mgr_menu_short_label",
+            ),
         ]
 
     def hooks(self) -> list[HookSpec]:

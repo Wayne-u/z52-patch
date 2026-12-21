@@ -46,26 +46,31 @@ MIPU_STILL_S2_CALLEE_VA = getattr(FW_DATA, "MIPU_STILL_S2_FN", 0x4102CC88)
 PHOTO_LUT_MENU_ITEM_ID = 12184
 PHOTO_LUT_TITLE_EN = "Photo LUT"
 PHOTO_LUT_TITLE_ZH = "照片 LUT"
-PHOTO_LUT_OPTIONS = ("OFF", *(f"{i}: (Empty)" for i in range(1, 9)))
-PHOTO_LUT_SHORT_OPTIONS = ("OFF", *(f"LUT {i}" for i in range(1, 9)))
+PHOTO_LUT_OPTIONS = ("OFF", *(f"S{i:02d}" for i in range(1, 17)))
+PHOTO_LUT_SHORT_OPTIONS = ("OFF", *(f"S{i:02d}" for i in range(1, 17)))
+PHOTO_LUT_MGR_OPTIONS = ("Import from SD", "Delete")
+PHOTO_LUT_MGR_SHORTS = ("0/16",) * 2
 
 
 class PhotoLutFeature(Feature):
     name = "photo_lut"
     domain = "photo"
-    description = "8-slot customizable 3D Photo LUT (0%-CPU EXPEED 7 MIPU_LV LiveView + MIPU Still 2A)"
+    description = "16-slot customizable 3D Photo LUT (0%-CPU EXPEED 7 MIPU_LV/Still 2A + in-camera .cube OKLab import)"
     requires = ("gate",)
     c_sources = (
         ROOT / "runtime" / "z52_osd.c",
         ROOT / "runtime" / "z52_fs.c",
+        ROOT / "runtime" / "z52_fs_replace.c",
         ROOT / "runtime" / "z52_lut_io.c",
         ROOT / "runtime" / "z52_disp_va.c",
         ROOT / "runtime" / "z52_isp_mipu.c",
+        ROOT / "runtime" / "z52_ui_kit.c",
+        ROOT / "runtime" / "z52_cube_fit.c",
         FEAT_DIR / "photo_lut.c",
     )
     include_dirs = (FEAT_DIR,)
     tick_fn = "z52_photo_lut_tick"
-    ram_bytes = 512
+    ram_bytes = 1024
 
     def menu_items(self) -> list[MenuItemSpec]:
         return [
@@ -80,6 +85,7 @@ class PhotoLutFeature(Feature):
                 get_option_label_fn="z52_photo_lut_menu_option_label",
                 get_short_label_fn="z52_photo_lut_menu_short_label",
                 after_stock_row=16,
+                kind="list",
                 category="photo",
                 target="photo",
             ),
@@ -90,6 +96,21 @@ class PhotoLutFeature(Feature):
                 get_fn="z52_photo_lut_strength_menu_get",
                 pick_fn="z52_photo_lut_strength_menu_pick",
                 after_stock_row=16,
+                category="photo",
+                target="photo",
+            ),
+            MenuItemSpec(
+                id="photo_lut_mgr",
+                title="Import Photo LUT",
+                options=PHOTO_LUT_MGR_OPTIONS,
+                short_options=PHOTO_LUT_MGR_SHORTS,
+                get_fn="z52_photo_lut_mgr_menu_get",
+                pick_fn="z52_photo_lut_mgr_menu_pick",
+                on_open_fn="z52_photo_lut_mgr_menu_open",
+                get_option_label_fn="z52_photo_lut_mgr_menu_option_label",
+                get_short_label_fn="z52_photo_lut_mgr_menu_short_label",
+                after_stock_row=16,
+                kind="manager",
                 category="photo",
                 target="photo",
             ),

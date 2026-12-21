@@ -110,6 +110,11 @@ void z52_gate_early_reset_trampoline(uint32_t warm_resume) {
     for (uint32_t i = 0u; i < words; i++) {
         p[i] = 0ULL;
     }
+    volatile uint64_t *ep = (volatile uint64_t *)(uintptr_t)Z52_EXT_RAM_VA;
+    uint32_t ewords = Z52_EXT_RAM_SIZE / (uint32_t)sizeof(uint64_t);
+    for (uint32_t i = 0u; i < ewords; i++) {
+        ep[i] = 0ULL;
+    }
     __asm__ volatile("dsb ish\ndmb ishst\n" ::: "memory");
     fw_early_boot_remap(warm_resume);
 }
