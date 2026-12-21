@@ -49,6 +49,7 @@
 #define Z52_ZLUT_V3_HDR_SIZE      64u
 #define Z52_ZLUT_V3_FILE_SIZE     15251u       /* 64 + 14739 + 448 (Video .ZLUT v3) */
 #define Z52_ZLUT_V4_HDR_SIZE      64u
+#define Z52_ZLUT_V4_BASE_PROFILE_OFF 9u  /* u8 after grade_count, before mean dE00 */
 #define Z52_ZLUT_V4_GRADE_SIZE    800u         /* sizeof(z52_mipu_grade_t) */
 #define Z52_ZLUT_V4_GRADE_COUNT   4u           /* 25%, 50%, 75%, 100% */
 #define Z52_ZLUT_V4_PAYLOAD_SIZE  (Z52_ZLUT_V4_GRADE_SIZE * Z52_ZLUT_V4_GRADE_COUNT) /* 3,200 B */

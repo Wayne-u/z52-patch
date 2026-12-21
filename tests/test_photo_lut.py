@@ -1,6 +1,8 @@
 """Host unit, AArch64 compile, and C runtime behavioral tests for tools/cube2zlut.py and features/photo/photo_lut."""
 from __future__ import annotations
 
+import contextlib
+import io
 import shutil
 import struct
 import subprocess
@@ -32,6 +34,8 @@ from features.photo.photo_lut.feature import (
 from tools import photo_lut_eval as photo_eval
 from tools.cube2zlut import (
     BUILTIN_PRESETS,
+    lut_cine_teal,
+    lut_bw_high,
     GRID_SIZE,
     TABLE_BYTES,
     ZLUT_FILE_SIZE_V3,
@@ -49,6 +53,7 @@ from tools.cube2zlut import (
     bake_rgb_fn_to_ycbcr17,
     cube_to_ycbcr17,
     eval_ycbcr17_fixed,
+    fit_rgb_fn_to_mipu_grade,
     generate_test_pack,
     main as cube2zlut_main,
     pack_zlut_v3,
@@ -94,7 +99,7 @@ class TestPhotoLutEval(unittest.TestCase):
         # Different fractional orderings, tied coordinates and the last grid cell.
         points = [(18, 71, 141), (18, 77, 135), (23, 66, 141), (23, 77, 130),
                   (29, 66, 135), (29, 71, 130), (128, 128, 128), (255, 254, 254)]
-        table = photo_eval.nodes(BUILTIN_PRESETS[0][1], 1)
+        table = photo_eval.nodes(lut_cine_teal, 1)
         actual = [tuple(map(photo_eval.code, photo_eval.tetra(table, p, 1))) for p in points]
         # Captured from photo_lut_tetra_17 using the built-in Cine Teal table.
         self.assertEqual(actual, [
@@ -161,7 +166,7 @@ class TestCube2Zlut(unittest.TestCase):
             hdr_path = td_path / "id.h"
             cube_path.write_text(cube_text, encoding="utf-8")
 
-            # Photo -> .ZPLUT v4 (64 B header + 4 x 800 B host pre-fitted MIPU 2A grades)
+            # Photo -> .ZPLUT v4 (64 B header + 4 x 800 B host pre-fitted MIPU 2A grades; default Neutral)
             zplut_v4_path = td_path / "id_v4.zplut"
             rc_v4 = cube2zlut_main([
                 str(cube_path),
@@ -169,7 +174,6 @@ class TestCube2Zlut(unittest.TestCase):
                 "--title", "Portra Gold",
                 "--short-name", "Portra",
                 "--kind", "photo",
-                "--base-profile", "flat",
             ])
             self.assertEqual(rc_v4, 0)
             raw_v4 = zplut_v4_path.read_bytes()
@@ -179,7 +183,8 @@ class TestCube2Zlut(unittest.TestCase):
             self.assertEqual(parsed_v4.hdr_size, ZLUT_HDR_SIZE_V4)
             self.assertEqual(parsed_v4.name, "Portra Gold")
             self.assertEqual(parsed_v4.short_name, "Portra")
-            self.assertEqual(parsed_v4.base_profile, 2)  # flat
+            self.assertEqual(parsed_v4.base_profile, 1)  # neutral native default
+            self.assertEqual(raw_v4[9], 1)
             self.assertEqual(parsed_v4.flags, ZLUT_FLAG_PHOTO | ZLUT_FLAG_MIPU_PREFIT)
             self.assertEqual(len(parsed_v4.grades), 4)
             self.assertEqual(parsed_v4.crc32, zlib.crc32(raw_v4[64 : 64 + ZLUT_V4_PAYLOAD_SIZE]) & 0xFFFFFFFF)
@@ -240,27 +245,83 @@ class TestCube2Zlut(unittest.TestCase):
                 crcs.add(zf.crc32)
             self.assertEqual(len(crcs), 8)
 
+    def test_profile_selector_does_not_change_grade(self) -> None:
+        from tools.cube2zlut import fit_rgb_fn_to_zlut_v4
+        packs = [fit_rgb_fn_to_zlut_v4(BUILTIN_PRESETS[0][1], name="Control", base_profile=b)[0]
+                 for b in ("any", "neutral")]
+        self.assertEqual([unpack_zlut(p).base_profile for p in packs], [0, 1])
+        self.assertEqual(len({p[64:] for p in packs}), 1)
+
+    def test_quantized_photo_fit(self) -> None:
+        from tools.cube2zlut import _MIPU_GRADE_STRUCT, MIPU_GRADE_MONO
+
+        bw = lut_bw_high
+        half, mean, tail, skin = fit_rgb_fn_to_mipu_grade(bw, strength=0.5)
+        self.assertEqual(half, fit_rgb_fn_to_mipu_grade(bw, strength=0.5)[0])
+        self.assertLess(mean, 1.2)
+        self.assertLess(tail, 2.6)
+        self.assertLess(skin, 0.8)
+        self.assertFalse(_MIPU_GRADE_STRUCT.unpack(half)[-1] & MIPU_GRADE_MONO)
+        mono = _MIPU_GRADE_STRUCT.unpack(fit_rgb_fn_to_mipu_grade(bw)[0])
+        self.assertTrue(mono[-1] & MIPU_GRADE_MONO)
+        self.assertEqual(mono[:9], mono[:3] * 3)
+        self.assertEqual(sum(mono[:3]), 1024)
+        self.assertGreaterEqual(min(mono[:3]), 0)
+        self.assertEqual(mono[206:398], ((256,) * 32 + (0,) * 64) * 2)
+
+    def test_joint_photo_fit_on_independent_colors(self):
+        import random
+        from tools import cube2zlut as lut
+        rng = random.Random(5042)
+        points = [tuple(rng.random() for _ in range(3)) for _ in range(2048)]
+        for name, fn in BUILTIN_PRESETS:
+            refs = [lut._srgb_to_lab(fn(*p)) for p in points]
+            errors = []
+            for joint in (False, True):
+                grade = fit_rgb_fn_to_mipu_grade(fn, joint=joint)[0]
+                fields = lut._MIPU_GRADE_STRUCT.unpack(grade)
+                self.assertEqual([sum(fields[i:i+3]) for i in (0, 3, 6)], [1024]*3)
+                curves = [fields[i:i+65] for i in range(10, 205, 65)]
+                sectors = [fields[i:i+32] for i in range(206, 398, 32)]
+                errors.append(sum(lut._ciede2000(ref, lut._srgb_to_lab(lut._mipu_forward_rgb(*p, fields[:9], curves, sectors)))
+                                  for ref, p in zip(refs, points)))
+                if joint:
+                    # Shared ray images must agree within the Q8 rounding error.
+                    for i, (x, y) in enumerate(lut._RAYS):
+                        for k in (206, 270, 334):
+                            a, b = fields[k:k+32], fields[k+32:k+64]
+                            jump = (a[i]-a[i-1])*x + (b[i]-b[i-1])*y
+                            self.assertLessEqual(abs(jump), abs(x)+abs(y)+1e-8)
+            self.assertLessEqual(errors[1], errors[0], name)
+
     def test_builtin_presets_distinct(self) -> None:
-        self.assertEqual(len(BUILTIN_PRESETS), 3)
-        tables = [bake_rgb_fn_to_ycbcr17(fn) for _, fn in BUILTIN_PRESETS]
-        self.assertEqual(len(set(tables)), 3)
+        self.assertEqual([name for name, _ in BUILTIN_PRESETS], ["Slide 50", "Neg 400"])
+        slide, neg = (fn for _, fn in BUILTIN_PRESETS)
+        self.assertLess(slide(.2, .2, .2)[1], neg(.2, .2, .2)[1])
+        self.assertGreater(slide(.8, .8, .8)[1], neg(.8, .8, .8)[1])
+        self.assertGreater(neg(.6, .6, .6)[0], neg(.6, .6, .6)[2])
+        self.assertGreater(slide(.2, .2, .2)[2], slide(.2, .2, .2)[0])
 
-        # Cine Teal: dark gray -> cool/teal (B > R), bright gray -> warm (R > B)
-        cine_sh = ycbcr_to_rgb(*eval_ycbcr17_fixed(tables[0], 48, 128, 128))
-        cine_hi = ycbcr_to_rgb(*eval_ycbcr17_fixed(tables[0], 208, 128, 128))
-        self.assertGreater(cine_sh[2], cine_sh[0], f"Cine Teal shadows should be teal: {cine_sh}")
-        self.assertGreater(cine_hi[0], cine_hi[2], f"Cine Teal highlights should be warm: {cine_hi}")
-
-        # Kodak Warm: bright gray -> warm golden (R > B)
-        kodak_hi = ycbcr_to_rgb(*eval_ycbcr17_fixed(tables[1], 200, 128, 128))
-        self.assertGreater(kodak_hi[0], kodak_hi[2], f"Kodak Warm highlights should be warm: {kodak_hi}")
-
-        # B&W High: saturated colors collapse near neutral chroma (with subtle selenium tint)
-        for rgb in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)):
-            y, cb, cr = rgb_to_ycbcr(*rgb)
-            _, ocb, ocr = eval_ycbcr17_fixed(tables[2], y, cb, cr)
-            self.assertLessEqual(abs(ocb - 128), 12, f"B&W High Cb too saturated for {rgb}: {ocb}")
-            self.assertLessEqual(abs(ocr - 128), 12, f"B&W High Cr too saturated for {rgb}: {ocr}")
+    def test_builtin_neutral_presets_and_vfs(self):
+        import re
+        from tools import cube2zlut as lut, z52_ctl
+        header = (PHOTO_LUT_DIR/"photo_lut_tables.h").read_text()
+        raw = bytes(map(int, re.findall(r"(\d+)u", header.split("= {", 1)[1])))
+        self.assertEqual(len(raw), 2*ZLUT_FILE_SIZE_V4)
+        for i, (name, fn) in enumerate(BUILTIN_PRESETS):
+            pack = unpack_zlut(raw[i*3264:(i+1)*3264])
+            self.assertEqual((pack.name, pack.base_profile), (name, 1))
+            self.assertEqual(len(set(pack.grades)), 4)
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            source = folder/"input.cube"
+            source.write_text(_make_identity_cube_text(2))
+            args = [str(source), "--slot", "3", "-o", td]
+            self.assertEqual(lut.main(args), 0)
+            [(rel, path)] = z52_ctl.collect_vfs_dir_files(folder)
+            self.assertEqual(rel, r"Z52\LUTS\PHOTO\LUT03.ZPLUT")
+            pack = unpack_zlut(path.read_bytes())
+            self.assertEqual(pack.base_profile, 1)
 
 
 class TestPhotoLutFeature(unittest.TestCase):
@@ -296,10 +357,23 @@ class TestPhotoLutFeature(unittest.TestCase):
         self.assertEqual(mi.get_short_label_fn, "z52_photo_lut_menu_short_label")
 
         hooks = feat.hooks()
-        self.assertEqual(len(hooks), 18)
-        lv_hooks = hooks[:8]
-        still_hooks = hooks[8:16]
-        hud_hooks = hooks[16:]
+        self.assertEqual(len(hooks), 24)
+        stage0_hooks = hooks[:6]
+        lv_hooks = hooks[6:14]
+        still_hooks = hooks[14:22]
+        hud_hooks = hooks[22:]
+        self.assertEqual(len(stage0_hooks), 6)
+        self.assertEqual(
+            [(h.target_va, h.orig_callee, h.stage) for h in stage0_hooks],
+            [
+                (0x40E5F2D4, 0x4102B394, "before"),
+                (0x40E5F2D4, 0x4102B394, "after"),
+                (0x40E61F98, 0x4102C37C, "before"),
+                (0x40E61F98, 0x4102C37C, "after"),
+                (0x40E75124, 0x4102C37C, "before"),
+                (0x40E75124, 0x4102C37C, "after"),
+            ],
+        )
         self.assertEqual(len(hud_hooks), 2)
         self.assertTrue(all(h.fn == "z52_photo_lut_png_asset_after" and h.stage == "after" for h in hud_hooks))
         self.assertEqual(
@@ -431,7 +505,7 @@ class TestPhotoLutFeature(unittest.TestCase):
         self.assertEqual(report["ram_slots"]["photo_lut"]["size"], 512)
         self.assertEqual(len(report["menu_items"]), 2)
         self.assertEqual(len(report["menu_items"][0]["options"]), 9)
-        self.assertEqual(len(report["hook_chains"]), 12)
+        self.assertEqual(len(report["hook_chains"]), 15)
         self.assertEqual(
             [c["target_va"] for c in report["hook_chains"]],
             [
@@ -439,12 +513,15 @@ class TestPhotoLutFeature(unittest.TestCase):
                 0x402D5C28,
                 0x4033626C,
                 0x40336404,
+                0x40E5F2D4,
                 MIPU_LV_S1_DUAL_CALL_VA,
                 MIPU_LV_S1_SINGLE_CALL_VA,
                 MIPU_LV_S2_DUAL_CALL_VA,
                 MIPU_LV_S2_SINGLE_CALL_VA,
+                0x40E61F98,
                 MIPU_STILL_FE_S1_CALL_VA,
                 MIPU_STILL_FE_S2_CALL_VA,
+                0x40E75124,
                 MIPU_STILL_BE_S1_CALL_VA,
                 MIPU_STILL_BE_S2_CALL_VA,
             ],
@@ -661,6 +738,7 @@ static inline void z52_disp_va_png_get_captured(int32_t *idx, uint64_t *idx_va, 
 #define Z52_ZLUT_V3_HDR_SIZE     64u
 #define Z52_ZLUT_V3_FILE_SIZE    15251u
 #define Z52_ZLUT_V4_HDR_SIZE     64u
+#define Z52_ZLUT_V4_BASE_PROFILE_OFF 9u
 #define Z52_ZLUT_V4_GRADE_SIZE   800u
 #define Z52_ZLUT_V4_GRADE_COUNT  4u
 #define Z52_ZLUT_V4_PAYLOAD_SIZE 3200u
@@ -669,6 +747,10 @@ static inline void z52_disp_va_png_get_captured(int32_t *idx, uint64_t *idx_va, 
 #define Z52_ZLUT_FLAG_MIPU_PREFIT (1u << 3)
 #define Z52_ZLUT_NAME_MAX      32u
 #define Z52_ZLUT_SHORT_MAX     8u
+#define Z52_ZLUT_BASE_ANY      0u
+#define Z52_ZLUT_BASE_NEUTRAL  1u
+#define Z52_ZLUT_BASE_FLAT     2u
+#define Z52_ZLUT_BASE_WL_FLAT  5u
 #define Z52_LUT_KIND_PHOTO     0u
 #define Z52_LUT_KIND_VIDEO     1u
 #define Z52_LUT_SRC_NONE       0u
@@ -1049,25 +1131,25 @@ __attribute__((unused)) static void setup_disp_unit(uint8_t *disp, int disp_idx,
 int main(void) {
     volatile z52_photo_lut_state_t *st = z52_photo_lut_state();
 
-    /* 1. Initial boot with NO SD/VFS files: Slots 1..3 built-in, Slots 4..8 Empty */
+    /* 1. Initial boot with NO SD/VFS files: Slots 1..2 built-in, Slots 3..8 Empty */
     z52_photo_lut_tick();
     assert(st->magic == Z52_PHOTO_LUT_MAGIC);
     assert(st->version == 2u);
     assert(g_mock_armed && st->scan_done == 0u);
     z52_photo_lut_menu_on_open();
     assert(st->scan_done == 1u);
-    assert(st->loaded_mask == 0x07u);
+    assert(st->loaded_mask == 0x03u);
     assert(st->imported_mask == 0x00u);
     assert(st->load_errors == 0u);
     assert(strcmp(z52_photo_lut_menu_option_label(0), "OFF") == 0);
-    assert(strcmp(z52_photo_lut_menu_option_label(1), "1: Cine Teal") == 0);
-    assert(strcmp(z52_photo_lut_menu_option_label(2), "2: Kodak Warm") == 0);
-    assert(strcmp(z52_photo_lut_menu_option_label(3), "3: B&W High") == 0);
+    assert(strcmp(z52_photo_lut_menu_option_label(1), "1: Slide 50") == 0);
+    assert(strcmp(z52_photo_lut_menu_option_label(2), "2: Neg 400") == 0);
+    assert(strcmp(z52_photo_lut_menu_option_label(3), "3: (Empty)") == 0);
     assert(strcmp(z52_photo_lut_menu_option_label(4), "4: (Empty)") == 0);
     assert(strcmp(z52_photo_lut_menu_option_label(8), "8: (Empty)") == 0);
-    assert(strcmp(z52_photo_lut_menu_short_label(1), "Teal") == 0);
+    assert(strcmp(z52_photo_lut_menu_short_label(1), "Slide") == 0);
     assert(strcmp(z52_photo_lut_menu_short_label(4), "S4") == 0);
-    assert(st->slot_crc[0] != 0u && st->slot_crc[1] != 0u && st->slot_crc[2] != 0u);
+    assert(st->slot_crc[0] != 0u && st->slot_crc[1] != 0u && st->slot_crc[2] == 0u);
     assert(st->slot_crc[3] == 0u);
 
     z52_photo_lut_select_slot(4);
@@ -1085,7 +1167,7 @@ int main(void) {
     g_mock_vfs_gen = 1u;
     z52_photo_lut_tick();
     assert(st->last_vfs_gen == 1u);
-    assert(st->loaded_mask == 0x1Fu);   /* bits 0,1,2,3,4 */
+    assert(st->loaded_mask == 0x1Bu);   /* bits 0,1,3,4 */
     assert(st->imported_mask == 0x19u); /* bits 0,3,4 */
     assert(st->slot_src[0] == Z52_LUT_SRC_QEMU_VFS);
     assert(st->slot_src[1] == Z52_LUT_SRC_BUILTIN);
@@ -1093,7 +1175,7 @@ int main(void) {
     assert(st->slot_src[4] == Z52_LUT_SRC_SD_B);
     assert(strcmp(z52_photo_lut_menu_option_label(1), "1: SwapRB") == 0);
     assert(strcmp(z52_photo_lut_menu_short_label(1), "SwapRB") == 0);
-    assert(strcmp(z52_photo_lut_menu_option_label(2), "2: Kodak Warm") == 0);
+    assert(strcmp(z52_photo_lut_menu_option_label(2), "2: Neg 400") == 0);
     assert(strcmp(z52_photo_lut_menu_option_label(4), "4: GreenTint") == 0);
     assert(strcmp(z52_photo_lut_menu_short_label(4), "Green") == 0);
     assert(strcmp(z52_photo_lut_menu_option_label(5), "5: Slot 5") == 0);
@@ -1110,14 +1192,14 @@ int main(void) {
     assert((st->imported_mask & 1u) != 0u);
     assert(strcmp(z52_photo_lut_menu_option_label(1), "1: SwapRB") == 0);
 
-    /* 4. Remove Slot 1 file -> menu on_open rescans and restores built-in Cine Teal fallback */
+    /* 4. Remove Slot 1 file -> menu on_open rescans and restores built-in Slide 50 fallback */
     g_vfs_slot_len[0] = 0u;
     z52_photo_lut_menu_on_open();
     assert((st->imported_mask & 1u) == 0u);
     assert((st->loaded_mask & 1u) != 0u);
     assert(st->slot_src[0] == Z52_LUT_SRC_BUILTIN);
-    assert(strcmp(z52_photo_lut_menu_option_label(1), "1: Cine Teal") == 0);
-    assert(strcmp(z52_photo_lut_menu_short_label(1), "Teal") == 0);
+    assert(strcmp(z52_photo_lut_menu_option_label(1), "1: Slide 50") == 0);
+    assert(strcmp(z52_photo_lut_menu_short_label(1), "Slide") == 0);
 
     /* 5. SNOR Word 2 persistence (slot 4..8, preserves stock byte + log_lut nibble, Word 1 untouched) */
     g_mock_persist_word1 = 0x0000005Au;
@@ -1158,44 +1240,28 @@ int main(void) {
     assert(st->osd_painted == 0u);
     assert(g_mock_core_ram.lv.photo_lut_va == 0ULL);
 
-    /* 7. Non-destructive Auto Base Profile (Neutral ID=1) & Burst Consistency Guard */
-    z52_photo_lut_menu_pick(1u); /* Builtin Slot 1 has v4 base_profile = Neutral (1) */
+    /* 7. Native Neutral Base Profile & Burst Consistency Guard */
+    z52_photo_lut_menu_pick(1u); /* Slide 50: base_profile=1 -> Z52_MIPU_BASE_NEUTRAL */
     g_mock_shoot_mode = 0u;
     g_mock_disp_va_state = 0u;
     g_mock_be_active_cnt = 0u;
     z52_photo_lut_tick();
     assert(z52_isp_mipu_ram()->active == 1u);
     assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_NEUTRAL);
-
-    /* Simulate LV S1 & Still BE S2 with user Picture Control = Vivid (3) */
-    {
-        uint8_t *in_s1 = &g_mock_dram[0x4000];
-        uint8_t *pc_s1 = &g_mock_dram[0x4200];
-        uint8_t *in_s2 = &g_mock_dram[0x4600];
-        uint8_t *pc_s2 = &g_mock_dram[0x4800];
-        memset(in_s1, 0, 0x100);
-        memset(pc_s1, 0, 0x200);
-        memset(in_s2, 0, 0x100);
-        memset(pc_s2, 0, 0x100);
-        *(uint64_t *)(in_s1 + FW_MIPU_S1_IN_PC_PTR_OFF) = (uint64_t)(uintptr_t)pc_s1;
-        *(uint32_t *)(pc_s1 + FW_MIPU_S1_PC_ID_OFF)     = 3u; /* Vivid */
-        uint64_t regs_s1[8] = { (uint64_t)(uintptr_t)in_s1, 0, 0, 0, 0, 0, 0, 0 };
-        uint32_t ov0 = z52_isp_mipu_ram()->base_override_count;
-        z52_isp_mipu_s1_single_before(regs_s1);
-        assert(*(uint32_t *)(pc_s1 + FW_MIPU_S1_PC_ID_OFF) == FW_MIPU_PC_ID_NEUTRAL);
-        z52_isp_mipu_s1_single_after(regs_s1);
-        assert(*(uint32_t *)(pc_s1 + FW_MIPU_S1_PC_ID_OFF) == 3u); /* Restored! */
-        assert(z52_isp_mipu_ram()->base_override_count == ov0 + 1u);
-
-        *(uint64_t *)(in_s2 + FW_MIPU_STILL_S2_IN_PC_PTR_OFF) = (uint64_t)(uintptr_t)pc_s2;
-        *(uint8_t  *)(pc_s2 + FW_MIPU_S2_PC_ID_OFF)           = 3u; /* Vivid */
-        uint64_t regs_s2[8] = { (uint64_t)(uintptr_t)in_s2, 0, 0, 0, 0, 0, 0, 0 };
-        z52_isp_mipu_still_be_s2_before(regs_s2);
-        assert(*(uint8_t *)(pc_s2 + FW_MIPU_S2_PC_ID_OFF) == (uint8_t)FW_MIPU_PC_ID_NEUTRAL);
-        z52_isp_mipu_still_be_s2_after(regs_s2);
-        assert(*(uint8_t *)(pc_s2 + FW_MIPU_S2_PC_ID_OFF) == 3u); /* Restored! */
-        assert(z52_isp_mipu_ram()->base_override_count == ov0 + 2u);
-    }
+    z52_photo_lut_menu_pick(2u);
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_NEUTRAL);
+    z52_photo_lut_menu_pick(3u);
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->active == 0u);
+    z52_photo_lut_menu_pick(1u);
+    z52_photo_lut_tick();
+    /* Legacy non-Neutral base IDs (2=Flat, 3/5) must normalize to STOCK */
+    z52_isp_mipu_set_base_profile(2u);
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_STOCK);
+    z52_isp_mipu_set_base_profile(3u);
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_STOCK);
+    z52_isp_mipu_set_base_profile(Z52_MIPU_BASE_NEUTRAL);
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_NEUTRAL);
 
     /* Burst / Pre-capture freeze: while BE_RECPC active > 0, mode/OFF change is deferred */
     {
@@ -1209,6 +1275,119 @@ int main(void) {
         g_mock_be_active_cnt = 0u;
         z52_photo_lut_tick();
         assert(z52_isp_mipu_ram()->active == 0u);
+    }
+
+    /* Native Neutral Stage-0 + Stage-2 injection, restore, cache-invalidation & safety bypass */
+    {
+        z52_photo_lut_menu_pick(1u); /* Slide 50: base_profile=1 -> Z52_MIPU_BASE_NEUTRAL */
+        z52_photo_lut_tick();
+        volatile z52_isp_mipu_ram_t *mp = z52_isp_mipu_ram();
+        assert(mp->active == 1u);
+        assert(mp->base_profile == Z52_MIPU_BASE_NEUTRAL);
+        assert(mp->native_pc_recipe_va != 0ULL && mp->native_pc_curve_va == 0ULL);
+
+        /* 1. LV Stage-0 swap-in & restore + LV S2 curve_ptr clear & gate=1 cache invalidation */
+        uint8_t lv_obj[0xB00];
+        uint8_t lv_meta[0x600];
+        uint8_t lv_orig_recipe[FW_PC_RECIPE_SIZE];
+        memset(lv_obj, 0, sizeof(lv_obj));
+        memset(lv_meta, 0, sizeof(lv_meta));
+        for (uint32_t i = 0u; i < FW_PC_RECIPE_SIZE; i++) lv_orig_recipe[i] = (uint8_t)(0x30u + (i & 0x3Fu));
+        memcpy(lv_meta + FW_PC_LV_META_RECIPE_OFF, lv_orig_recipe, FW_PC_RECIPE_SIZE);
+        uint64_t user_curve_sentinel = 0x1122334455667788ULL;
+        *(uint64_t *)(lv_meta + FW_PC_LV_META_CURVE_PTR_OFF) = user_curve_sentinel;
+        *(uint64_t *)(lv_obj + FW_PC_LV_OBJ_META_OFF) = (uint64_t)(uintptr_t)lv_meta;
+        uint64_t s0_in[8] = { (uint64_t)(uintptr_t)lv_obj, 0, 0, 0, 0, 0, 0, 0 };
+        uint64_t regs[8] = { (uint64_t)(uintptr_t)s0_in, 0, 0, 0, 0, 0, 0, 0 };
+
+        z52_isp_pc_lv_stage0_before(regs);
+        assert(mp->lv_s0_ok == 1u && mp->lv_s0_inject_count == 1u);
+        assert(memcmp(lv_meta + FW_PC_LV_META_RECIPE_OFF, "NEUTRAL", 7u) == 0);
+        assert(*(uint64_t *)(lv_meta + FW_PC_LV_META_CURVE_PTR_OFF) == 0ULL);
+        /* Nested / concurrent Stage-0 contention must NOT overwrite saved buffer */
+        uint64_t regs_nested[8] = { (uint64_t)(uintptr_t)s0_in, 0, 0, 0, 0, 0, 0, 0 };
+        uint32_t bypass_before = mp->native_pc_bypass_count;
+        z52_isp_pc_lv_stage0_before(regs_nested);
+        assert(mp->native_pc_bypass_count == bypass_before + 1u);
+        assert(regs_nested[4] == 0ULL);
+        z52_isp_pc_lv_stage0_after(regs_nested);
+        z52_isp_pc_lv_stage0_after(regs);
+        assert(mp->lv_s0_in_use == 0u);
+        assert(*(uint64_t *)(lv_meta + FW_PC_LV_META_CURVE_PTR_OFF) == user_curve_sentinel);
+        assert(memcmp(lv_meta + FW_PC_LV_META_RECIPE_OFF, lv_orig_recipe, 0x120u) == 0);
+
+        /* Re-run clean Stage-0 so lv_s0_ok == 1, then test LV S2 curve clear & gate=1 */
+        z52_isp_pc_lv_stage0_before(regs);
+        z52_isp_pc_lv_stage0_after(regs);
+        assert(mp->lv_s0_ok == 1u);
+
+        uint8_t s2_in[0x48];
+        uint8_t out_s2[0x4000];
+        uint64_t out_ptr[2] = { (uint64_t)(uintptr_t)out_s2, 0ULL };
+        memset(s2_in, 0, sizeof(s2_in));
+        memset(out_s2, 0, sizeof(out_s2));
+        *(uint64_t *)(s2_in + FW_MIPU_LV_S2_IN_META_PTR_OFF) = (uint64_t)(uintptr_t)lv_meta;
+        s2_in[FW_MIPU_LV_S2_IN_GATE_OFF] = 0u;
+        uint64_t s2_regs[8] = { (uint64_t)(uintptr_t)s2_in, (uint64_t)(uintptr_t)out_ptr, 0, 0, 0, 0, 0, 0 };
+        z52_isp_mipu_s2_single_before(s2_regs);
+        assert(*(uint64_t *)(lv_meta + FW_PC_LV_META_CURVE_PTR_OFF) == 0ULL);
+        assert(s2_in[FW_MIPU_LV_S2_IN_GATE_OFF] == 1u); /* forced cache invalidation on first enable */
+        z52_isp_mipu_s2_single_after(s2_regs);
+        assert(*(uint64_t *)(lv_meta + FW_PC_LV_META_CURVE_PTR_OFF) == user_curve_sentinel);
+        assert(s2_in[FW_MIPU_LV_S2_IN_GATE_OFF] == 0u);
+        assert(mp->s2_apply_count > 0u);
+
+        /* 2. Inject-only mode (Z52_MIPU_NPC_BYPASS_2A): Neutral injected, 2A bypassed */
+        uint32_t s2_applies = mp->s2_apply_count;
+        uint32_t curve_inj = mp->s2_curve_inject_count;
+        z52_isp_mipu_set_native_pc_flags(Z52_MIPU_NPC_BYPASS_2A);
+        z52_isp_mipu_s2_single_before(s2_regs);
+        assert(*(uint64_t *)(lv_meta + FW_PC_LV_META_CURVE_PTR_OFF) == 0ULL);
+        z52_isp_mipu_s2_single_after(s2_regs);
+        assert(mp->s2_curve_inject_count == curve_inj + 1u);
+        assert(mp->s2_apply_count == s2_applies);
+        z52_isp_mipu_set_native_pc_flags(0u);
+
+        /* 3. Still BE HEIF bypass: M+0x2FC != 0 -> Stage-0 bypassed, recipe untouched */
+        uint8_t still_r[0x800];
+        uint8_t still_m[0x500];
+        memset(still_r, 0, sizeof(still_r));
+        memset(still_m, 0, sizeof(still_m));
+        *(uint64_t *)(still_r + FW_MIPU_STILL_R_META_OFF) = (uint64_t)(uintptr_t)still_m;
+        *(uint32_t *)(still_m + FW_MIPU_STILL_M_HEIF_OFF) = 1u;
+        memcpy(still_m + FW_PC_STILL_M_RECIPE_OFF, lv_orig_recipe, FW_PC_RECIPE_SIZE);
+        uint64_t still_s0_in[8] = { (uint64_t)(uintptr_t)still_r, 0, 0, 0, 0, 0, 0, 0 };
+        uint64_t still_regs[8] = { (uint64_t)(uintptr_t)still_s0_in, 0, 0, 0, 0, 0, 0, 0 };
+        z52_isp_pc_still_stage0_before(still_regs);
+        assert(mp->still_s0_ok == 0u);
+        assert(memcmp(still_m + FW_PC_STILL_M_RECIPE_OFF, lv_orig_recipe, FW_PC_RECIPE_SIZE) == 0);
+        z52_isp_pc_still_stage0_after(still_regs);
+
+        /* Still BE SDR (HEIF=0): Stage-0 injects Neutral & restores */
+        *(uint32_t *)(still_m + FW_MIPU_STILL_M_HEIF_OFF) = 0u;
+        z52_isp_pc_still_stage0_before(still_regs);
+        assert(mp->still_s0_ok == 1u);
+        assert(memcmp(still_m + FW_PC_STILL_M_RECIPE_OFF, "NEUTRAL", 7u) == 0);
+        z52_isp_pc_still_stage0_after(still_regs);
+        assert(memcmp(still_m + FW_PC_STILL_M_RECIPE_OFF, lv_orig_recipe, FW_PC_RECIPE_SIZE) == 0);
+
+        /* 4. Missing recipe -> full bypass (never apply 2A on unknown base) */
+        z52_isp_mipu_set_native_pc(NULL, lv_orig_recipe);
+        assert(mp->native_pc_recipe_va == 0ULL && mp->native_pc_curve_va == 0ULL);
+        s2_applies = mp->s2_apply_count;
+        z52_isp_pc_lv_stage0_before(regs);
+        assert(mp->lv_s0_ok == 0u);
+        z52_isp_pc_lv_stage0_after(regs);
+        z52_isp_mipu_s2_single_before(s2_regs);
+        assert(s2_in[FW_MIPU_LV_S2_IN_GATE_OFF] == 1u); /* forced reload of stock curve on disable */
+        z52_isp_mipu_s2_single_after(s2_regs);
+        assert(s2_in[FW_MIPU_LV_S2_IN_GATE_OFF] == 0u);
+        assert(mp->s2_apply_count == s2_applies);
+
+        /* 5. OFF restores cleanly */
+        z52_photo_lut_menu_pick(0u);
+        z52_photo_lut_tick();
+        assert(mp->active == 0u);
     }
 
     /* Test JPEG PA dedup TTL & reset on mode switch / tick expiry via low-address mmap below */
@@ -1405,6 +1584,27 @@ int main(void) {
            (uint64_t)(uintptr_t)(z52_lut_photo_slot_ptr(4u) + Z52_ZLUT_V4_HDR_SIZE + 3u * Z52_ZLUT_V4_GRADE_SIZE));
     assert(g_osd_flush_calls == 0u); /* 0%-CPU HW ISP MIPU_LV never touches Format 6 OSD */
 
+    /* v4 base byte +9 must be independent of the title at +16; only 1=Neutral injects, all others passthrough STOCK. */
+    uint8_t *pack = z52_lut_photo_slot_ptr(4u);
+    memcpy(pack + 16, "WL Base", 8);
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_STOCK);
+    pack[9] = 1u; /* Neutral -> Z52_MIPU_BASE_NEUTRAL */
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_NEUTRAL);
+    pack[9] = 2u; /* legacy Flat -> STOCK */
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_STOCK);
+    pack[9] = 5u; /* legacy WL Flat -> STOCK */
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_STOCK);
+    pack[9] = 255u; /* unknown -> STOCK */
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_STOCK);
+    pack[9] = 0u;
+    z52_photo_lut_tick();
+    assert(z52_isp_mipu_ram()->base_profile == Z52_MIPU_BASE_STOCK);
+
     /* 1b. Strength switch (50% = grade[1]) updates fitted_src_va immediately and persists to SNOR Word 3 */
     g_mock_persist_word3 = z52_persist_encode_word(0x99u, (uint16_t)((5u << Z52_PERSIST3_MIST_SHIFT) | (6u << Z52_PERSIST3_GRAIN_SHIFT)));
     /* Writing only Mist/Grain (bits 6..7 == 0) must keep default 100% strength after cold reboot */
@@ -1461,7 +1661,7 @@ int main(void) {
     assert(z52_isp_mipu_ram()->active == 1u);
 
     /* 3. Pure 2A Still Capture MIPU Main (0x15100000) Stage-1 & Stage-2 hardware grading */
-    z52_photo_lut_menu_pick(1u); /* Built-in Cine Teal */
+    z52_photo_lut_menu_pick(1u); /* Built-in Slide 50 */
     g_mock_shoot_mode = 0u;
     g_mock_disp_va_state = 0u;
     z52_photo_lut_tick();
@@ -1475,7 +1675,7 @@ int main(void) {
     memset(still_s1, 0, 0x400u);
     memset(still_s2, 0, FW_MIPU_S2_STILL_MIN_BYTES);
     memset(still_r,  0, 0x800u);
-    memset(still_m,  0, 0x400u);
+    memset(still_m,  0, 0x500u);
     *(uint64_t *)(still_r + FW_MIPU_STILL_R_META_OFF) = (uint64_t)(uintptr_t)still_m;
     *(uint32_t *)(still_m + FW_MIPU_STILL_M_CAT_OFF)  = 3u; /* HSFC+ category */
     *(uint32_t *)(still_m + FW_MIPU_STILL_M_HEIF_OFF) = 0u; /* SDR JPEG */
@@ -1504,11 +1704,15 @@ int main(void) {
 
     uint64_t s1_out_arr[2] = { 0ULL, (uint64_t)(uintptr_t)still_s1 };
     uint64_t s2_out_arr[2] = { (uint64_t)(uintptr_t)still_s2, 0ULL };
-    uint64_t be_in_arr[2]  = { (uint64_t)(uintptr_t)still_r, 0ULL };
+    uint64_t be_in_arr[9]  = { (uint64_t)(uintptr_t)still_r, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL };
+    uint64_t regs_s0[8] = { (uint64_t)(uintptr_t)be_in_arr, 0, 0, 0, 0, 0, 0, 0 };
     uint64_t regs_s1[8] = { 0ULL, (uint64_t)(uintptr_t)s1_out_arr, 0, 0, 0, 0, 0, 0 };
     uint64_t regs_s2[8] = { (uint64_t)(uintptr_t)be_in_arr, (uint64_t)(uintptr_t)s2_out_arr, 0, 0, 0, 0, 0, 0 };
 
-    /* Shot #1 (Backend SDR, full 2A): M1 + RGB65 + CPXS applied, row sums stay 1024 */
+    /* Shot #1 (Backend SDR, Stage-0 native WL Flat + full 2A): M1 + RGB65 + CPXS applied, row sums stay 1024 */
+    z52_isp_pc_still_stage0_before(regs_s0);
+    z52_isp_pc_still_stage0_after(regs_s0);
+    assert(z52_isp_mipu_ram()->still_s0_ok == 1u);
     z52_isp_mipu_still_be_s1_before(regs_s1);
     z52_isp_mipu_still_be_s1_after(regs_s1);
     assert(z52_isp_mipu_ram()->still_be_s1_hits == 1u);

@@ -42,10 +42,12 @@
 #define Z52_MIPU_GRADE_VALID       (1u << 0)
 #define Z52_MIPU_GRADE_MONO        (1u << 1)
 
-/* Non-destructive per-frame Auto Base Picture Control override modes */
+/* Non-destructive per-frame Base Picture Control modes */
 #define Z52_MIPU_BASE_STOCK        0u  /* Respect user's Nikon Picture Control */
-#define Z52_MIPU_BASE_NEUTRAL      1u  /* Force Neutral (PC ID 1) per frame, restore on return */
-#define Z52_MIPU_BASE_FLAT         2u  /* Force Flat (PC ID 7) per frame, restore on return */
+#define Z52_MIPU_BASE_NEUTRAL      1u  /* Full native Stage-0 Neutral (0x03C2) recipe injection */
+
+/* Native PC injection control flags (native_pc_flags @ +0x9DC) */
+#define Z52_MIPU_NPC_BYPASS_2A     (1u << 0) /* Inject native PC only; bypass 2A M1/RGB65/CPXS */
 
 /* Stock snapshot flags per pipe */
 #define Z52_MIPU_SNAP_RGB65        (1u << 0)
@@ -114,14 +116,29 @@ typedef struct z52_isp_mipu_ram {
     uint32_t still_last_cat;       /* +0x9B4: Last observed Backend M+0x000 category */
     uint32_t still_last_heif;      /* +0x9B8: Last observed Backend M+0x2FC HEIF flag */
     uint32_t still_last_flags;     /* +0x9BC: Last observed Still S2 stock dirty mask */
-    uint32_t base_profile;         /* +0x9C0: Z52_MIPU_BASE_* (0=stock, 1=Neutral, 2=Flat) */
-    uint32_t base_override_count;  /* +0x9C4: Per-frame non-destructive PC ID overrides */
-    uint32_t _still_pad[14];       /* +0x9C8..+0x9FF */
+    uint32_t base_profile;         /* +0x9C0: Z52_MIPU_BASE_* (0=stock, 1=Neutral native injection) */
+    uint32_t base_override_count;  /* +0x9C4: Reserved (0; legacy Neutral/Flat override removed) */
+    uint64_t native_pc_recipe_va;  /* +0x9C8: Pointer to 344 B pure-RO native PC recipe */
+    uint64_t native_pc_curve_va;   /* +0x9D0: Pointer to 578 B pure-RO 257-pt curve block */
+    uint32_t native_pc_gen;        /* +0x9D8: Monotonic generation for native PC cache invalidation */
+    uint32_t native_pc_flags;      /* +0x9DC: Z52_MIPU_NPC_* control flags */
+    uint32_t lv_s0_inject_count;   /* +0x9E0: LiveView Stage-0 recipe injections */
+    uint32_t still_s0_inject_count;/* +0x9E4: Still FE/BE Stage-0 recipe injections */
+    uint32_t s2_curve_inject_count;/* +0x9E8: Stage-2 257-pt curve pointer injections */
+    uint32_t native_pc_bypass_count;/* +0x9EC: Native PC bypasses (missing data / contention / HEIF) */
+    uint32_t lv_s0_in_use;         /* +0x9F0: Atomic guard for lv_s0_saved_recipe */
+    uint32_t still_s0_in_use;      /* +0x9F4: Atomic guard for still_s0_saved_recipe */
+    uint32_t lv_npc_last_gen;      /* +0x9F8: Last native_pc_gen applied on LV S2 (0 = stock) */
+    uint32_t still_npc_last_gen;   /* +0x9FC: Last native_pc_gen applied on Still S2 (0 = stock) */
     z52_mipu_pipe_snap_t still_pipe; /* +0xA00..+0xD17 (792 B, Still MIPU stock snapshot) */
-    uint8_t              _tail_pad[40]; /* +0xD18..+0xD3F -> total 3,392 B */
+    uint32_t lv_s0_ok;             /* +0xD18: 1 if last LV Stage-0 injected native PC cleanly */
+    uint32_t still_s0_ok;          /* +0xD1C: 1 if last Still Stage-0 injected native PC cleanly */
+    uint8_t  lv_s0_saved_recipe[FW_PC_RECIPE_SIZE];    /* +0xD20..+0xE77 (344 B) */
+    uint8_t  still_s0_saved_recipe[FW_PC_RECIPE_SIZE]; /* +0xE78..+0xFCF (344 B) */
+    uint8_t  _tail_pad[48];        /* +0xFD0..+0xFFF -> total 4,096 B */
 } z52_isp_mipu_ram_t;
 
-_Static_assert(sizeof(z52_isp_mipu_ram_t) == 3392u, "z52_isp_mipu_ram_t must be 3392 bytes");
+_Static_assert(sizeof(z52_isp_mipu_ram_t) == 4096u, "z52_isp_mipu_ram_t must be 4096 bytes");
 _Static_assert(sizeof(z52_isp_mipu_ram_t) <= Z52_RAM_ISP_MIPU_SIZE,
                "z52_isp_mipu_ram_t exceeds Z52_RAM_ISP_MIPU_SIZE");
 _Static_assert(offsetof(z52_isp_mipu_ram_t, still_enable) == 0x990u, "still_enable offset");
@@ -148,6 +165,19 @@ void z52_isp_mipu_set_still_mask(uint32_t still_mask);
 
 /* Configure non-destructive per-frame Auto Base Picture Control (Z52_MIPU_BASE_*). */
 void z52_isp_mipu_set_base_profile(uint32_t base_profile);
+
+/* Bind pure-RO native Picture Control recipe (344 B) and curve (578 B) for Stage-0/Stage-2 injection.
+ * Passing (NULL, NULL) disables native PC injection and triggers Stage-2 stock curve reload. */
+void z52_isp_mipu_set_native_pc(const uint8_t *recipe_344, const uint8_t *curve_578);
+
+/* Configure native PC injection flags (Z52_MIPU_NPC_*). */
+void z52_isp_mipu_set_native_pc_flags(uint32_t flags);
+
+/* Picture Control Stage-0 HookSpec Callbacks (LV & Still FE/BE, before + after) */
+void z52_isp_pc_lv_stage0_before(uint64_t *regs);
+void z52_isp_pc_lv_stage0_after(uint64_t *regs);
+void z52_isp_pc_still_stage0_before(uint64_t *regs);
+void z52_isp_pc_still_stage0_after(uint64_t *regs);
 
 /* Disable LiveView + Still hardware grading and schedule clean stock table restore. */
 void z52_isp_mipu_clear(void);

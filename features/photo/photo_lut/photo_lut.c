@@ -1,5 +1,6 @@
 #include "photo_lut.h"
 #include "photo_lut_tables.h"
+#include "photo_lut_neutral.h"
 #include "z52_pc_lut_icon.h"
 #include "z52_disp_va.h"
 #include "z52_isp_mipu.h"
@@ -20,19 +21,20 @@
  *       0x40E7538C/5544), preserving full burst/C15/C30 speed and stock RAW/NEF.
  */
 
+_Static_assert(Z52_PHOTO_LUT_COUNT == Z52_PHOTO_LUT_BUILTIN_COUNT, "Regenerate photo LUT tables");
+
 static const char *const k_builtin_slot_names[Z52_PHOTO_LUT_BUILTIN_COUNT] = {
-    "1: Cine Teal",
-    "2: Kodak Warm",
-    "3: B&W High",
+    "1: Slide 50",
+    "2: Neg 400",
 };
 
 static const char *const k_builtin_slot_shorts[Z52_PHOTO_LUT_BUILTIN_COUNT] = {
-    "Teal",
-    "Warm",
-    "B&W",
+    "Slide",
+    "Neg",
 };
 
 static const char *const k_empty_slot_names[Z52_PHOTO_LUT_SLOTS - Z52_PHOTO_LUT_BUILTIN_COUNT] = {
+    "3: (Empty)",
     "4: (Empty)",
     "5: (Empty)",
     "6: (Empty)",
@@ -41,6 +43,7 @@ static const char *const k_empty_slot_names[Z52_PHOTO_LUT_SLOTS - Z52_PHOTO_LUT_
 };
 
 static const char *const k_empty_slot_shorts[Z52_PHOTO_LUT_SLOTS - Z52_PHOTO_LUT_BUILTIN_COUNT] = {
+    "S3",
     "S4",
     "S5",
     "S6",
@@ -271,9 +274,9 @@ static const z52_mipu_grade_t *photo_lut_get_grade(
         return NULL;
     }
     if (out_base) {
-        /* .ZPLUT v4 header offset +19: base_profile (0=stock, 1=Neutral, 2=Flat) */
-        uint8_t bp = pack[19];
-        *out_base = (bp <= Z52_MIPU_BASE_FLAT) ? (uint32_t)bp : Z52_MIPU_BASE_NEUTRAL;
+        /* .ZPLUT v4 header offset +9: base_profile (1=Neutral native injection, 0/other=stock passthrough) */
+        uint8_t bp = pack[Z52_ZLUT_V4_BASE_PROFILE_OFF];
+        *out_base = (bp == Z52_ZLUT_BASE_NEUTRAL) ? Z52_MIPU_BASE_NEUTRAL : Z52_MIPU_BASE_STOCK;
     }
     uint32_t s = (strength <= Z52_PHOTO_LUT_STRENGTH_MAX) ? strength : Z52_PHOTO_LUT_STRENGTH_100;
     return (const z52_mipu_grade_t *)(uintptr_t)(pack + Z52_ZLUT_V4_HDR_SIZE + s * Z52_ZLUT_V4_GRADE_SIZE);
@@ -357,6 +360,11 @@ void z52_photo_lut_tick(void) {
 
     /* Publish host pre-fitted 800 B MIPU 2A grade + non-destructive base profile (0% CPU/frame) */
     uint32_t grade_key = (lv->lut_gen << 2) | (strength & 3u);
+    if (base_prof == Z52_MIPU_BASE_NEUTRAL) {
+        z52_isp_mipu_set_native_pc(k_z52_neutral_recipe, NULL);
+    } else {
+        z52_isp_mipu_set_native_pc(NULL, NULL);
+    }
     z52_isp_mipu_set_base_profile(base_prof);
     z52_isp_mipu_set_grade(grade, grade_key, Z52_MIPU_SHOOT_PHOTO_ONLY);
     z52_core_ram()->osd.active_mask |= Z52_OSD_OWNER_PHOTO_LUT;
@@ -407,6 +415,11 @@ void z52_photo_lut_menu_pick(uint32_t mode) {
         if (grade != NULL) {
             /* Publish pre-fitted grade immediately while in menu so LiveView exit applies on frame 0 */
             uint32_t grade_key = (z52_core_ram()->lv.lut_gen << 2) | (strength & 3u);
+            if (base_prof == Z52_MIPU_BASE_NEUTRAL) {
+                z52_isp_mipu_set_native_pc(k_z52_neutral_recipe, NULL);
+            } else {
+                z52_isp_mipu_set_native_pc(NULL, NULL);
+            }
             z52_isp_mipu_set_base_profile(base_prof);
             z52_isp_mipu_set_grade(grade, grade_key, Z52_MIPU_SHOOT_PHOTO_ONLY);
         } else {
@@ -481,6 +494,11 @@ void z52_photo_lut_strength_menu_pick(uint32_t idx) {
         const z52_mipu_grade_t *grade = photo_lut_get_grade(st, st->mode, idx, &base_prof);
         if (grade != NULL) {
             uint32_t grade_key = (z52_core_ram()->lv.lut_gen << 2) | (idx & 3u);
+            if (base_prof == Z52_MIPU_BASE_NEUTRAL) {
+                z52_isp_mipu_set_native_pc(k_z52_neutral_recipe, NULL);
+            } else {
+                z52_isp_mipu_set_native_pc(NULL, NULL);
+            }
             z52_isp_mipu_set_base_profile(base_prof);
             z52_isp_mipu_set_grade(grade, grade_key, Z52_MIPU_SHOOT_PHOTO_ONLY);
         }

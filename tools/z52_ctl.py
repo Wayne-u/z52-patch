@@ -94,9 +94,9 @@ FC_NAMES = {0: "OFF", 1: "ARRI IRE", 2: "SmallHD"}
 SHUTTER_NAMES = {0: "Stock", 1: "Leica M", 2: "Mech DSLR", 3: "Film Click"}
 LUT_NAMES = {
     0: "OFF",
-    1: "1: Cine Teal",
-    2: "2: Kodak Warm",
-    3: "3: B&W High",
+    1: "1: Slide 50",
+    2: "2: Neg 400",
+    3: "3: (Empty)",
     4: "4: (Empty)",
     5: "5: (Empty)",
     6: "6: (Empty)",
@@ -525,7 +525,7 @@ def normalize_vfs_rel_path(rel_path: str) -> str:
 
 
 def collect_vfs_dir_files(sd_root: Path) -> list[tuple[str, Path]]:
-    """Discover Z52/LUTS/{PHOTO,VIDEO}/*.ZLUT (and .ZLT) under sd_root."""
+    """Discover photo v4 and video v3 LUTs, including FAT short names."""
     root = Path(sd_root)
     if not root.is_dir():
         raise FileNotFoundError(f"SD root directory not found: {root}")
@@ -543,8 +543,10 @@ def collect_vfs_dir_files(sd_root: Path) -> list[tuple[str, Path]]:
                     cand_dir = p
                     break
         if cand_dir.is_dir():
+            suffixes = (".ZLUT", ".ZLT", ".ZLU") if subdir == "VIDEO" else (
+                ".ZPLUT", ".ZPL", ".ZPLU", ".ZLUT", ".ZLT")
             for f in sorted(cand_dir.iterdir(), key=lambda x: x.name.upper()):
-                if f.is_file() and f.suffix.upper() in (".ZLUT", ".ZLT"):
+                if f.is_file() and f.suffix.upper() in suffixes:
                     rel = f"Z52\\LUTS\\{subdir}\\{f.name.upper()}"
                     if rel.upper() not in seen:
                         seen.add(rel.upper())
@@ -1074,9 +1076,8 @@ def main(argv: list[str] | None = None) -> None:
         )
         mode_map: dict[str, int] = {
             "off": 0, "0": 0,
-            "cine_teal": 1, "teal": 1,
-            "kodak_warm": 2, "kodak": 2,
-            "bw_high": 3, "bw": 3,
+            "slide": 1, "slide50": 1,
+            "neg": 2, "neg400": 2,
         }
         for i in range(1, 9):
             mode_map[str(i)] = i
@@ -1084,7 +1085,7 @@ def main(argv: list[str] | None = None) -> None:
             mode_map[f"s{i}"] = i
         if not ns.args:
             print(
-                "Usage: z52_ctl.py lut-set <off|1..8|slot1..slot8|cine_teal|kodak_warm|bw_high|rescan> [...]",
+                "Usage: z52_ctl.py lut-set <off|1..8|slot1..slot8|slide|neg|rescan> [...]",
                 file=sys.stderr,
             )
             sys.exit(2)

@@ -39,6 +39,38 @@
 #define FW_MIPU_MAIN_MMIO_BASE        0x15100000ULL /* dev 0x1CF: Still Capture MIPU */
 #define FW_MIPU_LV_MMIO_BASE          0x15140000ULL /* dev 0x1D0: LiveView MIPU_LV */
 
+/* Picture Control Stage-0 recipe compiler BL sites & callees (before Stage-0.5 / MIPU S1 / S2) */
+#define FW_PC_LV_STAGE0_SITE          0x40E5F2D4ULL /* BL 0x4102B394 (LV single/dual PC Stage-0) */
+#define FW_PC_LV_STAGE0_FN            0x4102B394ULL
+#define FW_PC_STILL_FE_STAGE0_SITE    0x40E61F98ULL /* BL 0x4102C37C (Still FE PC Stage-0) */
+#define FW_PC_STILL_BE_STAGE0_SITE    0x40E75124ULL /* BL 0x4102C37C (Still BE PC Stage-0) */
+#define FW_PC_STILL_STAGE0_FN         0x4102C37CULL
+
+/* Full 0x158-byte Picture Control recipe & 578-byte custom curve block offsets:
+ *   - LV Stage-0 (0x4102B394): x21 = *(u64*)(x0 + 0x00), LV_meta = *(u64*)(x21 + 0xA58),
+ *     recipe = LV_meta + 0x3D0 (0x158 B), curve_ptr = *(u64*)(LV_meta + 0x4F0).
+ *   - Still FE Stage-0 (0x4102C37C, [x0]==0): x21 = *(u64*)(x0 + 0x38), LV_meta = *(u64*)(x21 + 0xA58),
+ *     recipe = LV_meta + 0x3D0 (0x158 B), curve_ptr = *(u64*)(LV_meta + 0x4F0).
+ *   - Still BE Stage-0 (0x4102C37C, [x0]!=0): R = *(u64*)(x0 + 0x00), M = *(u64*)(R + 0x710),
+ *     recipe = M + 0x300 (0x158 B), curve_ptr = *(u64*)(M + 0x420).
+ *   - S2 curve pointer: LV S2 (0x4102BCFC/BE14) reads [*(u64*)(x0+0x08) + 0x4F0];
+ *     Still S2 (0x4102CC88) reads [*(u64*)(R+0x710) + 0x420] when R!=0 else [*(u64*)(*(u64*)(x0+0x40)+0xA58) + 0x4F0].
+ *   - S2 257-pt curve cache gate: LV S2 gate = *(u8*)(x0 + 0x38), Still S2 gate = *(u8*)(x0 + 0x30). */
+#define FW_PC_RECIPE_SIZE             0x0158u
+#define FW_PC_RECIPE_CURVE_PTR_OFF    0x0120u
+#define FW_PC_RECIPE_CURVE_GEN_OFF    0x0128u
+#define FW_PC_CURVE_BLOCK_SIZE        578u          /* 64 B header + 257 x u16 LE points */
+#define FW_PC_LV_OBJ_META_OFF         0x0A58u
+#define FW_PC_LV_META_RECIPE_OFF      0x03D0u
+#define FW_PC_LV_META_CURVE_PTR_OFF   0x04F0u       /* 0x3D0 + 0x120 */
+#define FW_PC_STILL_FE_X0_LV_OBJ_OFF  0x0038u       /* Stage-0 [x0+0x38] when [x0]==0 */
+#define FW_PC_STILL_S2_X0_LV_OBJ_OFF  0x0040u       /* Stage-2 [x0+0x40] when [x0]==0 */
+#define FW_PC_STILL_M_RECIPE_OFF      0x0300u
+#define FW_PC_STILL_M_CURVE_PTR_OFF   0x0420u       /* 0x300 + 0x120 */
+#define FW_MIPU_LV_S2_IN_META_PTR_OFF 0x0008u
+#define FW_MIPU_LV_S2_IN_GATE_OFF     0x0038u
+#define FW_MIPU_STILL_S2_IN_GATE_OFF  0x0030u
+
 /* LiveView-ONLY ISP Color Parameter Builder BL Sites & Callees */
 #define FW_MIPU_LV_S1_SINGLE_SITE     0x40E5F74CULL /* BL 0x4102B80C (LV Stage 1 single-pipe) */
 #define FW_MIPU_LV_S1_SINGLE_FN       0x4102B80CULL
@@ -113,18 +145,5 @@
 
 /* Stock .data 65-point identity ramp (0, 64, ..., 4095) for verification */
 #define FW_MIPU_STOCK_RGB65_ID_VA     0x0A029C8D28ULL
-
-/* Picture Control ID offsets inside S1/S2 input parameter blocks (verified 0x410EE0A4/0x410F328C):
- *   - S1 (LV single/dual & Still FE/BE): pc_s1 = *(u64*)(x0 + 0x08), u32 pc_id @ pc_s1 + 0x118
- *   - S2 (LV single/dual)              : pc_s2 = *(u64*)(x0 + 0x30), u8  pc_id @ pc_s2 + 0x46
- *   - S2 (Still FE/BE)                 : pc_s2 = *(u64*)(x0 + 0x28), u8  pc_id @ pc_s2 + 0x46
- *   - Table 0x0A02AD6860 (0x410EE188)  : ID 1 = Neutral (clean sRGB + 1.0x color), ID 7 = Flat */
-#define FW_MIPU_S1_IN_PC_PTR_OFF      0x0008u
-#define FW_MIPU_S1_PC_ID_OFF          0x0118u
-#define FW_MIPU_LV_S2_IN_PC_PTR_OFF   0x0030u
-#define FW_MIPU_STILL_S2_IN_PC_PTR_OFF 0x0028u
-#define FW_MIPU_S2_PC_ID_OFF          0x0046u
-#define FW_MIPU_PC_ID_NEUTRAL         1u
-#define FW_MIPU_PC_ID_FLAT            7u
 
 #endif /* Z52_ISP_MIPU_ADDRS_H */

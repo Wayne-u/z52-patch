@@ -141,6 +141,8 @@ FW_FUNCS: dict[str, int] = {
     "fw_settings_save":   0x40D6F958,
     "fw_prop_set_batch":  0x403F8D74,  # FSFR OK @ 0x4057B5B0
     # EXPEED 7 ISP MIPU_LV LiveView & MIPU Still Capture color parameter builders
+    "fw_pc_lv_stage0":      0x4102B394,  # LiveView Picture Control Stage-0 recipe compiler
+    "fw_pc_still_stage0":   0x4102C37C,  # Still FE/BE Picture Control Stage-0 recipe compiler
     "fw_mipu_lv_s1_single": 0x4102B80C,  # MIPU_LV Stage-1 single-pipe M1 CMAT builder
     "fw_mipu_lv_s1_dual":   0x4102B910,  # MIPU_LV Stage-1 dual-pipe M1 CMAT builder
     "fw_mipu_lv_s2_single": 0x4102BCFC,  # MIPU_LV Stage-2 single-pipe RGB65+CPXS builder
@@ -249,6 +251,9 @@ FW_HOOKS: dict[
     "settings_save":  (0x40FE6AB8, FW_FUNCS["fw_settings_save"]),
     "lv_disp_submit": (0x402D5C28, FW_FUNCS["fw_disp_lv_submit"]),
     "lv_disp_task_submit": (0x402BF514, FW_FUNCS["fw_disp_lv_task_submit"], "b_call"),
+    "pc_lv_stage0":      (0x40E5F2D4, FW_FUNCS["fw_pc_lv_stage0"]),
+    "pc_still_fe_stage0": (0x40E61F98, FW_FUNCS["fw_pc_still_stage0"]),
+    "pc_still_be_stage0": (0x40E75124, FW_FUNCS["fw_pc_still_stage0"]),
     "mipu_lv_s1_single": (0x40E5F74C, FW_FUNCS["fw_mipu_lv_s1_single"]),
     "mipu_lv_s1_dual":   (0x40E5F724, FW_FUNCS["fw_mipu_lv_s1_dual"]),
     "mipu_lv_s2_single": (0x40E5F8FC, FW_FUNCS["fw_mipu_lv_s2_single"]),
@@ -503,6 +508,11 @@ FW_DATA = SimpleNamespace(
     JPEG_KICK_FN=0x40C0D800,
 
     # EXPEED 7 ISP MIPU_LV LiveView & MIPU Still Capture Color Parameter Builder Hooks
+    PC_LV_STAGE0_SITE=0x40E5F2D4,
+    PC_LV_STAGE0_FN=0x4102B394,
+    PC_STILL_FE_STAGE0_SITE=0x40E61F98,
+    PC_STILL_BE_STAGE0_SITE=0x40E75124,
+    PC_STILL_STAGE0_FN=0x4102C37C,
     MIPU_LV_S1_SINGLE_SITE=0x40E5F74C,
     MIPU_LV_S1_SINGLE_FN=0x4102B80C,
     MIPU_LV_S1_DUAL_SITE=0x40E5F724,

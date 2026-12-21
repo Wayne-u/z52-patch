@@ -137,8 +137,8 @@ class TestNrawOpengateFeature(unittest.TestCase):
         # Verify every OpenGate hook site is covered by a matching resident Loader v2 slot & physical call site
         self.assertEqual(LOADER_MAX_SLOTS, 64)
         self.assertEqual(LOADER_MAX_SUBS, 3)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 51)
-        self.assertEqual(len(LOADER_CALL_SITES), 95)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 53)
+        self.assertEqual(len(LOADER_CALL_SITES), 98)
 
         by_site: dict[int, dict[str, tuple[int, str, str]]] = {}
         for s in specs:

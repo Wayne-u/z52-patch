@@ -38,7 +38,7 @@
 | **视频曲线** | **Multi-Log (`log`)** | 在 N-Log 基础上新增 **S-Log3** / **Log3G10** 录制曲线，已用 40 色色卡完成 ΔE00 校准 |
 | **视频监看** | **8 槽视频监看 LUT (`log_lut`)** | 内置 Rec.709 + SD 槽 `2–8`（`.ZLUT v3`）；Log 走 DISP Mode-1，SDR 走 Mode-0，机内免算 |
 | **视频拍摄** | **N-RAW OpenGate (`nraw_opengate`)** | 解锁 FX `6K`/`4K` 的 `3:2` OpenGate 与 `16:9` N-RAW（`24p`/`25p`/`30p`），提供 4 档码率（`Normal`/`Basic`/`Low`/`Fine`）、兼容保存及 MP4 代理 SAR 修正（`27:32`） |
-| **照片调色** | **8 槽照片 3D LUT (`photo_lut`)** | 内置 `Cine Teal`、`Kodak Warm`、`B&W High`（槽 `1–3`）；SD 槽 `1–8` 使用 `17³` `.ZPLUT v4`（可覆盖内置槽）；`MIPU_LV` 取景与静照 `MIPU 2A` 硬件调色（零 CPU 拟合），支持 `25%`/`50%`/`75%`/`100%` 强度、自动 `Neutral`/`Flat` 底色与 HUD `[PC] LUT` 图标 |
+| **照片调色** | **8 槽照片 3D LUT (`photo_lut`)** | 内置 `Slide 50`、`Neg 400`（槽 `1–2`）；SD 槽 `1–8` 使用 `.ZPLUT v4`（可覆盖内置槽）；`MIPU_LV` 取景与静照 `MIPU 2A` 硬件调色（零 CPU 拟合），支持 `25%`/`50%`/`75%`/`100%` 强度、自动 `Neutral`/`Flat` 底色与 HUD `[PC] LUT` 图标 |
 | **照片效果** | **柔光与胶片颗粒 (`photo_fx`)** | 白柔/黑柔（`1/4`、`1/2`、`1`）与胶片颗粒（Fuji 400 / HP5，`Low`/`Med`/`High`）；槽 53/17 保留帧实时取景预览、16 像素 NEON 内核与单拍 JPEG 预编码；Assist 下方 OSD 徽标 `(MIST)`/`(GRN)`/`(M+G)`；HSFC+ C15/C30 自动旁路取景预览、徽标与 JPEG，切回其他释放模式后恢复 |
 | **静照连拍** | **零重压缩 RAW 预拍 (`raw_precapture`)** | 在 `C15`/`C30` 下解锁零重压缩 HE `RAW+NORMAL` / `RAW` 预拍，联动原生图像品质、释放模式与 `d3` 预拍时长 |
 | **取景辅助** | **实时取景伪色 (`false_color`)** | 支持 `ARRI IRE` / `SmallHD IRE`，60 FPS 实时渲染（开启时自动暂停视频监看 LUT） |
@@ -106,7 +106,7 @@ Z52/
 ├── WL.PATCH                动态补丁（与机身 Loader v2 的 loader_id 严格配对）
 ├── WL.SKIP                 可选：存在时跳过补丁并透传原厂（常驻 Loader 仍保留）
 └── LUTS/
-    ├── PHOTO/LUT01.ZPLUT   照片 3D LUT 槽 1–8（.ZPLUT v4，可覆盖内置槽 1–3 或填充槽 4–8）
+    ├── PHOTO/LUT01.ZPLUT   照片 3D LUT 槽 1–8（.ZPLUT v4，可覆盖内置槽 1–2 或填充槽 3–8）
     └── VIDEO/LUT02.ZLUT    视频监看 LUT 槽 2–8（.ZLUT v3）
 ```
 
@@ -123,7 +123,7 @@ Z52/
 
 | 机身路径 | 选项与行为 |
 | --- | --- |
-| 照片拍摄 → `Photo LUT` | `OFF` 或槽 `1–8`；槽 `1–3` 内置 `Cine Teal`、`Kodak Warm`、`B&W High`（外部 `.ZPLUT v4` 可覆盖），槽 `4–8` 使用 SD 卡文件 |
+| 照片拍摄 → `Photo LUT` | `OFF` 或槽 `1–8`；槽 `1–2` 内置 `Slide 50`、`Neg 400`（外部 `.ZPLUT v4` 可覆盖），槽 `3–8` 使用 SD 卡文件 |
 | 照片拍摄 → `LUT strength` | `25%`、`50%`、`75%`、`100%`（随 SNOR Word 3 掉电保存） |
 | 照片拍摄 → `Mist filter` | 两行面板：第一行 `Type` 循环 `OFF`/`White`/`Black`，第二行 `Strength` 循环 `1/4`、`1/2`、`1`；预览与 JPEG 共用强度，C15/C30 下不显示预览与徽标 |
 | 照片拍摄 → `Film grain` | 两行面板：第一行 `Style` 循环 `OFF`/`Fuji 400`/`HP5`，第二行 `Strength` 循环 `Low`/`Med`/`High`；动态颗粒预览随新帧换种子，C15/C30 下不显示预览与徽标 |
@@ -140,7 +140,9 @@ Z52/
 
 ## 准备 LUT 与快门音
 
-照片槽 `1–8` 使用 `17³` `.ZPLUT v4`（3,264 B，电脑端从原始 `.cube` 预拟合四档 MIPU 2A 硬件参数），视频槽 `2–8` 使用 `17³` `.ZLUT v3`（15,251 B，电脑端预拟合 448 B DISP 硬件参数包），机内无需再算。以 SD 根目录作为 `-o` 参数，工具会自动创建对应子目录：
+内置两槽（Slide 50 / Neg 400）与 `tools/cube2zlut.py` 默认使用原生 Neutral（`0x03C2`）Stage-0 完整配方注入，自动隔离机身优化校准与云创滤镜。旧 NEF 可以通过 [nx-jpeg](tools/nx-jpeg/README.md) 批量导出原尺寸 16 位 TIFF。
+
+照片槽 `1–8` 使用 `.ZPLUT v4`（3,264 B，电脑端从原始 `.cube` 预拟合四档 MIPU 2A 硬件参数），视频槽 `2–8` 使用 `17³` `.ZLUT v3`（15,251 B，电脑端预拟合 448 B DISP 硬件参数包），机内无需再算。以 SD 根目录作为 `-o` 参数，工具会自动创建对应子目录：
 
 ```bash
 # 照片 3D LUT（槽 1–8）

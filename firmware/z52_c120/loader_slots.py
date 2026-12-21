@@ -112,7 +112,24 @@ LOADER_SLOT_DEFS: tuple[dict[str, object], ...] = (
         "orig_sym": "fw_og_reduced_geom",
         "hooks": ("og_reduced_0", "og_reduced_1", "og_reduced_2", "og_reduced_3", "og_reduced_4"),
     },
-    # Sparse holes: 12..15 (merged into slot 11 og_reduced)
+    # ---- Picture Control Stage-0 Recipe Compiler Slots (IDs 12, 13; 3 physical sites) ----
+    {
+        "id": 12,
+        "name": "pc_lv_stage0",
+        "mode": "single",
+        "tramp_kind": "call",
+        "orig_sym": "fw_pc_lv_stage0",
+        "hooks": ("pc_lv_stage0",),
+    },
+    {
+        "id": 13,
+        "name": "pc_still_stage0",
+        "mode": "shared",
+        "tramp_kind": "call",
+        "orig_sym": "fw_pc_still_stage0",
+        "hooks": ("pc_still_fe_stage0", "pc_still_be_stage0"),
+    },
+    # Sparse holes: 14..15 (merged into slot 11 og_reduced)
     {
         "id": 16,
         "name": "og_plan",

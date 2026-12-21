@@ -18,6 +18,13 @@ from z52patch.menu_gen import MenuItemSpec
 
 FEAT_DIR = Path(__file__).resolve().parent
 
+# Verified Z5 II C1.20 Picture Control Stage-0 recipe compiler call sites (before Stage-0.5 / MIPU S1 / S2)
+PC_LV_STAGE0_CALL_VA = getattr(FW_DATA, "PC_LV_STAGE0_SITE", 0x40E5F2D4)
+PC_LV_STAGE0_CALLEE_VA = getattr(FW_DATA, "PC_LV_STAGE0_FN", 0x4102B394)
+PC_STILL_FE_STAGE0_CALL_VA = getattr(FW_DATA, "PC_STILL_FE_STAGE0_SITE", 0x40E61F98)
+PC_STILL_BE_STAGE0_CALL_VA = getattr(FW_DATA, "PC_STILL_BE_STAGE0_SITE", 0x40E75124)
+PC_STILL_STAGE0_CALLEE_VA = getattr(FW_DATA, "PC_STILL_STAGE0_FN", 0x4102C37C)
+
 # Verified Z5 II C1.20 EXPEED 7 ISP MIPU_LV LiveView call sites (from z52_isp_mipu_addrs.h)
 MIPU_LV_S1_SINGLE_CALL_VA = getattr(FW_DATA, "MIPU_LV_S1_SINGLE_SITE", 0x40E5F74C)
 MIPU_LV_S1_SINGLE_CALLEE_VA = getattr(FW_DATA, "MIPU_LV_S1_SINGLE_FN", 0x4102B80C)
@@ -90,6 +97,55 @@ class PhotoLutFeature(Feature):
 
     def hooks(self) -> list[HookSpec]:
         return [
+            # Stage-0 native Picture Control recipe injection (LV & Still FE/BE, before Stage-0.5 / S1 / S2)
+            HookSpec(
+                target_va=PC_LV_STAGE0_CALL_VA,
+                orig_callee=PC_LV_STAGE0_CALLEE_VA,
+                fn="z52_isp_pc_lv_stage0_before",
+                stage="before",
+                priority=50,
+                purpose="LV Picture Control Stage-0 native recipe swap-in",
+            ),
+            HookSpec(
+                target_va=PC_LV_STAGE0_CALL_VA,
+                orig_callee=PC_LV_STAGE0_CALLEE_VA,
+                fn="z52_isp_pc_lv_stage0_after",
+                stage="after",
+                priority=50,
+                purpose="LV Picture Control Stage-0 native recipe restore",
+            ),
+            HookSpec(
+                target_va=PC_STILL_FE_STAGE0_CALL_VA,
+                orig_callee=PC_STILL_STAGE0_CALLEE_VA,
+                fn="z52_isp_pc_still_stage0_before",
+                stage="before",
+                priority=50,
+                purpose="Still FE Picture Control Stage-0 native recipe swap-in",
+            ),
+            HookSpec(
+                target_va=PC_STILL_FE_STAGE0_CALL_VA,
+                orig_callee=PC_STILL_STAGE0_CALLEE_VA,
+                fn="z52_isp_pc_still_stage0_after",
+                stage="after",
+                priority=50,
+                purpose="Still FE Picture Control Stage-0 native recipe restore",
+            ),
+            HookSpec(
+                target_va=PC_STILL_BE_STAGE0_CALL_VA,
+                orig_callee=PC_STILL_STAGE0_CALLEE_VA,
+                fn="z52_isp_pc_still_stage0_before",
+                stage="before",
+                priority=50,
+                purpose="Still BE Picture Control Stage-0 native recipe swap-in",
+            ),
+            HookSpec(
+                target_va=PC_STILL_BE_STAGE0_CALL_VA,
+                orig_callee=PC_STILL_STAGE0_CALLEE_VA,
+                fn="z52_isp_pc_still_stage0_after",
+                stage="after",
+                priority=50,
+                purpose="Still BE Picture Control Stage-0 native recipe restore",
+            ),
             # Path A: 0%-CPU EXPEED 7 ISP MIPU_LV LiveView-only hooks (4 sites x before/after)
             HookSpec(
                 target_va=MIPU_LV_S1_SINGLE_CALL_VA,

@@ -20,6 +20,10 @@ PYTHONPATH="$deps" python3 -B tools/research/d0_static_closure.py --emulate
 rm -rf "$deps"
 ```
 
+### NX Studio 宿主验证
+
+[nx-jpeg](../tools/nx-jpeg/README.md) 的独立测试需要 Pillow。运行 `python3 -m unittest discover -s tools/nx-jpeg/tests -v`。替身测试只验证调用与输出契约。
+
 ## QEMU 快速验证
 
 先按[构建步骤](../README.md)生成所需文件。默认工作区为 `~/z52-qemu-build`，需已有 `qemu-z63/build/qemu-system-aarch64` 和 `run_z52/nand_z52.img`。下例使用本地测试图 `build/colorchecker.raw`，也可省略 `--raw` 使用工作区已有的 `bars.raw`。
@@ -265,3 +269,9 @@ with tempfile.NamedTemporaryFile() as f:
     Path(f.name).write_bytes(header + segment + code + bytes(64) + section)
     subprocess.run(["llvm-objdump-21", "-d", f.name], check=True)
 ```
+
+### 照片 LUT 自动底色回归
+
+在 C1.20 上用 `python3 tools/research/still_s2_curves.py --emulate` 核对原厂 S2 的 ID 读取。宿主测试用旧指针哨兵检查取景单路、双路与静照 FE、BE。
+
+无头 QEMU 载入同版动态补丁，等待照片取景并启用功能。在无同名外部文件时依次选择 1、2、3，再用 QSD2 加载外部 `--wl-flat` 槽 4，最后 OFF。对照 MIPU 页 +0x008 的 active，预期 1、1、0、1、0。真实 WL Flat 对照包启用时 +0x9C0 应为 0（保留输入），+0x040 的 800 字节需匹配该槽的强度参数。禁用后底色字段可保留上一次请求，active 为 0 时不执行覆盖。该验证不涵盖实机成片。

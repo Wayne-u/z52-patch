@@ -33,16 +33,16 @@ STOCK_MAIN_BI = ROOT / "unpacked_z52" / "eg2270_0120i0.bi"
 class TestLoaderBoundary(unittest.TestCase):
     """Section 6A: Frozen Loader v2 boundary, ABI v2, 44 sparse logical / 82 physical sites, and FAT32 fallback."""
 
-    def test_canonical_v2_51_logical_95_physical_slots_and_semantics(self) -> None:
+    def test_canonical_v2_53_logical_98_physical_slots_and_semantics(self) -> None:
         self.assertEqual(LOADER_ABI_VERSION, 2)
         self.assertEqual(LOADER_MAX_SLOTS, 64)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 51)
-        self.assertEqual(len(LOADER_CALL_SITES), 95)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 53)
+        self.assertEqual(len(LOADER_CALL_SITES), 98)
 
         ids = [s.id for s in LOADER_HOOK_SLOTS]
         self.assertEqual(ids, sorted(ids))
-        self.assertEqual(len(set(ids)), 51)
-        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 51)
+        self.assertEqual(len(set(ids)), 53)
+        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 53)
 
         # Slot 19 must call stock og_plan_type_mov directly (no resident 6K fallback)
         slot19 = LOADER_SLOT_BY_ID[19]

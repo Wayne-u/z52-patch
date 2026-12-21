@@ -12,12 +12,11 @@
 #define Z52_PHOTO_LUT_VERSION       2u
 
 #define Z52_PHOTO_LUT_SLOTS         8u
-#define Z52_PHOTO_LUT_BUILTIN_COUNT 3u
+#define Z52_PHOTO_LUT_BUILTIN_COUNT 2u
 
 #define Z52_PHOTO_LUT_MODE_OFF      0u
-#define Z52_PHOTO_LUT_MODE_CINE     1u  /* Slot 1 (built-in fallback: Cine Teal) */
-#define Z52_PHOTO_LUT_MODE_KODAK    2u  /* Slot 2 (built-in fallback: Kodak Warm) */
-#define Z52_PHOTO_LUT_MODE_BW       3u  /* Slot 3 (built-in fallback: B&W High) */
+#define Z52_PHOTO_LUT_MODE_SLIDE    1u
+#define Z52_PHOTO_LUT_MODE_NEG      2u
 #define Z52_PHOTO_LUT_MODE_MAX      8u
 
 #define Z52_PHOTO_LUT_STRENGTH_25   0u

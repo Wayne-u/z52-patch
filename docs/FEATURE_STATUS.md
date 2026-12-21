@@ -15,7 +15,7 @@
 | `ui_zh` | 简体中文界面与英文 ASCII 字库修正 | 通过 | 通过 | 通过 | [菜单](reference/UI_MENU.md#中日文界面下的-ascii-标签字库fw_lang_en--1) |
 | `log` | Multi-Log 录制曲线：N-Log / S-Log3 / Log3G10，已用 40 色色卡做 ΔE00 校准 | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#视频录制曲线) |
 | `log_lut` | 8 槽视频监看 LUT（内置 Rec.709 + `.ZLUT v3`），Log 走 DISP Mode-1，SDR 走 Mode-0 | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#视频监看) |
-| `photo_lut` | 8 槽照片 2A LUT（`.ZPLUT` v4，6-DOF `CPXS` + `M1` CIEDE2000 拟合、25/50/75/100% 强度、逐帧无损自动 `Neutral`/`Flat` 底色、`BE_RECPC` 批冻结、HUD 优化校准图标替换为 `[PC] LUT`） | 通过 | 通过（含自动底色与强度切换） | 2A 单拍/连拍/预拍通过（v4 强度/自动底色/HUD 待测） | [ISP](reference/ISP_COLOR.md#照片预览) |
+| `photo_lut` | 8 槽照片 2A LUT（`.ZPLUT` v4，6-DOF `CPXS` + `M1` CIEDE2000 联合拟合、25/50/75/100% 强度、内置 Slide 50 / Neg 400 与 `cube2zlut.py` 默认启用 `base_profile=1` 原生 Stage-0 Neutral `0x03C2` 完整 `0x158` B 配方注入与 Stage-2 曲线隔离、返回即还原且隔离云创滤镜/用户 NP3、`BE_RECPC` 批冻结、HUD 优化校准图标替换为 `[PC] LUT`） | 通过（含 Stage-0/S2 注入） | 未测（用户实机验证） | 2A 单拍/连拍/预拍通过；Stage-0 隔离云创滤镜实机已验证；原生 Neutral 完整成片待实机确认 | [ISP](reference/ISP_COLOR.md#照片预览) |
 | `photo_fx` | 白柔/黑柔光滤镜（`1/4`、`1/2`、`1`）与胶片颗粒（Fuji 400 / HP5 三档）：支持实时取景监看（槽 53 处理队列保留帧、16 像素 NEON 叠加内核、槽 17 复核并提交、动态颗粒）与单拍 JPEG 预编码（槽 0/1，HSFC+ 自动旁路），Assist 下方独立 OSD 徽标 `(MIST)`/`(GRN)`/`(M+G)`；HSFC+ C15/C30 下同时旁路取景预览与徽标，切回其他模式自动恢复 | 通过（含 C15/C30 禁用与恢复） | 通过（含 C15/C30 帧计数冻结、状态清零及徽标清除/恢复） | 通过（柔光、HP5 高及叠加均稳定无闪烁，保留约一帧延迟；C15/C30 取景旁路待实机确认） | [ISP](reference/ISP_COLOR.md#伪色与-jpeg) |
 | `false_color` | ARRI IRE / SmallHD IRE 实时取景伪色，60 FPS | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#伪色与-jpeg) |
 | `shutter_sound` | 48 kHz 16-bit 立体声自定义电子快门音（3 个内置预设） | 通过 | 通过 | 通过 | [PITFALLS](PITFALLS.md#p-aud-01-电子快门无声) |
@@ -59,8 +59,8 @@
 
 | 资源 | 容量 | 当前占用 | 余量 | 说明 |
 | --- | ---: | ---: | ---: | --- |
-| Loader 逻辑槽 | 64 槽 | 51 槽（95 个物理点） | 13 槽 | 槽 19、62 保留原厂语义；槽 3/4/7/9 为 Still MIPU |
-| Loader 代码洞（`0x408D4000..0x408FFFFF`） | 180,224 B | 24,632 B | 155,592 B | 门控、FS、持久化、版本页、跳板 |
+| Loader 逻辑槽 | 64 槽 | 53 槽（98 个物理点） | 11 槽 | 槽 19、62 保留原厂语义；槽 3/4/7/9 为 Still MIPU；槽 12/13 为 PC Stage-0 |
+| Loader 代码洞（`0x408D4000..0x408FFFFF`） | 180,224 B | 24,840 B | 155,384 B | 门控、FS、持久化、版本页、跳板 |
 | Loader 状态页（`+0xF000`） | 4,096 B | 3,552 B | 544 B | `st`/`ticks`/`hooks`/`api`/守卫 |
 | 功能区 State RAM（`+0x0100..+0xCFFF`） | 52,992 B | 52,864 B（止 `+0xCF80`） | 128 B | 见下表 |
 | 驱动专属 RAM（`+0xD000..+0xEFFF`） | 8,192 B | `MIPU_LV` + `DISP_VA` 各 4 KiB | 0 | 功能区禁入 |
@@ -77,9 +77,9 @@
 | `log_lut` | 512 | 43、44、63 | W2 4–7 | 视频 `0x105 → 0x114` |
 | `ui_zh` | 0 | — | — | — |
 | `shutter_sound` | 8,192 | — | W1 2–3 | 设定 `0x2D5 → 0x2D7` |
-| `photo_lut` | 512 | 3、4、7、9、43、49–52 | W2 0–3；W3 6–7 | 照片 `0x01A → 0x0BC`（`Photo LUT` 直选列表、`LUT strength` 四档） |
+| `photo_lut` | 512 | 3、4、7、9、12、13、43、49–52 | W2 0–3；W3 6–7 | 照片 `0x01A → 0x0BC`（`Photo LUT` 直选列表、`LUT strength` 四档） |
 | `photo_fx` | 192 | 0、1、17、53 | W3 0–2、3–5 | 照片 `0x01A → 0x0BC`（`Mist filter` / `Film grain` 两行循环面板） |
 | `nraw_opengate` | 32,592 | 24 个：2、5、6、8、11、16、19、20、25–28、37、45、47、54–62 | W1 6–7、10–11；W2 8–12 | 原生 `0x111`、`0x113` |
 | `raw_precapture` | 5,888 | 30–42 | — | 原生 `0x01A`、`0x02D` |
 
-槽号取自同版 `gen/z52_wl_entry.c`，`full` 共注册 82 个回调。槽 37 由 `nraw_opengate` 与 `raw_precapture` 共享。
+槽号取自同版 `gen/z52_wl_entry.c`，`full` 共注册 86 个回调。槽 37 由 `nraw_opengate` 与 `raw_precapture` 共享。

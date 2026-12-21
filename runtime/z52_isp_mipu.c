@@ -251,9 +251,25 @@ static void mipu_init_if_needed(volatile z52_isp_mipu_ram_t *st) {
     st->still_last_cat       = 0u;
     st->still_last_heif      = 0u;
     st->still_last_flags     = 0u;
+    st->base_profile         = Z52_MIPU_BASE_STOCK;
+    st->base_override_count  = 0u;
+    st->native_pc_recipe_va  = 0ULL;
+    st->native_pc_curve_va   = 0ULL;
+    st->native_pc_gen        = 1u;
+    st->native_pc_flags      = 0u;
+    st->lv_s0_inject_count   = 0u;
+    st->still_s0_inject_count = 0u;
+    st->s2_curve_inject_count = 0u;
+    st->native_pc_bypass_count = 0u;
+    st->lv_s0_in_use         = 0u;
+    st->still_s0_in_use      = 0u;
+    st->lv_npc_last_gen      = 0u;
+    st->still_npc_last_gen   = 0u;
     st->still_pipe.snap_flags  = 0u;
     st->still_pipe.applied_gen = 0u;
     st->still_pipe.was_applied = 0u;
+    st->lv_s0_ok             = 0u;
+    st->still_s0_ok          = 0u;
     mipu_dmb_ishst();
     st->magic = Z52_ISP_MIPU_MAGIC;
 }
@@ -694,9 +710,44 @@ void z52_isp_mipu_set_still_mask(uint32_t still_mask) {
 void z52_isp_mipu_set_base_profile(uint32_t base_profile) {
     volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
     mipu_init_if_needed(st);
-    uint32_t bp = (base_profile <= Z52_MIPU_BASE_FLAT) ? base_profile : Z52_MIPU_BASE_STOCK;
+    uint32_t bp = (base_profile == Z52_MIPU_BASE_NEUTRAL)
+        ? Z52_MIPU_BASE_NEUTRAL : Z52_MIPU_BASE_STOCK;
     if (st->base_profile != bp) {
         st->base_profile = bp;
+        st->grade_gen++;
+        st->native_pc_gen++;
+        mipu_dmb_ishst();
+    }
+}
+
+void z52_isp_mipu_set_native_pc(const uint8_t *recipe_344, const uint8_t *curve_578) {
+    volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
+    mipu_init_if_needed(st);
+    uint64_t rva = (uint64_t)(uintptr_t)recipe_344;
+    uint64_t cva = (uint64_t)(uintptr_t)curve_578;
+    /* Reject curve without recipe; recipe-only (curve_578 == NULL, e.g. stock Neutral) is valid */
+    if (rva == 0ULL && cva != 0ULL) {
+        cva = 0ULL;
+        st->native_pc_bypass_count++;
+    }
+    if (st->native_pc_recipe_va != rva || st->native_pc_curve_va != cva) {
+        st->native_pc_recipe_va = rva;
+        st->native_pc_curve_va  = cva;
+        st->native_pc_gen++;
+        st->grade_gen++;
+        if (rva == 0ULL) {
+            st->lv_s0_ok    = 0u;
+            st->still_s0_ok = 0u;
+        }
+        mipu_dmb_ishst();
+    }
+}
+
+void z52_isp_mipu_set_native_pc_flags(uint32_t flags) {
+    volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
+    mipu_init_if_needed(st);
+    if (st->native_pc_flags != flags) {
+        st->native_pc_flags = flags;
         st->grade_gen++;
         mipu_dmb_ishst();
     }
@@ -705,9 +756,14 @@ void z52_isp_mipu_set_base_profile(uint32_t base_profile) {
 void z52_isp_mipu_clear(void) {
     volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
     mipu_init_if_needed(st);
-    if (st->active != 0u) {
+    if (st->active != 0u || st->native_pc_recipe_va != 0ULL || st->native_pc_curve_va != 0ULL) {
         st->active = 0u;
+        st->native_pc_recipe_va = 0ULL;
+        st->native_pc_curve_va  = 0ULL;
+        st->lv_s0_ok            = 0u;
+        st->still_s0_ok         = 0u;
         st->grade_gen++;
+        st->native_pc_gen++;
         mipu_dmb_ishst();
     }
 }
@@ -780,12 +836,36 @@ static void mipu_compose_m1_cmat(
     }
 }
 
+static inline int mipu_native_pc_ready(volatile const z52_isp_mipu_ram_t *st) {
+    return (st->base_profile == Z52_MIPU_BASE_NEUTRAL &&
+            st->native_pc_recipe_va != 0ULL) ? 1 : 0;
+}
+
+/* Returns 1 if 2A M1/RGB65/CPXS grading is allowed to apply for this path.
+ * Never apply 2A grade on an unknown base when native Neutral was requested but
+ * Stage-0 injection was unavailable or failed, or when BYPASS_2A is set. */
+static inline int mipu_grade_allowed(volatile const z52_isp_mipu_ram_t *st, int is_still) {
+    if ((st->native_pc_flags & Z52_MIPU_NPC_BYPASS_2A) != 0u) {
+        return 0;
+    }
+    if (st->base_profile == Z52_MIPU_BASE_NEUTRAL) {
+        if (!mipu_native_pc_ready(st)) {
+            return 0;
+        }
+        uint32_t ok = is_still ? st->still_s0_ok : st->lv_s0_ok;
+        if (ok == 0u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void mipu_apply_s1_pipe(uint64_t out_s1, uint32_t col_off) {
     if (!mipu_ptr_valid(out_s1, FW_MIPU_S1_MIN_BYTES)) {
         return;
     }
     volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
-    if (!mipu_is_active_now(st)) {
+    if (!mipu_is_active_now(st) || !mipu_grade_allowed(st, 0)) {
         return;
     }
     mipu_compose_m1_cmat(st, out_s1, col_off);
@@ -832,7 +912,7 @@ static void mipu_apply_s2_pipe(
         pipe->snap_flags |= Z52_MIPU_SNAP_CPXS;
     }
 
-    int active = mipu_is_active_now(st);
+    int active = mipu_is_active_now(st) && mipu_grade_allowed(st, 0);
     uint32_t cur_gen = st->grade_gen;
 
     /* 2. Inactive -> restore stock tables once if hardware previously held a custom grade */
@@ -949,21 +1029,26 @@ static void mipu_apply_s2_pipe(
     st->s2_apply_count++;
 }
 
-/* ---- Non-Destructive Per-Frame Auto Base Picture Control Override ----
- * Temporarily substitutes Neutral (ID 1) or Flat (ID 7) inside the caller's
- * S1/S2 input parameter block before Nikon's builder executes, and restores the
- * exact original Picture Control ID immediately in after(). User menu, SNOR,
- * i-menu badge, and NEF MakerNotes remain 100% untouched; turning LUT OFF
- * restores the user's Picture Control on the very next frame.
- * Stashes (field_va, orig_pc_id) in trampoline-preserved regs[4..5]. */
+static inline void mipu_copy_bytes_vol(volatile uint8_t *dst, volatile const uint8_t *src, uint32_t n) {
+    for (uint32_t i = 0u; i < n; i++) {
+        dst[i] = src[i];
+    }
+}
 
-static inline int mipu_target_base_pc(
-    volatile const z52_isp_mipu_ram_t *st, int is_still, uint32_t path_bit, uint32_t *out_pc_id) {
+/* ---- Native Picture Control Stage-0 & Stage-2 Injection ----
+ * Stage 0 (0x4102B394 LV / 0x4102C37C Still FE & BE) compiles the 0x158-byte
+ * Picture Control recipe into pc_s1 (884 B) and pc_s2 (134 B) BEFORE Stage 0.5,
+ * Stage 1, and Stage 2. Temporarily swapping the task metadata's 0x158-byte
+ * recipe during Stage 0 and curve_ptr (+0x4F0 / +0x420) during Stage 2 yields
+ * 100% authentic native WL Flat processing while keeping user NP3, SNOR, and
+ * NEF MakerNotes completely untouched. */
+
+static inline int mipu_native_pc_env_ok(volatile const z52_isp_mipu_ram_t *st, int is_still) {
     if (!mipu_is_active_now(st)) {
         return 0;
     }
     if (is_still) {
-        if ((st->still_enable & path_bit) == 0u) {
+        if ((st->still_enable & (Z52_MIPU_STILL_EN_FE | Z52_MIPU_STILL_EN_BE)) == 0u) {
             return 0;
         }
         uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
@@ -971,82 +1056,255 @@ static inline int mipu_target_base_pc(
             return 0;
         }
     }
-    uint32_t bp = st->base_profile;
-    if (bp == Z52_MIPU_BASE_NEUTRAL) {
-        *out_pc_id = FW_MIPU_PC_ID_NEUTRAL;
-        return 1;
-    }
-    if (bp == Z52_MIPU_BASE_FLAT) {
-        *out_pc_id = FW_MIPU_PC_ID_FLAT;
-        return 1;
-    }
-    return 0;
+    return 1;
 }
 
-static inline void mipu_pc_override_s1_before(uint64_t *regs, int is_still, uint32_t path_bit) {
-    regs[4] = 0ULL;
-    regs[5] = 0ULL;
-    volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
-    uint32_t target_pc = 0u;
-    if (!mipu_target_base_pc(st, is_still, path_bit, &target_pc)) {
-        return;
-    }
-    if (!mipu_ptr_valid(regs[0], FW_MIPU_S1_IN_PC_PTR_OFF + 8ULL)) {
-        return;
-    }
-    uint64_t pc_s1 = *(volatile const uint64_t *)(uintptr_t)(regs[0] + FW_MIPU_S1_IN_PC_PTR_OFF);
-    if (!mipu_ptr_valid(pc_s1, FW_MIPU_S1_PC_ID_OFF + 4ULL)) {
-        return;
-    }
-    uint64_t field_va = pc_s1 + FW_MIPU_S1_PC_ID_OFF;
-    uint32_t orig_pc = *(volatile const uint32_t *)(uintptr_t)field_va;
-    if (orig_pc != target_pc) {
-        regs[4] = field_va;
-        regs[5] = (uint64_t)orig_pc;
-        *(volatile uint32_t *)(uintptr_t)field_va = target_pc;
-        st->base_override_count++;
-    }
-}
+static inline void mipu_stage0_swap_in(
+    uint64_t *regs, volatile z52_isp_mipu_ram_t *st, uint64_t recipe_va, int is_still) {
+    volatile uint32_t *lock_p = is_still ? &st->still_s0_in_use : &st->lv_s0_in_use;
+    volatile uint32_t *ok_p   = is_still ? &st->still_s0_ok     : &st->lv_s0_ok;
+    volatile uint8_t  *save_p = is_still ? st->still_s0_saved_recipe : st->lv_s0_saved_recipe;
 
-static inline void mipu_pc_restore_s1_after(uint64_t *regs) {
-    if (regs[4] != 0ULL) {
-        *(volatile uint32_t *)(uintptr_t)regs[4] = (uint32_t)regs[5];
-        regs[4] = 0ULL;
+    if (!mipu_ptr_valid(recipe_va, FW_PC_RECIPE_SIZE)) {
+        *ok_p = 0u;
+        st->native_pc_bypass_count++;
+        return;
+    }
+    if (__atomic_exchange_n(lock_p, 1u, __ATOMIC_ACQUIRE) != 0u) {
+        *ok_p = 0u;
+        st->native_pc_bypass_count++;
+        return;
+    }
+    volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)recipe_va;
+    const uint8_t    *src = (const uint8_t *)(uintptr_t)st->native_pc_recipe_va;
+    mipu_copy_bytes_vol(save_p, dst, FW_PC_RECIPE_SIZE);
+    mipu_copy_bytes_vol(dst, src, FW_PC_RECIPE_SIZE);
+    *(volatile uint64_t *)(uintptr_t)(recipe_va + FW_PC_RECIPE_CURVE_PTR_OFF) = st->native_pc_curve_va;
+    *(volatile uint32_t *)(uintptr_t)(recipe_va + FW_PC_RECIPE_CURVE_GEN_OFF) =
+        (st->native_pc_curve_va != 0ULL) ? st->native_pc_gen : 0u;
+    regs[4] = recipe_va;
+    regs[5] = 1ULL;
+    *ok_p = 1u;
+    if (is_still) {
+        st->still_s0_inject_count++;
+    } else {
+        st->lv_s0_inject_count++;
     }
 }
 
-static inline void mipu_pc_override_s2_before(
-    uint64_t *regs, uint32_t pc_ptr_off, int is_still, uint32_t path_bit, int force_bypass) {
-    regs[4] = 0ULL;
-    regs[5] = 0ULL;
-    if (force_bypass) {
+static inline void mipu_stage0_restore(uint64_t *regs, int is_still) {
+    if (regs[4] == 0ULL || regs[5] == 0ULL) {
         return;
     }
     volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
-    uint32_t target_pc = 0u;
-    if (!mipu_target_base_pc(st, is_still, path_bit, &target_pc)) {
-        return;
-    }
-    if (!mipu_ptr_valid(regs[0], (uint64_t)pc_ptr_off + 8ULL)) {
-        return;
-    }
-    uint64_t pc_s2 = *(volatile const uint64_t *)(uintptr_t)(regs[0] + (uint64_t)pc_ptr_off);
-    if (!mipu_ptr_valid(pc_s2, FW_MIPU_S2_PC_ID_OFF + 1ULL)) {
-        return;
-    }
-    uint64_t field_va = pc_s2 + FW_MIPU_S2_PC_ID_OFF;
-    uint8_t orig_pc = *(volatile const uint8_t *)(uintptr_t)field_va;
-    if ((uint32_t)orig_pc != target_pc) {
-        regs[4] = field_va;
-        regs[5] = (uint64_t)orig_pc;
-        *(volatile uint8_t *)(uintptr_t)field_va = (uint8_t)target_pc;
-        st->base_override_count++;
-    }
+    volatile uint8_t  *save_p = is_still ? st->still_s0_saved_recipe : st->lv_s0_saved_recipe;
+    volatile uint32_t *lock_p = is_still ? &st->still_s0_in_use : &st->lv_s0_in_use;
+    mipu_copy_bytes_vol((volatile uint8_t *)(uintptr_t)regs[4], save_p, FW_PC_RECIPE_SIZE);
+    __atomic_store_n(lock_p, 0u, __ATOMIC_RELEASE);
+    regs[4] = 0ULL;
+    regs[5] = 0ULL;
 }
 
-static inline void mipu_pc_restore_s2_after(uint64_t *regs) {
+void z52_isp_pc_lv_stage0_before(uint64_t *regs) {
+    regs[4] = 0ULL;
+    regs[5] = 0ULL;
+    volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
+    mipu_init_if_needed(st);
+    if (st->base_profile != Z52_MIPU_BASE_NEUTRAL) {
+        st->lv_s0_ok = 0u;
+        return;
+    }
+    if (!mipu_native_pc_env_ok(st, 0)) {
+        st->lv_s0_ok = 0u;
+        return;
+    }
+    if (!mipu_native_pc_ready(st)) {
+        st->lv_s0_ok = 0u;
+        st->native_pc_bypass_count++;
+        return;
+    }
+    if (!mipu_ptr_valid(regs[0], 8ULL)) {
+        st->lv_s0_ok = 0u;
+        st->native_pc_bypass_count++;
+        return;
+    }
+    uint64_t lv_obj = *(volatile const uint64_t *)(uintptr_t)regs[0];
+    if (!mipu_ptr_valid(lv_obj, FW_PC_LV_OBJ_META_OFF + 8ULL)) {
+        st->lv_s0_ok = 0u;
+        st->native_pc_bypass_count++;
+        return;
+    }
+    uint64_t lv_meta = *(volatile const uint64_t *)(uintptr_t)(lv_obj + FW_PC_LV_OBJ_META_OFF);
+    if (!mipu_ptr_valid(lv_meta, FW_PC_LV_META_RECIPE_OFF + FW_PC_RECIPE_SIZE)) {
+        st->lv_s0_ok = 0u;
+        st->native_pc_bypass_count++;
+        return;
+    }
+    mipu_stage0_swap_in(regs, st, lv_meta + FW_PC_LV_META_RECIPE_OFF, 0);
+}
+
+void z52_isp_pc_lv_stage0_after(uint64_t *regs) {
+    mipu_stage0_restore(regs, 0);
+}
+
+void z52_isp_pc_still_stage0_before(uint64_t *regs) {
+    regs[4] = 0ULL;
+    regs[5] = 0ULL;
+    volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
+    mipu_init_if_needed(st);
+    if (st->base_profile != Z52_MIPU_BASE_NEUTRAL) {
+        st->still_s0_ok = 0u;
+        return;
+    }
+    if (!mipu_native_pc_env_ok(st, 1)) {
+        st->still_s0_ok = 0u;
+        return;
+    }
+    if (!mipu_native_pc_ready(st)) {
+        st->still_s0_ok = 0u;
+        st->native_pc_bypass_count++;
+        return;
+    }
+    if (!mipu_ptr_valid(regs[0], FW_PC_STILL_FE_X0_LV_OBJ_OFF + 8ULL)) {
+        st->still_s0_ok = 0u;
+        st->native_pc_bypass_count++;
+        return;
+    }
+    uint64_t still_r = *(volatile const uint64_t *)(uintptr_t)regs[0];
+    uint64_t recipe_va = 0ULL;
+    if (still_r != 0ULL) {
+        /* Still Backend: R -> M = [R + 0x710], bypass HEIF (M + 0x2FC != 0), recipe @ M + 0x300 */
+        if (!mipu_ptr_valid(still_r, FW_MIPU_STILL_R_META_OFF + 8ULL)) {
+            st->still_s0_ok = 0u;
+            st->native_pc_bypass_count++;
+            return;
+        }
+        uint64_t meta_m = *(volatile const uint64_t *)(uintptr_t)(still_r + FW_MIPU_STILL_R_META_OFF);
+        if (!mipu_ptr_valid(meta_m, FW_PC_STILL_M_RECIPE_OFF + FW_PC_RECIPE_SIZE)) {
+            st->still_s0_ok = 0u;
+            st->native_pc_bypass_count++;
+            return;
+        }
+        uint32_t heif = *(volatile const uint32_t *)(uintptr_t)(meta_m + FW_MIPU_STILL_M_HEIF_OFF);
+        if (heif != 0u) {
+            st->still_s0_ok = 0u;
+            st->native_pc_bypass_count++;
+            return;
+        }
+        recipe_va = meta_m + FW_PC_STILL_M_RECIPE_OFF;
+    } else {
+        /* Still Frontend: [x0]==0 -> lv_obj = [x0 + 0x38] -> lv_meta = [lv_obj + 0xA58] -> +0x3D0 */
+        uint64_t lv_obj = *(volatile const uint64_t *)(uintptr_t)(regs[0] + FW_PC_STILL_FE_X0_LV_OBJ_OFF);
+        if (!mipu_ptr_valid(lv_obj, FW_PC_LV_OBJ_META_OFF + 8ULL)) {
+            st->still_s0_ok = 0u;
+            st->native_pc_bypass_count++;
+            return;
+        }
+        uint64_t lv_meta = *(volatile const uint64_t *)(uintptr_t)(lv_obj + FW_PC_LV_OBJ_META_OFF);
+        if (!mipu_ptr_valid(lv_meta, FW_PC_LV_META_RECIPE_OFF + FW_PC_RECIPE_SIZE)) {
+            st->still_s0_ok = 0u;
+            st->native_pc_bypass_count++;
+            return;
+        }
+        recipe_va = lv_meta + FW_PC_LV_META_RECIPE_OFF;
+    }
+    mipu_stage0_swap_in(regs, st, recipe_va, 1);
+}
+
+void z52_isp_pc_still_stage0_after(uint64_t *regs) {
+    mipu_stage0_restore(regs, 1);
+}
+
+/* Stage-2 257-point custom curve pointer & cache-invalidation gate injection.
+ * Uses trampoline-preserved regs[4..5] for (curve_ptr_va, orig_curve_ptr) and
+ * regs[2..3] for (gate_va, orig_gate). */
+static inline int mipu_native_curve_s2_before(
+    uint64_t *regs, int is_still, uint32_t path_bit, int force_bypass) {
+    regs[2] = 0ULL;
+    regs[3] = 0ULL;
+    volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
+    volatile uint32_t *last_gen_p = is_still ? &st->still_npc_last_gen : &st->lv_npc_last_gen;
+    uint32_t gate_off = is_still ? FW_MIPU_STILL_S2_IN_GATE_OFF : FW_MIPU_LV_S2_IN_GATE_OFF;
+
+    int want_native = (!force_bypass) &&
+                      (st->base_profile == Z52_MIPU_BASE_NEUTRAL) &&
+                      mipu_native_pc_ready(st) &&
+                      mipu_native_pc_env_ok(st, is_still) &&
+                      ((!is_still) || ((st->still_enable & path_bit) != 0u)) &&
+                      ((is_still ? st->still_s0_ok : st->lv_s0_ok) != 0u);
+
+    if (!want_native) {
+        /* Transitioning OFF from native PC: force Stage-2 gate=1 once so stock 0x410F584C
+         * reloads the user's original 257-pt curve / tone curve into MIPU SRAM. */
+        if (*last_gen_p != 0u && mipu_ptr_valid(regs[0], (uint64_t)gate_off + 1ULL)) {
+            uint64_t gate_va = regs[0] + (uint64_t)gate_off;
+            regs[2] = gate_va;
+            regs[3] = (uint64_t)(*(volatile const uint8_t *)(uintptr_t)gate_va);
+            *(volatile uint8_t *)(uintptr_t)gate_va = 1u;
+            *last_gen_p = 0u;
+        }
+        return 0;
+    }
+
+    uint64_t curve_ptr_va = 0ULL;
+    if (!is_still) {
+        if (mipu_ptr_valid(regs[0], FW_MIPU_LV_S2_IN_META_PTR_OFF + 8ULL)) {
+            uint64_t lv_meta = *(volatile const uint64_t *)(uintptr_t)(regs[0] + FW_MIPU_LV_S2_IN_META_PTR_OFF);
+            if (mipu_ptr_valid(lv_meta, FW_PC_LV_META_CURVE_PTR_OFF + 8ULL)) {
+                curve_ptr_va = lv_meta + FW_PC_LV_META_CURVE_PTR_OFF;
+            }
+        }
+    } else {
+        if (mipu_ptr_valid(regs[0], FW_PC_STILL_S2_X0_LV_OBJ_OFF + 8ULL)) {
+            uint64_t still_r = *(volatile const uint64_t *)(uintptr_t)regs[0];
+            if (still_r != 0ULL) {
+                if (mipu_ptr_valid(still_r, FW_MIPU_STILL_R_META_OFF + 8ULL)) {
+                    uint64_t meta_m = *(volatile const uint64_t *)(uintptr_t)(still_r + FW_MIPU_STILL_R_META_OFF);
+                    if (mipu_ptr_valid(meta_m, FW_PC_STILL_M_CURVE_PTR_OFF + 8ULL)) {
+                        curve_ptr_va = meta_m + FW_PC_STILL_M_CURVE_PTR_OFF;
+                    }
+                }
+            } else {
+                uint64_t lv_obj = *(volatile const uint64_t *)(uintptr_t)(regs[0] + FW_PC_STILL_S2_X0_LV_OBJ_OFF);
+                if (mipu_ptr_valid(lv_obj, FW_PC_LV_OBJ_META_OFF + 8ULL)) {
+                    uint64_t lv_meta = *(volatile const uint64_t *)(uintptr_t)(lv_obj + FW_PC_LV_OBJ_META_OFF);
+                    if (mipu_ptr_valid(lv_meta, FW_PC_LV_META_CURVE_PTR_OFF + 8ULL)) {
+                        curve_ptr_va = lv_meta + FW_PC_LV_META_CURVE_PTR_OFF;
+                    }
+                }
+            }
+        }
+    }
+
+    if (curve_ptr_va == 0ULL) {
+        st->native_pc_bypass_count++;
+        return 0;
+    }
+
+    uint64_t orig_ptr = *(volatile const uint64_t *)(uintptr_t)curve_ptr_va;
+    regs[4] = curve_ptr_va;
+    regs[5] = orig_ptr;
+    *(volatile uint64_t *)(uintptr_t)curve_ptr_va = st->native_pc_curve_va;
+    st->s2_curve_inject_count++;
+
+    uint32_t cur_npc_gen = st->native_pc_gen;
+    if (*last_gen_p != cur_npc_gen && mipu_ptr_valid(regs[0], (uint64_t)gate_off + 1ULL)) {
+        uint64_t gate_va = regs[0] + (uint64_t)gate_off;
+        regs[2] = gate_va;
+        regs[3] = (uint64_t)(*(volatile const uint8_t *)(uintptr_t)gate_va);
+        *(volatile uint8_t *)(uintptr_t)gate_va = 1u;
+        *last_gen_p = cur_npc_gen;
+    }
+    return 1;
+}
+
+static inline void mipu_native_curve_s2_after(uint64_t *regs) {
+    if (regs[2] != 0ULL) {
+        *(volatile uint8_t *)(uintptr_t)regs[2] = (uint8_t)regs[3];
+        regs[2] = 0ULL;
+    }
     if (regs[4] != 0ULL) {
-        *(volatile uint8_t *)(uintptr_t)regs[4] = (uint8_t)regs[5];
+        *(volatile uint64_t *)(uintptr_t)regs[4] = regs[5];
         regs[4] = 0ULL;
     }
 }
@@ -1054,8 +1312,8 @@ static inline void mipu_pc_restore_s2_after(uint64_t *regs) {
 /* ---- LiveView-ONLY HookSpec Callbacks ----
  * All 4 stock callees take only (x0, x1); z52patch/hooks.py preserves regs[2..7]
  * across the original call, so before() stashes output struct pointers in regs[6..7]
- * and auto-base-profile restore info in regs[4..5] on the trampoline's stack frame
- * (100% reentrant, zero shared scratch). */
+ * and native Stage-2 curve/gate restore info in regs[2..5] on the trampoline's stack
+ * frame (100% reentrant, zero shared scratch). */
 
 void z52_isp_mipu_s1_single_before(uint64_t *regs) {
     regs[6] = 0ULL;
@@ -1063,11 +1321,9 @@ void z52_isp_mipu_s1_single_before(uint64_t *regs) {
     if (mipu_ptr_valid(regs[1], 16ULL)) {
         regs[6] = *(volatile const uint64_t *)(uintptr_t)(regs[1] + 8ULL);
     }
-    mipu_pc_override_s1_before(regs, 0, 0u);
 }
 
 void z52_isp_mipu_s1_single_after(uint64_t *regs) {
-    mipu_pc_restore_s1_after(regs);
     if (regs[6] != 0ULL) {
         mipu_apply_s1_pipe(regs[6], FW_MIPU_S1_PRIMARY_COL_OFF);
     }
@@ -1080,11 +1336,9 @@ void z52_isp_mipu_s1_dual_before(uint64_t *regs) {
         regs[6] = *(volatile const uint64_t *)(uintptr_t)(regs[1] + 8ULL);
         regs[7] = *(volatile const uint64_t *)(uintptr_t)(regs[1] + 16ULL);
     }
-    mipu_pc_override_s1_before(regs, 0, 0u);
 }
 
 void z52_isp_mipu_s1_dual_after(uint64_t *regs) {
-    mipu_pc_restore_s1_after(regs);
     if (regs[6] != 0ULL) {
         mipu_apply_s1_pipe(regs[6], FW_MIPU_S1_PRIMARY_COL_OFF);
     }
@@ -1094,16 +1348,18 @@ void z52_isp_mipu_s1_dual_after(uint64_t *regs) {
 }
 
 void z52_isp_mipu_s2_single_before(uint64_t *regs) {
+    regs[4] = 0ULL;
+    regs[5] = 0ULL;
     regs[6] = 0ULL;
     regs[7] = 0ULL;
     if (mipu_ptr_valid(regs[1], 8ULL)) {
         regs[6] = *(volatile const uint64_t *)(uintptr_t)regs[1];
     }
-    mipu_pc_override_s2_before(regs, FW_MIPU_LV_S2_IN_PC_PTR_OFF, 0, 0u, 0);
+    mipu_native_curve_s2_before(regs, 0, 0u, 0);
 }
 
 void z52_isp_mipu_s2_single_after(uint64_t *regs) {
-    mipu_pc_restore_s2_after(regs);
+    mipu_native_curve_s2_after(regs);
     if (regs[6] != 0ULL) {
         mipu_apply_s2_pipe(
             0u, regs[6],
@@ -1113,17 +1369,19 @@ void z52_isp_mipu_s2_single_after(uint64_t *regs) {
 }
 
 void z52_isp_mipu_s2_dual_before(uint64_t *regs) {
+    regs[4] = 0ULL;
+    regs[5] = 0ULL;
     regs[6] = 0ULL;
     regs[7] = 0ULL;
     if (mipu_ptr_valid(regs[1], 16ULL)) {
         regs[6] = *(volatile const uint64_t *)(uintptr_t)regs[1];
         regs[7] = *(volatile const uint64_t *)(uintptr_t)(regs[1] + 8ULL);
     }
-    mipu_pc_override_s2_before(regs, FW_MIPU_LV_S2_IN_PC_PTR_OFF, 0, 0u, 0);
+    mipu_native_curve_s2_before(regs, 0, 0u, 0);
 }
 
 void z52_isp_mipu_s2_dual_after(uint64_t *regs) {
-    mipu_pc_restore_s2_after(regs);
+    mipu_native_curve_s2_after(regs);
     if (regs[6] != 0ULL) {
         mipu_apply_s2_pipe(
             0u, regs[6],
@@ -1161,7 +1419,7 @@ static void mipu_apply_still_s1(uint64_t out_s1, uint32_t path_bit) {
     }
     volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
     mipu_init_if_needed(st);
-    if (!mipu_still_env_ok(st, path_bit)) {
+    if (!mipu_still_env_ok(st, path_bit) || !mipu_grade_allowed(st, 1)) {
         return;
     }
     if ((st->still_enable & Z52_MIPU_STILL_EN_M1) == 0u) {
@@ -1214,7 +1472,8 @@ static void mipu_apply_still_s2(uint64_t out_s2, uint32_t path_bit, int force_by
     uint32_t mask = st->still_enable;
     int en_rgb65 = ((mask & Z52_MIPU_STILL_EN_RGB65) != 0u) ? 1 : 0;
     int en_cpxs  = ((mask & Z52_MIPU_STILL_EN_CPXS) != 0u) ? 1 : 0;
-    int active   = (!force_bypass) && mipu_still_env_ok(st, path_bit) && (en_rgb65 || en_cpxs);
+    int active   = (!force_bypass) && mipu_still_env_ok(st, path_bit) &&
+                   mipu_grade_allowed(st, 1) && (en_rgb65 || en_cpxs);
     uint32_t cur_gen = st->grade_gen;
 
     /* 2. Inactive or bypassed -> restore stock tables once if MIPU SRAM held custom grade */
@@ -1348,17 +1607,17 @@ void z52_isp_mipu_still_fe_s1_before(uint64_t *regs) {
     if (mipu_ptr_valid(regs[1], 16ULL)) {
         regs[6] = *(volatile const uint64_t *)(uintptr_t)(regs[1] + 8ULL);
     }
-    mipu_pc_override_s1_before(regs, 1, Z52_MIPU_STILL_EN_FE);
 }
 
 void z52_isp_mipu_still_fe_s1_after(uint64_t *regs) {
-    mipu_pc_restore_s1_after(regs);
     if (regs[6] != 0ULL) {
         mipu_apply_still_s1(regs[6], Z52_MIPU_STILL_EN_FE);
     }
 }
 
 void z52_isp_mipu_still_fe_s2_before(uint64_t *regs) {
+    regs[4] = 0ULL;
+    regs[5] = 0ULL;
     regs[6] = 0ULL;
     regs[7] = 0ULL;
     volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
@@ -1367,11 +1626,11 @@ void z52_isp_mipu_still_fe_s2_before(uint64_t *regs) {
     if (mipu_ptr_valid(regs[1], 8ULL)) {
         regs[6] = *(volatile const uint64_t *)(uintptr_t)regs[1];
     }
-    mipu_pc_override_s2_before(regs, FW_MIPU_STILL_S2_IN_PC_PTR_OFF, 1, Z52_MIPU_STILL_EN_FE, 0);
+    mipu_native_curve_s2_before(regs, 1, Z52_MIPU_STILL_EN_FE, 0);
 }
 
 void z52_isp_mipu_still_fe_s2_after(uint64_t *regs) {
-    mipu_pc_restore_s2_after(regs);
+    mipu_native_curve_s2_after(regs);
     if (regs[6] != 0ULL) {
         mipu_apply_still_s2(regs[6], Z52_MIPU_STILL_EN_FE, 0);
     }
@@ -1386,17 +1645,17 @@ void z52_isp_mipu_still_be_s1_before(uint64_t *regs) {
     if (mipu_ptr_valid(regs[1], 16ULL)) {
         regs[6] = *(volatile const uint64_t *)(uintptr_t)(regs[1] + 8ULL);
     }
-    mipu_pc_override_s1_before(regs, 1, Z52_MIPU_STILL_EN_BE);
 }
 
 void z52_isp_mipu_still_be_s1_after(uint64_t *regs) {
-    mipu_pc_restore_s1_after(regs);
     if (regs[6] != 0ULL) {
         mipu_apply_still_s1(regs[6], Z52_MIPU_STILL_EN_BE);
     }
 }
 
 void z52_isp_mipu_still_be_s2_before(uint64_t *regs) {
+    regs[4] = 0ULL;
+    regs[5] = 0ULL;
     regs[6] = 0ULL;
     regs[7] = 0ULL;
     volatile z52_isp_mipu_ram_t *st = z52_isp_mipu_ram();
@@ -1418,11 +1677,11 @@ void z52_isp_mipu_still_be_s2_before(uint64_t *regs) {
             }
         }
     }
-    mipu_pc_override_s2_before(regs, FW_MIPU_STILL_S2_IN_PC_PTR_OFF, 1, Z52_MIPU_STILL_EN_BE, is_heif);
+    mipu_native_curve_s2_before(regs, 1, Z52_MIPU_STILL_EN_BE, is_heif);
 }
 
 void z52_isp_mipu_still_be_s2_after(uint64_t *regs) {
-    mipu_pc_restore_s2_after(regs);
+    mipu_native_curve_s2_after(regs);
     if (regs[6] == 0ULL) {
         return;
     }

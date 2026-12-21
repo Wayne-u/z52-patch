@@ -138,28 +138,34 @@ class TestWlPatchFormat(unittest.TestCase):
 
 
 class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
-    def test_canonical_51_logical_95_physical_slots_sparse_ids_and_holes(self) -> None:
+    def test_canonical_53_logical_98_physical_slots_sparse_ids_and_holes(self) -> None:
         self.assertEqual(LOADER_MAX_SLOTS, 64)
         self.assertEqual(LOADER_MAX_SUBS, 3)
-        self.assertEqual(len(LOADER_HOOK_SLOTS), 51)
-        self.assertEqual(len(LOADER_CALL_SITES), 95)
-        self.assertEqual(len(LOADER_SLOT_BY_VA), 95)
+        self.assertEqual(len(LOADER_HOOK_SLOTS), 53)
+        self.assertEqual(len(LOADER_CALL_SITES), 98)
+        self.assertEqual(len(LOADER_SLOT_BY_VA), 98)
 
-        # 13 unassigned sparse holes (64 - 51), e.g. slot 10!
+        # 11 unassigned sparse holes (64 - 53), e.g. slot 10!
         holes = [i for i in range(LOADER_MAX_SLOTS) if i not in LOADER_SLOT_BY_ID]
-        self.assertEqual(len(holes), 13)
+        self.assertEqual(len(holes), 11)
         self.assertIn(10, holes)
         self.assertNotIn(3, holes)
         self.assertNotIn(4, holes)
         self.assertNotIn(7, holes)
         self.assertNotIn(9, holes)
+        self.assertNotIn(12, holes)
+        self.assertNotIn(13, holes)
         self.assertNotIn(62, holes)
         self.assertNotIn(63, holes)
         self.assertNotIn(19, holes)
         self.assertEqual((LOADER_VALID_SLOT_MASK >> 62) & 1, 1)
         self.assertEqual((LOADER_VALID_SLOT_MASK >> 63) & 1, 1)
         self.assertEqual((LOADER_VALID_SLOT_MASK >> 10) & 1, 0)
-        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 51)
+        self.assertEqual(LOADER_VALID_SLOT_MASK.bit_count(), 53)
+        self.assertEqual(
+            [LOADER_SLOT_BY_ID[i].name for i in (12, 13)],
+            ["pc_lv_stage0", "pc_still_stage0"],
+        )
         self.assertEqual(
             [LOADER_SLOT_BY_ID[i].name for i in (3, 4, 7, 9)],
             ["mipu_still_fe_s1", "mipu_still_fe_s2", "mipu_still_be_s1", "mipu_still_be_s2"],
@@ -288,12 +294,12 @@ class TestLoaderV2SlotsAndGroupResolution(unittest.TestCase):
             verify_loader_slots_against_image(img, (bad_cs,))
 
     def test_group_subscription_resolution_invariants(self) -> None:
-        # 1. Full preset resolves 162 physical HookSpecs -> exactly 82 logical registrations
+        # 1. Full preset resolves 168 physical HookSpecs -> exactly 86 logical registrations
         full_feats = resolve_features(list(PRESETS["full"]))
         phys_count = sum(len(f.hooks()) for f in full_feats)
-        self.assertEqual(phys_count, 162)
+        self.assertEqual(phys_count, 168)
         used_slots, hook_regs = resolve_dynamic_hook_registrations(full_feats, slots=LOADER_HOOK_SLOTS)
-        self.assertEqual(len(hook_regs), 82)
+        self.assertEqual(len(hook_regs), 86)
         self.assertIn("og_cls", used_slots)
         self.assertIn("og_plan", used_slots)
         self.assertIn("og_plan_type_mov", used_slots)
@@ -661,7 +667,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             res = verify_loader_manifest(p_v2, required_slots=["jpeg_kick_0", "og_cls", "tdec_e_rel", "settings_save"])
             self.assertEqual(
                 (res.schema_version, res.abi_version, res.api_size, res.slot_count, res.slot_valid_mask, res.baseline_source),
-                (2, 2, LOADER_API_STRUCT_SIZE, 51, LOADER_VALID_SLOT_MASK, "manifest_only"),
+                (2, 2, LOADER_API_STRUCT_SIZE, 53, LOADER_VALID_SLOT_MASK, "manifest_only"),
             )
             ctl_meta = z52_ctl._read_loader_manifest_meta(p_v2)
             self.assertIsNotNone(ctl_meta)
@@ -782,8 +788,8 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(built_doc["abi_version"], 2)
             self.assertEqual(built_doc["api_size"], LOADER_API_STRUCT_SIZE)
             self.assertEqual(built_doc["target"], LOADER_TARGET)
-            self.assertEqual(built_doc["slot_count"], 51)
-            self.assertEqual(built_doc["physical_site_count"], 95)
+            self.assertEqual(built_doc["slot_count"], 53)
+            self.assertEqual(built_doc["physical_site_count"], 98)
             self.assertEqual(int(built_doc["slot_valid_mask"], 16), LOADER_VALID_SLOT_MASK)
             self.assertNotEqual(int(built_doc["loader_id"], 16), 0)
             for sym in built_doc["symbols"]:
@@ -828,7 +834,7 @@ class TestH1AndV2ManifestPairingAndAtomicPublish(unittest.TestCase):
             self.assertEqual(pm_a["header"]["loader_id"], built_doc["loader_id"])
             self.assertEqual(pm_a["header"]["data_size"], 0)
             self.assertEqual(pm_a["header"]["bss_size"], 0)
-            self.assertEqual(len(pm_a["hooks"]), 82)
+            self.assertEqual(len(pm_a["hooks"]), 86)
             self.assertTrue(pm_a["pairing"]["verified_against_loader_main"])
             entry = (sd_a / "gen" / "z52_wl_entry.c").read_text(encoding="utf-8")
             self.assertIn("api->register_hook(17u, 1u, z52_photo_fx_lv_disp_after)", entry)

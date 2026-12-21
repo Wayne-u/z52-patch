@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Convert Adobe .cube 3D LUT files (17^3, 33^3, 65^3) into compact 17^3 YCbCr->YCbCr tables.
+"""Convert Adobe .cube 3D LUT files for Z5 II photo and video hardware.
 
 Supports:
+  - Four quantized MIPU 2A grades per photo .ZPLUT v4 (3,264 B)
   - Converting a .cube file to a .ZLUT v3 binary (15,251 B: 64 B header + 14,739 B table + 448 B DISP VA bundle) or C header (.h)
-  - Generating the 3 built-in Z5 II Photo 3D LUTs into features/photo/photo_lut/photo_lut_tables.h
+  - Generating the two built-in Z5 II Photo 3D LUTs into features/photo/photo_lut/photo_lut_tables.h
     via `--gen-builtin`
   - Generating an automated QA test pack (8 Photo + 7 Video .ZLUT v3 files) via
     `--gen-test-pack <dir>`
@@ -18,6 +19,8 @@ from __future__ import annotations
 
 import argparse
 import math
+import random
+from itertools import product
 import struct
 import zlib
 from dataclasses import dataclass
@@ -51,11 +54,15 @@ ZLUT_FLAG_MIPU_PREFIT = 1 << 3
 ZLUT_BASE_PROFILES: dict[str, int] = {
     "any": 0,
     "neutral": 1,
-    "flat": 2,
-    "standard": 3,
-    "custom_log": 4,
 }
-ZLUT_BASE_PROFILE_NAMES: dict[int, str] = {v: k for k, v in ZLUT_BASE_PROFILES.items()}
+ZLUT_BASE_PROFILE_NAMES: dict[int, str] = {
+    0: "any",
+    1: "neutral",
+    2: "flat (legacy)",
+    3: "standard (legacy)",
+    4: "custom_log (legacy)",
+    5: "wl_flat (legacy)",
+}
 
 MIPU_GRADE_VALID = 1 << 0
 MIPU_GRADE_MONO = 1 << 1
@@ -153,7 +160,7 @@ def rgb_to_ycbcr(r: float, g: float, b: float, *, clamp_rgb: bool = True) -> tup
     return (y, cb, cr)
 
 
-def parse_cube_text(text: str, default_title: str = "Untitled") -> CubeLut:
+def parse_cube_text(text: str, default_title: str = "Untitled", *, full_range: bool = False) -> CubeLut:
     """Parse an Adobe .cube 3D LUT from text."""
     title = default_title
     size: int | None = None
@@ -202,6 +209,9 @@ def parse_cube_text(text: str, default_title: str = "Untitled") -> CubeLut:
             domain_max = (float(parts[1]), float(parts[2]), float(parts[3]))
             continue
         if upper.startswith(("LUT_3D_INPUT_RANGE", "LUT_1D_INPUT_RANGE")):
+            if full_range and (not upper.startswith("LUT_3D_INPUT_RANGE") or
+                               tuple(map(float, line.split()[1:])) != (0.0, 1.0)):
+                raise ValueError(f"Line {lineno}: requires full-range 3D input")
             continue
 
         parts = line.split()
@@ -215,6 +225,11 @@ def parse_cube_text(text: str, default_title: str = "Untitled") -> CubeLut:
     if len(entries) != expected:
         raise ValueError(f"Expected {expected} entries for {size}^3 LUT, got {len(entries)}")
 
+    if full_range:
+        if domain_min != (0.0,) * 3 or domain_max != (1.0,) * 3:
+            raise ValueError("Requires DOMAIN_MIN 0 0 0 and DOMAIN_MAX 1 1 1")
+        if any(not math.isfinite(v) for rgb in entries for v in rgb):
+            raise ValueError("Requires finite LUT entries")
     return CubeLut(
         title=title,
         size=size,
@@ -224,10 +239,10 @@ def parse_cube_text(text: str, default_title: str = "Untitled") -> CubeLut:
     )
 
 
-def parse_cube_file(path: Path) -> CubeLut:
+def parse_cube_file(path: Path, *, full_range: bool = False) -> CubeLut:
     """Parse an Adobe .cube 3D LUT file from disk."""
     p = Path(path)
-    return parse_cube_text(p.read_text(encoding="utf-8", errors="replace"), default_title=p.stem)
+    return parse_cube_text(p.read_text(encoding="utf-8", errors="replace"), default_title=p.stem, full_range=full_range)
 
 
 # Backward-compatible alias
@@ -873,15 +888,261 @@ def _precomp_rgb65_neutral(
             rgb65[2][k] = max(0, min(4095, int(round(rgb65[2][k] + 0.65 * (tb - hb) * 4095.0))))
 
 
+# CPXS uses one matrix per sector, with no interpolation at playback. Fit the
+# image of each boundary ray once, shared by its two adjacent matrices.
+_RAYS = tuple((math.cos(i * math.pi / 16), math.sin(i * math.pi / 16)) for i in range(32))
+_RAY_DET = math.sin(math.pi / 16)
+
+
+def _fit_continuous_cpxs(cm, curves, samples):
+    """Weighted least squares on a ring of 32 rays. Outputs are Q8 matrices."""
+    # Solve for residuals relative to identity. Each sample touches two nodes.
+    diag = [80.] * 32
+    edge = [0.] * 32
+    rhs = [[0.] * 32 for _ in range(3)]
+    for r, g, b, wt, yt, ut, vt in samples:
+        lr, lg, lb = _srgb_eotf(r), _srgb_eotf(g), _srgb_eotf(b)
+        rgb = [_eval_rgb65_f(curves[i], _srgb_oetf(
+            (cm[j]*lr + cm[j+1]*lg + cm[j+2]*lb) / 1024)) for i, j in enumerate((0, 3, 6))]
+        y, cb, cr = _rgb_to_ycbcr_f(*rgb)
+        u, v = cb - 128, cr - 128
+        i = math.floor(math.atan2(v, u) * (16/math.pi)) & 31
+        j = (i+1) & 31
+        x, z = _RAYS[i]
+        xx, zz = _RAYS[j]
+        a = (u*zz - v*xx) / _RAY_DET
+        b = (v*x - u*z) / _RAY_DET
+        weight = wt * 64 / (24 + math.hypot(u, v))
+        diag[i] += weight*a*a
+        diag[j] += weight*b*b
+        edge[i] += weight*a*b
+        for row, error in zip(rhs, (ut-u, vt-v, yt-y)):
+            row[i] += weight*a*error
+            row[j] += weight*b*error
+
+    result = []
+    for channel, row in enumerate(rhs):
+        # Gauss-Seidel sweeps on the ring, penalizing second differences.
+        nodes = [0.] * 32
+        for _ in range(12):
+            for i in range(32):
+                j = (i+1) & 31
+                smooth = 4*(nodes[i-1]+nodes[j]) - nodes[i-2] - nodes[(i+2) & 31]
+                nodes[i] = (row[i] - edge[i-1]*nodes[i-1] - edge[i]*nodes[j]
+                            + 180*smooth) / (diag[i] + 1080)
+        limit = 512 if channel == 2 else 1024
+        first, second = [], []
+        for i, (x, z) in enumerate(_RAYS):
+            j = (i+1) & 31
+            xx, zz = _RAYS[j]
+            du = (nodes[i]*zz - nodes[j]*z) / _RAY_DET
+            dv = (nodes[j]*x - nodes[i]*xx) / _RAY_DET
+            first.append(max(-limit, min(limit, round(256*(du + (channel == 0))))))
+            second.append(max(-limit, min(limit, round(256*(dv + (channel == 1))))))
+        result.extend((first, second))
+    return result
+
+
+def _select_mipu_fit(target, cmat, rgb65, cpxs, neutral_targets, is_mono, original_samples, scene):
+    """Compare complete quantized fits without consulting the reporting grid."""
+    rng = random.Random(120)
+    colors = [(rng.random(), rng.random(), rng.random()) for _ in range(768)]
+    grays = [(k / 64,) * 3 for k in range(65)]
+    color_refs = [_srgb_to_lab(target(*p)) for p in colors]
+    skin_refs = [_srgb_to_lab(target(*p)) for p in _MIPU_SKIN_ANCHORS]
+    gray_refs = [_srgb_to_lab(v) for v in neutral_targets]
+
+    def score(cm, curves, cx):
+        def render(p):
+            return _srgb_to_lab(_mipu_forward_rgb(*p, cm, curves, cx))
+
+        errors = sorted(_ciede2000(ref, render(p)) for ref, p in zip(color_refs, colors))
+        mean = sum(errors) / len(errors)
+        tail = errors[math.ceil(len(errors) * .95) - 1]
+        skin = sum(_ciede2000(ref, render(p)) for ref, p in zip(skin_refs, _MIPU_SKIN_ANCHORS))
+        skin /= len(skin_refs)
+        ramp = [render(p) for p in grays]
+        gray = max(_ciede2000(ref, got) for ref, got in zip(gray_refs, ramp))
+        drops = sum(max(0., a[0] - b[0]) for a, b in zip(ramp, ramp[1:]))
+        return mean, tail, skin, gray, drops
+
+    base_mean, base_tail, base_skin, base_gray, base_drops = score(cmat, rgb65, cpxs)
+    best = base_mean + .2 * base_tail + .25 * base_skin
+
+    def accept(cm, curves, cx):
+        nonlocal best
+        mean, tail, skin, gray, drops = score(cm, curves, cx)
+        cost = mean + .2 * tail + .25 * skin
+        if (cost >= best or mean > base_mean or tail > base_tail + .05
+                or skin > base_skin or gray > max(.5, base_gray) or drops > base_drops):
+            return False
+        best = cost
+        return True
+
+    if is_mono:
+        # The device forces identity CPXS in mono. Move Q10 weight between
+        # primaries, keeping all rows identical, nonnegative and summing to 1024.
+        for step in (64, 32, 16, 8):
+            for i, j in ((0, 1), (1, 2), (0, 2)):
+                for delta in (step, -step):
+                    weights = cmat[:3]
+                    weights[i] += delta
+                    weights[j] -= delta
+                    if min(weights) >= 0 and accept(weights * 3, rgb65, cpxs):
+                        cmat = weights * 3
+        return cmat, rgb65, cpxs
+
+    # Strong linear-light desaturation distorts encoded luma. Move some of
+    # the correction downstream and refit CPXS on interior colors as well.
+    original = cmat
+    for samples in (_mipu_samples(target, 10, .48), original_samples):
+        for factor in (0., .25, .5, .75, 1.):
+            cm = [round(v * factor) for v in original]
+            for row in range(3):
+                cm[row * 4] += 1024 - sum(cm[row * 3:row * 3 + 3])
+            if max(map(abs, cm)) > 4096:
+                continue
+            curves = [[round(v[ch] * 4095) for v in neutral_targets] for ch in range(3)]
+            cx = _fit_cpxs_6dof(cm, curves, samples)
+            _precomp_rgb65_neutral(cm, curves, cx, neutral_targets)
+            if accept(cm, curves, cx):
+                cmat, rgb65, cpxs = cm, curves, cx
+    if scene:
+        # Keep the generic result as fallback. Cap total scene weight so a
+        # dense capture cannot overwhelm the uniform grid and skin anchors.
+        extra = []
+        for p in scene:
+            y, cb, cr = _rgb_to_ycbcr_f(*target(*p))
+            extra.append((*p, .35 * len(original_samples) / len(scene), y, cb - 128., cr - 128.))
+        refs = [_srgb_to_lab(target(*p)) for p in scene]
+
+        def scene_loss(curves, cx):
+            return sum(_ciede2000(ref, _srgb_to_lab(_mipu_forward_rgb(*p, cmat, curves, cx)))
+                       for ref, p in zip(refs, scene)) / len(scene)
+
+        base_mean, base_tail, base_skin, base_gray, base_drops = score(cmat, rgb65, cpxs)
+        best_scene = scene_loss(rgb65, cpxs)
+        for scale in (.25, 1.):
+            weighted = original_samples + [(*p[:3], p[3]*scale, *p[4:]) for p in extra]
+            curves = [[round(v[ch] * 4095) for v in neutral_targets] for ch in range(3)]
+            cx = _fit_cpxs_6dof(cmat, curves, weighted)
+            _precomp_rgb65_neutral(cmat, curves, cx, neutral_targets)
+            loss = scene_loss(curves, cx)
+            mean, tail, skin, gray, drops = score(cmat, curves, cx)
+            if (loss < best_scene and mean <= base_mean + .02 and tail <= base_tail + .05
+                    and skin <= base_skin + .02 and gray <= max(.5, base_gray) and drops <= base_drops):
+                best_scene, rgb65, cpxs = loss, curves, cx
+    return cmat, rgb65, cpxs
+
+
+def _refine_mipu_fit(target, cmat, rgb65, cpxs, neutral_targets, scene):
+    # Start with the winner of the legacy search. Every proposed M1 move
+    # refits the entire ring and corrects the neutral axis before scoring.
+    interior = _mipu_samples(target, 10, .48)
+    rng = random.Random(2601)
+    for p in _MIPU_SKIN_ANCHORS:
+        for _ in range(8):
+            sample = tuple(x+rng.uniform(-.035, .035) for x in p)
+            y, cb, cr = _rgb_to_ycbcr_f(*target(*sample))
+            interior.append((*sample, 4., y, cb-128, cr-128))
+    if scene:
+        for p in scene:
+            y, cb, cr = _rgb_to_ycbcr_f(*target(*p))
+            interior.append((*p, 350/len(scene), y, cb-128, cr-128))
+
+    # Independent selection colors, plus a dense neutral ramp.
+    colors = [tuple(rng.random() for _ in range(3)) for _ in range(768)]
+    skin = [tuple(x+rng.uniform(-.03, .03) for x in p)
+            for p in _MIPU_SKIN_ANCHORS for _ in range(20)]
+    grays = [(i/128,)*3 for i in range(129)]
+    guards = list(product((.01, .08, .3, .5, .7, .92, .99), repeat=3))
+    refs = [(p, _srgb_to_lab(target(*p))) for p in colors + skin + grays]
+    bounds = [(p, target(*p)) for p in guards]
+    scene_refs = [(p, _srgb_to_lab(target(*p))) for p in scene]
+
+    def scene_error(cm, curves, cx):
+        return sum(_ciede2000(ref, _srgb_to_lab(_mipu_forward_rgb(*p, cm, curves, cx)))
+                   for p, ref in scene_refs)
+
+    scene_limit = scene_error(cmat, rgb65, cpxs)
+
+    def score(cm, curves, cx):
+        def render(p):
+            return _mipu_forward_rgb(*p, cm, curves, cx)
+
+        labs = [_srgb_to_lab(render(p)) for p, _ in refs]
+        errors = [_ciede2000(ref, got) for (_, ref), got in zip(refs, labs)]
+        general = sorted(errors[:len(colors)])
+        faces = errors[len(colors):-len(grays)]
+        ramp = labs[-len(grays):]
+        drops = sum(max(0., a[0]-b[0]) for a, b in zip(ramp, ramp[1:]))
+        # Count only extra endpoint clipping relative to the creative target.
+        clips = sum((v == 0 and t > .005) or (v == 1 and t < .995)
+                    for p, expected in bounds for v, t in zip(render(p), expected))
+        return (sum(general)/len(general), general[math.ceil(.95*len(general))-1],
+                sum(faces)/len(faces), max(errors[-len(grays):]), drops, clips)
+
+    def cost(mean, p95, skin, gray, drops, clips):
+        return mean + .2*p95 + .4*skin + .002*clips
+
+    base = score(cmat, rgb65, cpxs)
+    if base[0] < .01 and base[1] < .03:
+        return cmat, rgb65, cpxs
+    best = cost(*base)
+
+    def refine(cm):
+        nonlocal cmat, rgb65, cpxs, best
+        if max(map(abs, cm)) > 4096:
+            return
+        curves = [[round(v[ch]*4095) for v in neutral_targets] for ch in range(3)]
+        cx = _fit_continuous_cpxs(cm, curves, interior)
+        _precomp_rgb65_neutral(cm, curves, cx, neutral_targets)
+        metrics = score(cm, curves, cx)
+        mean, tail, face, gray, drops, clips = metrics
+        if (cost(*metrics) < best and mean <= base[0] and tail <= base[1]+.05
+                and face <= base[2] and gray <= max(.25, base[3])
+                and drops <= base[4]+1e-6 and clips <= base[5]
+                and scene_error(cm, curves, cx) <= scene_limit):
+            best = cost(*metrics)
+            cmat, rgb65, cpxs = cm, curves, cx
+
+    refine(cmat)
+    for step in (12, 4, 1):
+        for i in (1, 2, 3, 5, 6, 7):
+            start = cmat
+            for delta in (step, -step):
+                cm = start[:]
+                cm[i] += delta
+                cm[i//3*4] -= delta
+                refine(cm)
+    return cmat, rgb65, cpxs
+
+
+def _mipu_samples(target, size, offset):
+    """Use a small offset from cell centers to avoid the 6^3 reporting grid."""
+    samples = []
+    axis = [(i + offset) / (size if offset else size - 1) for i in range(size)]
+    for p in product(axis, repeat=3):
+        yt, cb, cr = _rgb_to_ycbcr_f(*target(*p))
+        samples.append((*p, 1., yt, cb - 128., cr - 128.))
+    for p in _MIPU_SKIN_ANCHORS:
+        yt, cb, cr = _rgb_to_ycbcr_f(*target(*p))
+        samples.append((*p, 3.5, yt, cb - 128., cr - 128.))
+    return samples
+
+
 def fit_rgb_fn_to_mipu_grade(
     rgb_fn: Callable[[float, float, float], tuple[float, float, float]],
     *,
     strength: float = 1.0,
+    joint: bool = True,
+    scene: tuple[tuple[float, float, float], ...] = (),
 ) -> tuple[bytes, float, float, float]:
     """Directly fit a floating-point RGB->RGB LUT into an 800 B EXPEED 7 MIPU 2A grade.
 
     Uses full 6-DOF per-sector CPXS + direct perceptual CIEDE2000 M1 coordinate refinement.
-    Returns `(grade_bytes, mean_de00, p95_de00, skin_de00)` validated on an independent held-out set.
+    joint=False reproduces the pre-refinement baseline for offline comparisons.
+    Returns grade bytes and modeled mean, P95 and skin-anchor CIEDE2000.
     """
     s_mix = clamp01(strength)
 
@@ -970,18 +1231,9 @@ def fit_rgb_fn_to_mipu_grade(
         [0] * 32, [256] * 32,
         [0] * 32, [0] * 32,
     ]
+    cpxs_samples = []
     if not is_mono:
-        cpxs_samples: list[tuple[float, float, float, float, float, float, float]] = []
-        for ir in range(9):
-            for ig in range(9):
-                for ib in range(9):
-                    r, g, b = ir / 8.0, ig / 8.0, ib / 8.0
-                    yt, cbt, crt = _rgb_to_ycbcr_f(*target_fn(r, g, b))
-                    cpxs_samples.append((r, g, b, 1.0, yt, cbt - 128.0, crt - 128.0))
-        for sr, sg, sb in _MIPU_SKIN_ANCHORS:
-            yt, cbt, crt = _rgb_to_ycbcr_f(*target_fn(sr, sg, sb))
-            cpxs_samples.append((sr, sg, sb, 3.5, yt, cbt - 128.0, crt - 128.0))
-
+        cpxs_samples = _mipu_samples(target_fn, 9, 0.)
         cpxs = _fit_cpxs_6dof(cmat, rgb65, cpxs_samples)
 
         # Compact perceptual evaluation set (4^3 cube + 8 skin anchors) for direct M1 CIEDE2000 refinement
@@ -1030,6 +1282,14 @@ def fit_rgb_fn_to_mipu_grade(
         # Final damped neutral-axis RGB65 pre-compensation
         _precomp_rgb65_neutral(cmat, rgb65, cpxs, neutral_targets)
 
+    # 4. Select on the complete quantized response before serialization.
+    cmat, rgb65, cpxs = _select_mipu_fit(
+        target_fn, cmat, rgb65, cpxs, neutral_targets, is_mono, cpxs_samples, scene
+    )
+    if joint and not is_mono:
+        cmat, rgb65, cpxs = _refine_mipu_fit(
+            target_fn, cmat, rgb65, cpxs, neutral_targets, scene
+        )
     gflags = MIPU_GRADE_VALID | (MIPU_GRADE_MONO if is_mono else 0)
     flat_rgb65 = rgb65[0] + rgb65[1] + rgb65[2]
     flat_cpxs = [v for row in cpxs for v in row]
@@ -1066,13 +1326,20 @@ def fit_rgb_fn_to_zlut_v4(
     *,
     name: str = "",
     short_name: str | None = None,
-    base_profile: int | str = "any",
+    base_profile: int | str = "neutral",
+    joint: bool = True,
+    scene: tuple[tuple[float, float, float], ...] = (),
+    report: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[bytes, float, float, float]:
     """Fit all 4 strength tiers (25/50/75/100%) and pack a .ZPLUT (.ZLUT v4) container."""
     grades: list[bytes] = []
     mean_100 = p95_100 = skin_100 = 0.0
     for s in ZLUT_V4_STRENGTHS:
-        gb, m_de, p_de, s_de = fit_rgb_fn_to_mipu_grade(rgb_fn, strength=s)
+        gb, m_de, p_de, s_de = fit_rgb_fn_to_mipu_grade(
+            rgb_fn, strength=s, scene=scene, joint=joint
+        )
+        if report is not None:
+            report.append((s, m_de, p_de, s_de))
         grades.append(gb)
         mean_100, p95_100, skin_100 = m_de, p_de, s_de
     blob = pack_zlut_v4(
@@ -1092,7 +1359,9 @@ def fit_cube_to_zlut_v4(
     *,
     name: str | None = None,
     short_name: str | None = None,
-    base_profile: int | str = "any",
+    base_profile: int | str = "neutral",
+    scene: tuple[tuple[float, float, float], ...] = (),
+    report: list[tuple[float, float, float, float]] | None = None,
 ) -> tuple[bytes, float, float, float]:
     """Fit a parsed Adobe .cube directly in floating-point RGB into a .ZPLUT (.ZLUT v4) pack."""
     return fit_rgb_fn_to_zlut_v4(
@@ -1100,6 +1369,8 @@ def fit_cube_to_zlut_v4(
         name=name if name is not None else cube.title,
         short_name=short_name,
         base_profile=base_profile,
+        scene=scene,
+        report=report,
     )
 
 
@@ -1766,10 +2037,37 @@ def lut_bw_high(r: float, g: float, b: float) -> tuple[float, float, float]:
     return (clamp01(ro), clamp01(go), clamp01(bo))
 
 
+def lut_slide_50(r: float, g: float, b: float) -> tuple[float, float, float]:
+    """Daylight reversal film interpretation. Deep greens, blue shadows, clear whites."""
+    y = .299*r + .587*g + .114*b
+    mid = 4*y*(1-y)
+    foliage = max(g-r, 0.) * max(g-b, 0.)
+    # Keep the strongest chroma expansion away from warm skin and gamut edges.
+    sat = 1 + (.13 - .08*_smoothstep(0., .2, r-b)) * (1 - max(r,g,b) + min(r,g,b))
+    tone = [_scurve(x, .34) for x in (r,g,b)]
+    luma = .299*tone[0] + .587*tone[1] + .114*tone[2]
+    red, green, blue = (luma + sat*(v-luma) for v in tone)
+    return (clamp01(red + mid*(.034*y-.014) - .025*foliage),
+            clamp01(green + .005*mid - .035*foliage),
+            clamp01(blue + mid*(.025-.046*y) + .035*max(b-g, 0.)))
+
+
+def lut_neg_400(r: float, g: float, b: float) -> tuple[float, float, float]:
+    """Scanned portrait negative interpretation. Warm mids, soft shoulder, open shadows."""
+    y = .299*r + .587*g + .114*b
+    mid = 4*y*(1-y)
+    def print_tone(x):
+        return .039 + .922*_scurve(x, .15)
+    red, green, blue = (print_tone(x) for x in (r,g,b))
+    luma = .299*red + .587*green + .114*blue
+    return (clamp01(.94*red + .06*luma + .034*mid + .009*y),
+            clamp01(.90*green + .10*luma + .009*mid),
+            clamp01(.88*blue + .12*luma + .016*(1-y) - .03*mid - .013*y))
+
+
 BUILTIN_PRESETS: tuple[tuple[str, Callable[[float, float, float], tuple[float, float, float]]], ...] = (
-    ("Cine Teal", lut_cine_teal),
-    ("Kodak Warm", lut_kodak_warm),
-    ("B&W High", lut_bw_high),
+    ("Slide 50", lut_slide_50),
+    ("Neg 400", lut_neg_400),
 )
 
 
@@ -1917,7 +2215,9 @@ def generate_test_pack(out_dir: Path) -> list[dict[str, object]]:
         rel_path = f"Z52/LUTS/PHOTO/LUT{slot:02d}.ZPLUT"
         dst = root / rel_path
         dst.parent.mkdir(parents=True, exist_ok=True)
-        blob, mean_de, _, _ = fit_rgb_fn_to_zlut_v4(fn, name=title, short_name=short_name, base_profile="neutral")
+        blob, mean_de, _, _ = fit_rgb_fn_to_zlut_v4(
+            fn, name=title, short_name=short_name, base_profile="neutral"
+        )
         crc = zlib.crc32(blob[ZLUT_HDR_SIZE_V4:]) & 0xFFFFFFFF
         dst.write_bytes(blob)
         results.append(
@@ -1969,10 +2269,12 @@ def _format_c_array_rows(data: bytes, indent: str = "        ", cols: int = 18) 
 
 
 def emit_builtin_header(out_path: Path) -> None:
-    """Generate features/photo/photo_lut/photo_lut_tables.h with 3 pre-fitted .ZPLUT (.ZLUT v4) packs."""
+    """Generate features/photo/photo_lut/photo_lut_tables.h with two pre-fitted .ZPLUT (.ZLUT v4) packs."""
     packs = [
-        fit_rgb_fn_to_zlut_v4(fn, name=name, base_profile="neutral")[0]
-        for name, fn in BUILTIN_PRESETS
+        fit_rgb_fn_to_zlut_v4(
+            fn, name=name, short_name=short, base_profile="neutral", joint=True
+        )[0]
+        for (name, fn), short in zip(BUILTIN_PRESETS, ("Slide", "Neg"))
     ]
     lines: list[str] = [
         "/* Auto-generated by tools/cube2zlut.py --gen-builtin. Do not edit by hand. */",
@@ -1985,7 +2287,7 @@ def emit_builtin_header(out_path: Path) -> None:
         f"#define Z52_PHOTO_LUT_COUNT        {len(BUILTIN_PRESETS)}u",
         "",
         "/* Host pre-fitted .ZPLUT (.ZLUT v4) packs: 64B header + 4x800B MIPU grades (25/50/75/100%).",
-        " * Index 0=Cine Teal, 1=Kodak Warm, 2=B&W High. */",
+        " * Auto-injects native Neutral (0x03C2, base_profile=1): 0=Slide 50, 1=Neg 400. */",
         f"static const uint8_t k_z52_photo_v4_packs[{len(BUILTIN_PRESETS)}][{ZLUT_FILE_SIZE_V4}] = {{",
     ]
     for idx, ((name, _), pack) in enumerate(zip(BUILTIN_PRESETS, packs)):
@@ -2076,7 +2378,7 @@ def main(argv: list[str] | None = None) -> int:
         "--base-profile",
         choices=tuple(ZLUT_BASE_PROFILES.keys()),
         default="neutral",
-        help="Target Picture Control base profile stored in .ZPLUT v4 header (default: neutral)",
+        help="Photo .ZPLUT base Picture Control (default: neutral native injection; use any for stock passthrough)",
     )
     parser.add_argument("--symbol", default="k_z52_custom_lut", help="C array symbol name when writing .h")
     parser.add_argument(
@@ -2154,7 +2456,10 @@ def main(argv: list[str] | None = None) -> int:
     if out_path.suffix.lower() in (".zplut", ".zpl"):
         effective_kind = effective_kind or "photo"
 
-    cube = parse_cube_file(args.input)
+    try:
+        cube = parse_cube_file(args.input)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     title = args.title if args.title is not None else cube.title
     short_name = args.short_name if args.short_name is not None else derive_short_name(title)
 
@@ -2164,18 +2469,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Converted {args.input} ({cube.size}^3 '{title}') -> {out_path} ({len(table)} B C header)")
     elif effective_kind == "photo":
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        report = []
         blob, mean_de, p95_de, skin_de = fit_cube_to_zlut_v4(
             cube,
             name=title,
             short_name=short_name,
             base_profile=args.base_profile,
+            report=report,
         )
         out_path.write_bytes(blob)
+        for strength, mean, p95, skin in report:
+            print(f"  {strength:4.0%} model dE00 mean={mean:.3f} p95={p95:.3f} skin={skin:.3f}")
         print(
             f"Converted {args.input} ({cube.size}^3 '{cube.title}') -> {out_path} "
             f"({len(blob)} B, v4 .ZPLUT name={_sanitize_ascii_str(title, ZLUT_NAME_MAX_CHARS)!r} "
             f"short={_sanitize_ascii_str(short_name, ZLUT_SHORT_MAX_CHARS)!r} "
-            f"base={args.base_profile} dE00_mean={mean_de:.2f} p95={p95_de:.2f} skin={skin_de:.2f})"
+            f"base={ZLUT_BASE_PROFILE_NAMES[unpack_zlut(blob).base_profile]} dE00_mean={mean_de:.2f} p95={p95_de:.2f} skin={skin_de:.2f})"
         )
     else:
         table = cube_to_ycbcr17(cube)
