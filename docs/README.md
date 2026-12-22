@@ -6,6 +6,7 @@
 | [开发规范](../AGENTS.md) | 常驻 Loader 边界、依赖方向、纯只读检查、实机与仿真边界 |
 | [功能清单](FEATURE_STATUS.md) | 各模块在宿主、QEMU、实机的状态，待开发方向，硬件边界，资源预算 |
 | [架构](ARCHITECTURE.md) | 三层代码、模块入口、构建流程、Loader v2 槽模型与跳板、状态 RAM、SNOR 持久化、功能联动 |
+| [框架升级计划](FRAMEWORK_UPGRADE_PLAN.md) | Loader v3 单入口分发、构建与移植、设置、[加强版 ViewStack 与双语菜单](FRAMEWORK_UPGRADE_PLAN.md#六加强版-viewstack-与双语菜单)、取景管线、分批验收与工期 |
 | [测试指南](TESTING.md) | selftest、QEMU 启动与注入、`z52_ctl`、按键与菜单坐标、RAM 轮询、QMP/GDB 规范、ROM 调用点复核 |
 | [故障根因](PITFALLS.md) | 按现象排查，按子系统分组的根因条目（`P-XXX-NN`） |
 | [变更记录](CHANGELOG.md) | 各版本的提交、`loader_id` 和结论，含 v1 时代 |
