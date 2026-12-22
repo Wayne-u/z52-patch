@@ -197,7 +197,7 @@ Z52_CUSTOM_FIRMWARE/
 │   ├── display/                   false_color
 │   └── audio/                     shutter_sound
 ├── tests/                         宿主单测、Unicorn 切片与 C 故障注入回归
-├── tools/                         selftest、z52_ctl、色卡/色彩评估、音频与 ZLUT 工具
+├── tools/                         selftest、z52_ctl、色卡/色彩评估、音频与离线 LUT 基准工具
 ├── qemu/                          仿真器补丁、合成 SNOR、NAND 初始化与启动脚本
 ├── docs/                          文档，入口见 docs/README.md
 └── build/                         本地生成的镜像、补丁、manifest 与中间文件

@@ -15,12 +15,12 @@
  *   1. Stock Mode-1 & Mode-0 backup/restore and atomic CB cache invalidation (0x0A02F8DFA1 -> 0xFF).
  *   2. Priority-arbitrated Mode-1 ownership:
  *        - Baseline layer (e.g. Multi-Log N-Log / S-Log3 / Log3G10 tables + tag)
- *        - Custom override layer (e.g. Video Log LUT custom .ZLUT fitted bundle)
+ *        - Custom override layer (e.g. Video Log LUT .ZVL fitted bundle)
  *      Updates to baseline while custom override is active are stored without clobbering
  *      live hardware tables, and restored automatically when custom override clears.
  *   3. Arbitrated Mode-0 ownership (Video SDR / Photo LV clients) with clean stock restoration.
- *   4. Applies host pre-fitted .ZLUT v3 (Curve A + 3x3 Q10 Matrix + Curve B) LCD + EVF OLED
- *      hardware bundles stored at slot tail +0x3C00 with zero on-camera fitting cost.
+ *   4. Applies pre-fitted .ZVL (Curve A + 3x3 Q10 Matrix + Curve B) LCD + EVF OLED
+ *      hardware bundles with zero runtime fitting cost.
  */
 
 #define Z52_DISP_VA_MAGIC           0x5A355641u /* "Z5VA" */
@@ -46,13 +46,12 @@
 #define Z52_RAM_DISP_VA_SIZE        0x1000u
 #endif
 
-/* Fitted EXPEED 7 hardware View Assist bundle (448 B; fits cleanly in 16 KB LUT slot tail +0x3C00) */
-#define Z52_VA_SLOT_CACHE_OFF       0x3C00u
+/* Fitted EXPEED 7 hardware View Assist bundle (448 B; embedded in 512 B .ZVL library files) */
 #define Z52_VA_SLOT_CACHE_MAGIC     0x56414654u /* "VAFT" */
 
 typedef struct z52_va_bundle {
     uint32_t magic;         /* +0x00: Z52_VA_SLOT_CACHE_MAGIC */
-    uint32_t crc32;         /* +0x04: CRC32 of source 17^3 .ZLUT */
+    uint32_t crc32;         /* +0x04: CRC32 of source 17^3 RGB table */
     uint32_t cra_profile;   /* +0x08: 0=linear, 1=sRGB, 2=exp10_2, 3=exp10_3 */
     uint32_t rmse_q8;       /* +0x0C: fit RMSE * 255 * 256 (diagnostic) */
     uint8_t  cra[128];      /* +0x10: 128 B Curve A record */
@@ -63,8 +62,6 @@ typedef struct z52_va_bundle {
 } z52_va_bundle_t;
 
 _Static_assert(sizeof(z52_va_bundle_t) == 0x1C0u, "z52_va_bundle_t must be 448 bytes");
-_Static_assert(Z52_VA_SLOT_CACHE_OFF + sizeof(z52_va_bundle_t) <= Z52_LUT_SLOT_STRIDE,
-               "z52_va_bundle_t overflows 16 KB LUT slot stride");
 
 typedef struct z52_disp_va_state {
     uint32_t magic;                  /* +0x00: Z52_DISP_VA_MAGIC */
@@ -109,14 +106,6 @@ _Static_assert(sizeof(z52_disp_va_state_t) <= Z52_RAM_DISP_VA_SIZE,
 
 static inline volatile z52_disp_va_state_t *z52_disp_va_state(void) {
     return (volatile z52_disp_va_state_t *)(uintptr_t)Z52_RAM_DISP_VA_VA;
-}
-
-static inline z52_va_bundle_t *z52_disp_va_slot_cache(uint32_t kind, uint32_t slot) {
-    uint8_t *base = z52_lut_slot_ptr(kind, slot);
-    if (!base) {
-        return NULL;
-    }
-    return (z52_va_bundle_t *)(base + Z52_VA_SLOT_CACHE_OFF);
 }
 
 /* Atomically invalidate EXPEED 7 DISP View Assist cache byte CB (0x0A02F8DFA1 -> 0xFF). */

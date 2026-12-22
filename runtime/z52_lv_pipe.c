@@ -93,26 +93,9 @@ static void lv_prepare_fc_planar(
     const uint32_t *fc_lut,
     uint64_t fc_va,
     uint32_t cur_gen) {
-    if (c->magic != Z52_LV_CACHE_MAGIC) {
-        c->guard_next = 0u;
-        for (uint32_t i = 0u; i < Z52_LV_GUARD_SLOTS; i++) {
-            c->guard[i].y_pa      = 0ULL;
-            c->guard[i].uv_pa     = 0ULL;
-            c->guard[i].active_va = 0ULL;
-            c->guard[i].owner     = Z52_LV_OWNER_NONE;
-            c->guard[i].gen       = 0u;
-            c->guard[i].pre_fp    = 0u;
-            c->guard[i].post_fp   = 0u;
-            c->guard[i].crop_xy   = 0u;
-            c->guard[i].crop_wh   = 0u;
-        }
-        c->fc_cache_va  = 0ULL;
-        c->fc_cache_gen = 0u;
-    }
+    z52_lv_guard_init(c);
 
-    if (c->magic == Z52_LV_CACHE_MAGIC &&
-        c->fc_cache_va == fc_va &&
-        c->fc_cache_gen == cur_gen) {
+    if (c->fc_cache_va == fc_va && c->fc_cache_gen == cur_gen) {
         return;
     }
 
@@ -127,7 +110,6 @@ static void lv_prepare_fc_planar(
 #if defined(__aarch64__)
     __asm__ volatile("dmb ishst" ::: "memory");
 #endif
-    c->magic = Z52_LV_CACHE_MAGIC;
 }
 
 #if defined(__aarch64__) && defined(__ARM_NEON)
@@ -465,36 +447,47 @@ static void lv_guard_record(
     e->crop_wh   = crop_wh;
 }
 
-static void lv_pipe_grade_frame(
+static void lv_fc_reset_pair(z52_lv_pipe_cache_t *cache) {
+    if (cache->magic == Z52_LV_CACHE_MAGIC) {
+        cache->fc_held_desc        = 0ULL;
+        cache->fc_input_y          = 0ULL;
+        cache->fc_no_retain_streak = 0u;
+    }
+}
+
+static int lv_pipe_grade_frame(
     uint64_t desc,
-    uint32_t buf_w, uint32_t buf_h,
-    uint32_t ystride, uint32_t uvstride,
-    uint32_t crop_x0, int32_t crop_y0,
-    uint32_t crop_x1, uint32_t crop_y1) {
+    uint64_t *disp_regs,
+    const z52_lv_geom_t *g) {
+    int task_submit = (disp_regs == NULL);
     volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
+    z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
 
     /* Ultra-fast path: when False Color is disabled, exit in ~3 instructions (0% overhead).
      * Video Log LUT & Photo LV LUT execute in 0%-CPU hardware (DISP View Assist / ISP). */
     uint64_t fc_va = lv->fc_lut_va;
     if (fc_va == 0ULL || (fc_va & 3ULL) != 0ULL) {
         lv->active_owner = Z52_LV_OWNER_NONE;
-        return;
+        lv_fc_reset_pair(cache);
+        return 0;
     }
 
     /* Require active LiveView (disp_state <= 1) and Video shoot mode (1) */
     uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
     if (disp_state > 1u) {
-        return;
+        lv_fc_reset_pair(cache);
+        return 0;
     }
     uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
     if (shoot_mode != 1u) {
         lv->active_owner = Z52_LV_OWNER_NONE;
-        return;
+        lv_fc_reset_pair(cache);
+        return 0;
     }
 
     /* Validate frame descriptor pointer inside mapped DRAM */
     if ((desc & 3ULL) != 0ULL || z52_mem_to_pa(desc, FW_LV_DESC_MIN_SIZE) == 0ULL) {
-        return;
+        return -1;
     }
 
     /* Strict 8-bit format validation (table 0x416808E0):
@@ -508,29 +501,38 @@ static void lv_pipe_grade_frame(
     } else if (fmt == FW_LV_FMT_NV16_8BIT) {
         is_nv12 = 0;
     } else {
-        return;
+        return -1;
     }
 
+    uint32_t buf_w    = g->buf_w;
+    uint32_t buf_h    = g->buf_h;
+    uint32_t ystride  = g->ystride;
+    uint32_t uvstride = g->uvstride;
+    uint32_t crop_x0  = g->crop_x0;
+    int32_t  crop_y0  = g->crop_y0;
+    uint32_t crop_x1  = g->crop_x1;
+    uint32_t crop_y1  = g->crop_y1;
+
     if (crop_y0 < 0 || (crop_x0 & 1u) != 0u) {
-        return;
+        return -1;
     }
     uint32_t uy0 = (uint32_t)crop_y0;
     if (crop_x1 <= crop_x0 || crop_y1 <= uy0) {
-        return;
+        return -1;
     }
     uint32_t crop_w = (crop_x1 - crop_x0) & ~1u;
     uint32_t crop_h = (crop_y1 - uy0) & ~1u;
 
     if (crop_w < 32u || crop_w > 1920u || crop_h < 32u || crop_h > 1080u) {
-        return;
+        return -1;
     }
     if (ystride > 4096u || uvstride > 4096u ||
         crop_x0 + crop_w > ystride || crop_x0 + crop_w > uvstride) {
-        return;
+        return -1;
     }
     if ((buf_w != 0u && crop_x0 + crop_w > buf_w) ||
         (buf_h != 0u && uy0 + crop_h > buf_h)) {
-        return;
+        return -1;
     }
 
     uint32_t uv_h = is_nv12 ? (crop_h >> 1) : crop_h;
@@ -546,7 +548,7 @@ static void lv_pipe_grade_frame(
     uint64_t y_addr  = raw_y + y_disp;
     uint64_t uv_addr = raw_uv + uv_disp;
     if (y_addr < raw_y || uv_addr < raw_uv) {
-        return;
+        return -1;
     }
 
     uint64_t y_bytes  = (uint64_t)ystride * (uint64_t)crop_h;
@@ -556,20 +558,102 @@ static void lv_pipe_grade_frame(
     uint64_t y_va     = z52_mem_to_cacheable(y_addr, y_bytes);
     uint64_t uv_va    = z52_mem_to_cacheable(uv_addr, uv_bytes);
     if (!y_pa || !uv_pa || !y_va || !uv_va) {
-        return;
+        return -1;
     }
-
-    uint8_t *y_ptr   = (uint8_t *)(uintptr_t)y_va;
-    uint8_t *uv_ptr  = (uint8_t *)(uintptr_t)uv_va;
-    uint8_t *y_crop  = y_ptr + crop_x0;
-    uint8_t *uv_crop = uv_ptr + crop_x0;
 
     /* Acquire non-blocking atomic lock so concurrent/nested callers can never double-grade
-     * the same frame buffer or overlap NEON strips (eliminates yellow horizontal glitch line). */
-    z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
+     * the same frame buffer or overlap NEON strips. */
     if (__atomic_exchange_n(&cache->busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
-        return;
+        return -1;
     }
+    z52_lv_guard_init(cache);
+
+    uint32_t dim     = buf_w | (buf_h << 16);
+    uint32_t strides = ystride | (uvstride << 16);
+    uint32_t origin  = crop_x0 | (uy0 << 16);
+    uint32_t end     = crop_x1 | (crop_y1 << 16);
+    int same = cache->fc_input_y != 0ULL &&
+               cache->fc_dim == dim && cache->fc_strides == strides &&
+               cache->fc_origin == origin && cache->fc_end == end &&
+               cache->fc_fmt == fmt;
+    uint64_t old_y  = task_submit ? cache->fc_input_y  : cache->fc_held_y;
+    uint64_t old_uv = task_submit ? cache->fc_input_uv : cache->fc_held_uv;
+    if (task_submit) {
+        cache->fc_held_desc = 0ULL;
+        cache->fc_dim       = dim;
+        cache->fc_strides   = strides;
+        cache->fc_origin    = origin;
+        cache->fc_end       = end;
+        cache->fc_fmt       = fmt;
+        cache->fc_input_y   = raw_y;
+        cache->fc_input_uv  = raw_uv;
+    } else {
+        same = same && cache->fc_held_desc == desc &&
+               cache->fc_input_y == raw_y && cache->fc_input_uv == raw_uv;
+        cache->fc_held_desc = 0ULL;
+    }
+
+    /* The incoming frame may still be under ISP/RSZ DMA (notably in 60 Hz VSYNC-locked
+     * H.265 30/60p, or on the first frame after menu exit / EVF<->LCD switch). Process
+     * the producer-retained previous frame (+0xA60) instead and redirect slot 17
+     * synchronously via direct_desc, keeping a 1-frame safe pipeline. */
+    int delayed = 0;
+    int has_retained = 0;
+    if (same && cache->fc_input_y != 0ULL && z52_lv_retained(old_y, old_uv, fmt)) {
+        uint64_t prev_y_addr  = old_y + y_disp;
+        uint64_t prev_uv_addr = old_uv + uv_disp;
+        if (prev_y_addr >= old_y && prev_uv_addr >= old_uv) {
+            uint64_t prev_y_pa  = z52_mem_to_pa(prev_y_addr, y_bytes);
+            uint64_t prev_y_va  = z52_mem_to_cacheable(prev_y_addr, y_bytes);
+            uint64_t prev_uv_pa = z52_mem_to_pa(prev_uv_addr, uv_bytes);
+            uint64_t prev_uv_va = z52_mem_to_cacheable(prev_uv_addr, uv_bytes);
+            if (prev_y_pa && prev_y_va && prev_uv_pa && prev_uv_va &&
+                (prev_y_pa + y_bytes <= y_pa || y_pa + y_bytes <= prev_y_pa) &&
+                (prev_uv_pa + uv_bytes <= uv_pa || uv_pa + uv_bytes <= prev_uv_pa) &&
+                (prev_y_pa + y_bytes <= uv_pa || uv_pa + uv_bytes <= prev_y_pa) &&
+                (prev_y_pa + y_bytes <= prev_uv_pa || prev_uv_pa + uv_bytes <= prev_y_pa)) {
+                if (task_submit) {
+                    cache->fc_held_y           = old_y;
+                    cache->fc_held_uv          = old_uv;
+                    cache->fc_held_desc        = desc;
+                    cache->fc_no_retain_streak = 0u;
+                } else {
+                    delayed = 1;
+                }
+                has_retained = 1;
+                y_pa  = prev_y_pa;
+                y_va  = prev_y_va;
+                uv_pa = prev_uv_pa;
+                uv_va = prev_uv_va;
+            }
+        }
+    }
+
+    if (!has_retained && cache->task_active != 0u) {
+        if (task_submit) {
+            if (!same) {
+                cache->fc_no_retain_streak = 0u;
+            } else if (cache->fc_no_retain_streak < 2u) {
+                cache->fc_no_retain_streak++;
+            }
+        }
+        /* Wait for the retained +0xA60 pair to prime after menu exit or EVF/LCD switch
+         * instead of grading Frame 0 in-place (prevents top-half / bottom-half tear).
+         * Falls back to in-place grading after 2 consecutive unretained frames. */
+        if (cache->fc_no_retain_streak < 2u) {
+            goto submit;
+        }
+    }
+
+    /* Never write in-place to a buffer currently being scanned out by DISP0 or DISP1.
+     * On the first retained frame this repeats the active frame read-only to prime delay. */
+    if (y_pa == z52_lv_direct_y_pa(FW_DISP0_BASE) ||
+        y_pa == z52_lv_direct_y_pa(FW_DISP1_BASE)) {
+        goto submit;
+    }
+
+    uint8_t *y_crop  = (uint8_t *)(uintptr_t)y_va + crop_x0;
+    uint8_t *uv_crop = (uint8_t *)(uintptr_t)uv_va + crop_x0;
 
     /* 8-slot double-grade ring guard: invalidate ONLY the 8 sample cache lines (~1 us). */
     uint32_t cur_gen = lv->lut_gen;
@@ -580,8 +664,7 @@ static void lv_pipe_grade_frame(
     if (lv_guard_check(cache, y_pa, uv_pa, fc_va, Z52_LV_OWNER_FC, cur_gen,
                        crop_xy, crop_wh, pre_fp)) {
         lv->skip_count++;
-        __atomic_store_n(&cache->busy, 0u, __ATOMIC_RELEASE);
-        return;
+        goto submit;
     }
 
     /* Unpack 256-entry False Color LUT into planar 64B-aligned NEON tables (once per mode) */
@@ -607,7 +690,15 @@ static void lv_pipe_grade_frame(
     lv->last_w       = crop_w;
     lv->last_h       = crop_h;
     lv->last_y_va    = y_va;
+
+submit:
+    if (delayed && z52_lv_retained(old_y, old_uv, fmt)) {
+        disp_regs[0] = z52_lv_direct_desc(cache, fmt, old_y, old_uv);
+        __atomic_store_n(&cache->fc_inflight, 1u, __ATOMIC_RELEASE);
+        return 0; /* slot 17 after releases busy, including errors */
+    }
     __atomic_store_n(&cache->busy, 0u, __ATOMIC_RELEASE);
+    return 0;
 }
 
 /* Unlocked normal-task hook at 0x402BF514 -> b 0x402D5978 (x0 = req, w1 = 0).
@@ -616,9 +707,11 @@ static void lv_pipe_grade_frame(
  * (LiveView Direct Input), leaving OSD/graphics commands 1..4 untouched. */
 void z52_lv_pipe_task_submit_before(uint64_t *regs) {
     volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
+    z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
     uint64_t fc_va = lv->fc_lut_va;
     if (fc_va == 0ULL || (fc_va & 3ULL) != 0ULL) {
         lv->active_owner = Z52_LV_OWNER_NONE;
+        lv_fc_reset_pair(cache);
         return;
     }
 
@@ -632,8 +725,6 @@ void z52_lv_pipe_task_submit_before(uint64_t *regs) {
         return;
     }
 
-    /* Latch task_active so the locked/VSYNC 0x402D5C28 hook never runs NEON inside 0x402D5A14. */
-    z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
     if (cache->task_active == 0u) {
         cache->task_active = 1u;
 #if defined(__aarch64__)
@@ -641,60 +732,41 @@ void z52_lv_pipe_task_submit_before(uint64_t *regs) {
 #endif
     }
 
-    uint32_t dim      = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
-    uint32_t buf_w    = dim & 0xFFFFu;
-    uint32_t buf_h    = (dim >> 16) & 0x3FFFu;
-    uint32_t ystride  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
-    uint32_t uvstride = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_UV_STRIDE_VA;
-    uint32_t crop_x0  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
-    int32_t  crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
-    uint32_t crop_x1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
-    uint32_t crop_y1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
-
-    /* Mirror exact pending geometry updates from stock 0x402D5BBC..0x402D5BF4 */
-    if (*(volatile const uint8_t *)(uintptr_t)(req + 0x14ULL) != 0u) {
-        buf_w    = *(volatile const uint16_t *)(uintptr_t)(req + 0x16ULL);
-        buf_h    = *(volatile const uint16_t *)(uintptr_t)(req + 0x18ULL);
-        ystride  = *(volatile const uint16_t *)(uintptr_t)(req + 0x1AULL);
-        uvstride = *(volatile const uint16_t *)(uintptr_t)(req + 0x1CULL);
+    z52_lv_geom_t g;
+    z52_lv_read_drv_geom(req, &g);
+    if (lv_pipe_grade_frame(req + 0x08ULL, NULL, &g) != 0) {
+        lv_fc_reset_pair(cache);
     }
-    if (*(volatile const uint8_t *)(uintptr_t)(req + 0x1EULL) != 0u) {
-        crop_x0  = *(volatile const uint16_t *)(uintptr_t)(req + 0x20ULL);
-        crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)(req + 0x22ULL);
-        crop_x1  = *(volatile const uint16_t *)(uintptr_t)(req + 0x24ULL);
-        crop_y1  = *(volatile const uint16_t *)(uintptr_t)(req + 0x26ULL);
-    }
-
-    lv_pipe_grade_frame(
-        req + 0x08ULL,
-        buf_w, buf_h,
-        ystride, uvstride,
-        crop_x0, crop_y0,
-        crop_x1, crop_y1);
 }
 
 /* Locked/VSYNC-context hook at 0x402D5C28 -> bl 0x402D9094 (x0 = desc).
- * Once the unlocked pre-DISP-lock hook (0x402BF514) is active, exits immediately in
- * ~3 instructions so NEON never executes while DISP+0x1224 == 0 or inside VBLANK. */
+ * When slot 53 paired a retained (+0xA60) frame, this verifies the 8-slot guard
+ * in <1 us (zero NEON under DISP lock) and redirects regs[0] via direct_desc. */
 void z52_lv_pipe_submit_before(uint64_t *regs) {
-    if (z52_lv_pipe_cache()->task_active != 0u) {
+    volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
+    uint64_t fc_va = lv->fc_lut_va;
+    if (fc_va == 0ULL || (fc_va & 3ULL) != 0ULL) {
         return;
     }
 
-    uint32_t dim      = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
-    uint32_t buf_w    = dim & 0xFFFFu;
-    uint32_t buf_h    = (dim >> 16) & 0x3FFFu;
-    uint32_t ystride  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
-    uint32_t uvstride = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_UV_STRIDE_VA;
-    uint32_t crop_x0  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
-    int32_t  crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
-    uint32_t crop_x1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
-    uint32_t crop_y1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
+    z52_lv_geom_t g;
+    z52_lv_read_drv_geom(0ULL, &g);
+    (void)lv_pipe_grade_frame(regs[0], regs, &g);
+}
 
-    lv_pipe_grade_frame(
-        regs[0],
-        buf_w, buf_h,
-        ystride, uvstride,
-        crop_x0, crop_y0,
-        crop_x1, crop_y1);
+/* Slot 17 after hook at 0x402D5C28 -> bl 0x402D9094: release busy after direct_desc submit. */
+void z52_lv_pipe_submit_after(uint64_t *regs) {
+    z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
+    if (cache->magic != Z52_LV_CACHE_MAGIC) {
+        return;
+    }
+    if (!__atomic_exchange_n(&cache->fc_inflight, 0u, __ATOMIC_ACQ_REL)) {
+        return;
+    }
+    if (regs && (regs[0] & 1u)) {
+        cache->fc_delayed++;
+    } else {
+        cache->fc_input_y = 0ULL;
+    }
+    __atomic_store_n(&cache->busy, 0u, __ATOMIC_RELEASE);
 }

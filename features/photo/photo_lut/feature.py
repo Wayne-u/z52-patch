@@ -1,4 +1,4 @@
-"""True 8-slot customizable .cube/.ZLUT 3D Photo LUT feature (pure 2A hardware MIPU).
+"""16-slot in-camera .cube -> .ZPL 3D Photo LUT feature (pure 2A hardware MIPU).
 
 - Photo LiveView: 0%-CPU EXPEED 7 hardware ISP MIPU_LV (M1 CMAT + RGB65 + 32-sector CPXS HSL)
   on LiveView-only call sites (0x40E5F724/74C/8E0/8FC).

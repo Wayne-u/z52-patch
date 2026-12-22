@@ -19,7 +19,7 @@ class GateFeature(Feature):
         ROOT / "runtime" / "z52_lv_pipe.c",
         ROOT / "runtime" / "z52_fwver.c",
     )
-    ram_bytes = 1280  # z52_lv_pipe_cache_t (64 B hdr + 384 B guard[8] + 768 B NEON FC LUT + 64 B pad)
+    ram_bytes = 1600  # z52_lv_pipe_cache_t (64 B hdr + 384 B guard[8] + 768 B NEON FC LUT + 288 B direct_desc + 96 B FC retained state)
 
     def generate_headers(self, ctx: BuildContext) -> None:
         n_feats = len(ctx.enabled_features)
@@ -57,7 +57,15 @@ class GateFeature(Feature):
                 fn="z52_lv_pipe_submit_before",
                 stage="before",
                 priority=50,
-                purpose="Fallback NV12/NV16 LiveView display pipeline (skipped once unlocked hook active)",
+                purpose="NV12/NV16 LiveView display submit redirect (retained frame) / fallback",
+            ),
+            HookSpec(
+                target_va=call_lv,
+                orig_callee=orig_lv,
+                fn="z52_lv_pipe_submit_after",
+                stage="after",
+                priority=50,
+                purpose="Release direct_desc busy lock after synchronous False Color submit",
             ),
         ]
 

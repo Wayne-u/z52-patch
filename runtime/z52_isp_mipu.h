@@ -148,16 +148,9 @@ static inline volatile z52_isp_mipu_ram_t *z52_isp_mipu_ram(void) {
     return (volatile z52_isp_mipu_ram_t *)(uintptr_t)Z52_RAM_ISP_MIPU_VA;
 }
 
-/* ---- Control & On-Camera 3D LUT Fitting API ---- */
+/* ---- Control API ---- */
 
-/* Fit any 17^3 BT.601 full-range YCbCr .ZLUT table (14,739 B) into an EXPEED 7
- * MIPU hardware grade (M1 linear 3x3 CMAT + 3x65 post-gamma RGB65 + 32-sector CPXS HSL). */
-void z52_isp_mipu_fit_zlut(const uint8_t *lut17, z52_mipu_grade_t *out);
-
-/* Publish/update active 17^3 .ZLUT for LiveView + Still hardware grading (O(1) no-op if unchanged). */
-void z52_isp_mipu_set_zlut(const uint8_t *lut17, uint32_t lut_gen, uint32_t shoot_mode_mask);
-
-/* Publish a host pre-fitted 800 B EXPEED 7 MIPU 2A grade directly (0 on-camera fitting; O(1) no-op if unchanged). */
+/* Publish a pre-fitted 800 B EXPEED 7 MIPU 2A grade directly (0 on-camera fitting; O(1) no-op if unchanged). */
 void z52_isp_mipu_set_grade(const z52_mipu_grade_t *grade, uint32_t grade_key, uint32_t shoot_mode_mask);
 
 /* Configure Still MIPU stage/path enable bitmask (Z52_MIPU_STILL_EN_*). */

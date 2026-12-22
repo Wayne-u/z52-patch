@@ -60,9 +60,10 @@ typedef struct z52_lv_guard_entry {
 
 _Static_assert(sizeof(z52_lv_guard_entry_t) == 48u, "z52_lv_guard_entry_t must be 48 bytes");
 
-/* 1,280 B RAM block allocated via GateFeature.ram_bytes (Z52_RAM_GATE_VA).
- * Houses the 8-slot ring guard and 64-byte-aligned split 256-byte NEON Y/Cb/Cr
- * False Color LUTs in L1D-hot cacheable RAM. */
+/* 1,600 B RAM block allocated via GateFeature.ram_bytes (Z52_RAM_GATE_VA).
+ * Houses the 8-slot ring guard, 64-byte-aligned split 256-byte NEON Y/Cb/Cr
+ * False Color LUTs, synchronous direct-submit descriptor, and retained-pair
+ * state in L1D-hot cacheable RAM. */
 typedef struct z52_lv_pipe_cache {
     uint32_t magic;                             /* +0x000: Z52_LV_CACHE_MAGIC */
     uint32_t guard_next;                        /* +0x004: next eviction index in guard[0..7] */
@@ -72,18 +73,27 @@ typedef struct z52_lv_pipe_cache {
     uint32_t task_active;                       /* +0x018: 1 once unlocked hook (0x402BF514) ran */
     uint32_t _hdr_pad[9];                       /* +0x01C..+0x03F: pad header to 64 B */
     z52_lv_guard_entry_t guard[Z52_LV_GUARD_SLOTS]; /* +0x040..+0x1BF: 384 B (8 x 48 B) */
-    union {
-        struct {
-            uint8_t  fc_y[256];                         /* +0x1C0..+0x2BF: 64B-aligned Y LUT */
-            uint8_t  fc_cb[256];                        /* +0x2C0..+0x3BF: 64B-aligned Cb LUT */
-            uint8_t  fc_cr[256];                        /* +0x3C0..+0x4BF: 64B-aligned Cr LUT */
-        };
-        uint64_t direct_desc[FW_LV_DESC_MIN_SIZE / 8];
-    };
-    uint8_t  _reserved[64];                     /* +0x4C0..+0x4FF: pad to 1,280 B (0x500) */
+    uint8_t  fc_y[256];                         /* +0x1C0..+0x2BF: 64B-aligned Y LUT */
+    uint8_t  fc_cb[256];                        /* +0x2C0..+0x3BF: 64B-aligned Cb LUT */
+    uint8_t  fc_cr[256];                        /* +0x3C0..+0x4BF: 64B-aligned Cr LUT */
+    uint64_t direct_desc[FW_LV_DESC_MIN_SIZE / 8]; /* +0x4C0..+0x5DF: 288 B sync submit desc */
+    uint64_t fc_input_y;                        /* +0x5E0: latest incoming raw Y VA */
+    uint64_t fc_input_uv;                       /* +0x5E8: latest incoming raw UV VA */
+    uint64_t fc_held_y;                         /* +0x5F0: retained (+0xA60) Y VA for slot 17 */
+    uint64_t fc_held_uv;                        /* +0x5F8: retained (+0xA60) UV VA for slot 17 */
+    uint64_t fc_held_desc;                      /* +0x600: paired slot-53 desc VA */
+    uint32_t fc_dim;                            /* +0x608: buf_w | (buf_h << 16) */
+    uint32_t fc_strides;                        /* +0x60C: ystride | (uvstride << 16) */
+    uint32_t fc_origin;                         /* +0x610: crop_x0 | (crop_y0 << 16) */
+    uint32_t fc_end;                            /* +0x614: crop_x1 | (crop_y1 << 16) */
+    uint32_t fc_fmt;                            /* +0x618: format code (3 or 4) */
+    uint32_t fc_inflight;                       /* +0x61C: 1 while slot 17 holds busy for FC */
+    uint32_t fc_delayed;                        /* +0x620: count of delayed-frame FC submits */
+    uint32_t fc_no_retain_streak;               /* +0x624: consecutive frames without +0xA60 retain */
+    uint8_t  _reserved[24];                     /* +0x628..+0x63F: pad to 1,600 B (0x640) */
 } z52_lv_pipe_cache_t;
 
-_Static_assert(sizeof(z52_lv_pipe_cache_t) == 1280u, "z52_lv_pipe_cache_t must be 1280 bytes");
+_Static_assert(sizeof(z52_lv_pipe_cache_t) == 1600u, "z52_lv_pipe_cache_t must be 1600 bytes");
 #ifdef Z52_RAM_GATE_SIZE
 _Static_assert(sizeof(z52_lv_pipe_cache_t) <= Z52_RAM_GATE_SIZE, "z52_lv_pipe_cache_t exceeds gate RAM");
 #endif
@@ -117,11 +127,9 @@ static inline int z52_lv_retained(uint64_t y, uint64_t uv, uint32_t fmt) {
     return 0;
 }
 
-/* 402D9094 consumes fmt, Y and UV synchronously. Hold busy through return.
- * Invalidate the unpacked false-color cache before borrowing its storage. */
+/* 402D9094 consumes fmt, Y and UV synchronously. Hold busy through return. */
 static inline uint64_t z52_lv_direct_desc(z52_lv_pipe_cache_t *cache, uint32_t fmt,
                                           uint64_t y, uint64_t uv) {
-    cache->fc_cache_va = 0;
     cache->direct_desc[FW_LV_DESC_FMT_OFF / 8] = fmt;
     cache->direct_desc[FW_LV_DESC_Y_VA_OFF / 8] = y;
     cache->direct_desc[FW_LV_DESC_UV_VA_OFF / 8] = uv;
@@ -160,9 +168,10 @@ static inline void z52_lv_read_drv_geom(uint64_t req, z52_lv_geom_t *g) {
     g->fmt      = 0u;
     if (req != 0ULL) {
         if (*(volatile const uint8_t *)(uintptr_t)(req + 0x14ULL) != 0u) {
-            g->buf_w   = *(volatile const uint16_t *)(uintptr_t)(req + 0x16ULL);
-            g->buf_h   = *(volatile const uint16_t *)(uintptr_t)(req + 0x18ULL);
-            g->ystride = *(volatile const uint16_t *)(uintptr_t)(req + 0x1AULL);
+            g->buf_w    = *(volatile const uint16_t *)(uintptr_t)(req + 0x16ULL);
+            g->buf_h    = *(volatile const uint16_t *)(uintptr_t)(req + 0x18ULL);
+            g->ystride  = *(volatile const uint16_t *)(uintptr_t)(req + 0x1AULL);
+            g->uvstride = *(volatile const uint16_t *)(uintptr_t)(req + 0x1CULL);
         }
         if (*(volatile const uint8_t *)(uintptr_t)(req + 0x1EULL) != 0u) {
             g->crop_x0 = *(volatile const uint16_t *)(uintptr_t)(req + 0x20ULL);
@@ -244,6 +253,19 @@ static inline void z52_lv_guard_init(z52_lv_pipe_cache_t *c) {
     }
     c->fc_cache_va  = 0ULL;
     c->fc_cache_gen = 0u;
+    c->fc_input_y   = 0ULL;
+    c->fc_input_uv  = 0ULL;
+    c->fc_held_y    = 0ULL;
+    c->fc_held_uv   = 0ULL;
+    c->fc_held_desc = 0ULL;
+    c->fc_dim       = 0u;
+    c->fc_strides   = 0u;
+    c->fc_origin    = 0u;
+    c->fc_end       = 0u;
+    c->fc_fmt       = 0u;
+    c->fc_inflight         = 0u;
+    c->fc_delayed          = 0u;
+    c->fc_no_retain_streak = 0u;
 #if defined(__aarch64__)
     __asm__ volatile("dmb ishst" ::: "memory");
 #endif
@@ -253,7 +275,10 @@ static inline void z52_lv_guard_init(z52_lv_pipe_cache_t *c) {
 /* HookSpec callback installed at 0x402BF514 -> b 0x402D5978 (unlocked, BEFORE 0x402D5A14). */
 void z52_lv_pipe_task_submit_before(uint64_t *regs);
 
-/* HookSpec callback installed at 0x402D5C28 -> bl 0x402D9094 (legacy fallback; skipped if task_active). */
+/* HookSpec callback installed at 0x402D5C28 -> bl 0x402D9094 (before: redirect retained frame / fallback). */
 void z52_lv_pipe_submit_before(uint64_t *regs);
+
+/* HookSpec callback installed at 0x402D5C28 -> bl 0x402D9094 (after: release direct_desc busy lock). */
+void z52_lv_pipe_submit_after(uint64_t *regs);
 
 #endif /* Z52_LV_PIPE_H */

@@ -201,5 +201,214 @@ class TestFalseColorAArch64CompileAndLink(unittest.TestCase):
                 self.assertIn(sym, syms)
 
 
+class TestFalseColorRetainedPipelineHost(unittest.TestCase):
+    def test_retained_frame_delay_protects_incoming_and_active_disp(self) -> None:
+        harness = r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static uint8_t  g_ram[0x10000];
+static uint32_t g_shoot_mode = 1u;
+static uint32_t g_disp_state = 1u;
+static uint32_t g_drv_dim    = (64u << 16) | 64u;
+static uint16_t g_drv_ystr   = 64u;
+static uint16_t g_drv_uvstr  = 64u;
+static uint16_t g_drv_cx0    = 0u;
+static int16_t  g_drv_cy0    = 0;
+static uint16_t g_drv_cx1    = 64u;
+static uint16_t g_drv_cy1    = 64u;
+static uint32_t g_disp0[0x300 / 4];
+static uint32_t g_disp1[0x300 / 4];
+
+#include "fw_api.h"
+#include "z52_mmu_addrs.h"
+
+static uint64_t g_queue[4 * FW_LV_QUEUE_STRIDE / 8];
+
+#undef Z52_STATE_RAM_VA
+#undef FW_SHOOT_MODE_VA
+#undef FW_DISP_VA_STATE_VA
+#undef FW_DISP_DRV_DIM_VA
+#undef FW_DISP_DRV_Y_STRIDE_VA
+#undef FW_DISP_DRV_UV_STRIDE_VA
+#undef FW_DISP_DRV_CROP_X0_VA
+#undef FW_DISP_DRV_CROP_Y0_VA
+#undef FW_DISP_DRV_CROP_X1_VA
+#undef FW_DISP_DRV_CROP_Y1_VA
+#undef FW_DISP0_BASE
+#undef FW_DISP1_BASE
+#undef FW_LV_QUEUE_VA
+
+#define Z52_STATE_RAM_VA          ((uint64_t)(uintptr_t)g_ram)
+#define Z52_RAM_GATE_VA           (Z52_STATE_RAM_VA + 0x200ULL)
+#define Z52_RAM_GATE_SIZE         1600u
+#define FW_SHOOT_MODE_VA          ((uint64_t)(uintptr_t)&g_shoot_mode)
+#define FW_DISP_VA_STATE_VA       ((uint64_t)(uintptr_t)&g_disp_state)
+#define FW_DISP_DRV_DIM_VA        ((uint64_t)(uintptr_t)&g_drv_dim)
+#define FW_DISP_DRV_Y_STRIDE_VA   ((uint64_t)(uintptr_t)&g_drv_ystr)
+#define FW_DISP_DRV_UV_STRIDE_VA  ((uint64_t)(uintptr_t)&g_drv_uvstr)
+#define FW_DISP_DRV_CROP_X0_VA    ((uint64_t)(uintptr_t)&g_drv_cx0)
+#define FW_DISP_DRV_CROP_Y0_VA    ((uint64_t)(uintptr_t)&g_drv_cy0)
+#define FW_DISP_DRV_CROP_X1_VA    ((uint64_t)(uintptr_t)&g_drv_cx1)
+#define FW_DISP_DRV_CROP_Y1_VA    ((uint64_t)(uintptr_t)&g_drv_cy1)
+#define FW_DISP0_BASE             ((uint64_t)(uintptr_t)g_disp0)
+#define FW_DISP1_BASE             ((uint64_t)(uintptr_t)g_disp1)
+#define FW_LV_QUEUE_VA            ((uint64_t)(uintptr_t)g_queue)
+
+#define Z52_MEM_H
+#define Z52_RAM_H
+#define Z52_GATE_H
+typedef struct {
+    uint64_t fc_lut_va;
+    uint64_t log_lut_va;
+    uint64_t photo_lut_va;
+    uint32_t fc_frames;
+    uint32_t log_frames;
+    uint32_t photo_frames;
+    uint32_t lut_gen;
+    uint32_t last_w;
+    uint32_t last_h;
+    uint32_t active_owner;
+    uint32_t skip_count;
+    uint64_t last_y_va;
+} z52_lv_pipe_ctrl_t;
+typedef struct {
+    uint8_t _pad[0xC0];
+    z52_lv_pipe_ctrl_t lv;
+} z52_core_ram_t;
+static inline volatile z52_core_ram_t *z52_core_ram(void) {
+    return (volatile z52_core_ram_t *)(uintptr_t)Z52_STATE_RAM_VA;
+}
+static inline uint64_t z52_mem_to_pa(uint64_t addr, uint64_t len) {
+    return (addr && len) ? addr : 0ULL;
+}
+static inline uint64_t z52_mem_to_cacheable(uint64_t addr, uint64_t len) {
+    return (addr && len) ? addr : 0ULL;
+}
+static inline void z52_mem_dcache_inv_nodsb(const void *a, uint64_t l) { (void)a; (void)l; }
+__attribute__((unused)) static inline void z52_mem_dcache_clean_inv_nodsb(const void *a, uint64_t l) { (void)a; (void)l; }
+static inline void z52_mem_dsb_sy(void) {}
+
+#include "z52_lv_pipe.c"
+
+static void set_disp_active(uint32_t *disp, uint64_t y_pa) {
+    disp[FW_DISP_DIRECT_CTRL / 4] = 3u;
+    disp[FW_DISP_DIRECT_Y / 4]     = (uint32_t)(y_pa & 0xFFFFFFFFULL);
+    disp[FW_DISP_DIRECT_Y / 4 + 1] = (uint32_t)((y_pa >> 32) & 0xFULL);
+}
+
+static void set_retained_node(uint64_t y, uint64_t uv, uint32_t fmt) {
+    uint8_t *q = (uint8_t *)g_queue;
+    uint8_t *node = q + FW_LV_QUEUE_FIRST;
+    memset(q, 0, sizeof(g_queue));
+    node[0] = 1u;
+    *(uint64_t *)(node + 0x20) = y;
+    *(uint64_t *)(node + 0x28) = uv;
+    *(uint32_t *)(node + 0x30) = fmt;
+    *(uint64_t *)(node + 0xB0) = FW_LV_RELEASE_FN;
+    *(uint64_t *)(q + FW_LV_QUEUE_PREV) = (uint64_t)(uintptr_t)node;
+}
+
+int main(void) {
+    static uint32_t fc_lut[256];
+    for (uint32_t i = 0; i < 256; i++) {
+        uint8_t ny = (uint8_t)(i ^ 0x55u);
+        fc_lut[i] = (uint32_t)ny | ((uint32_t)ny << 8) | (0x44u << 16) | (0xCCu << 24);
+    }
+    z52_core_ram()->lv.fc_lut_va = (uint64_t)(uintptr_t)fc_lut;
+    z52_core_ram()->lv.lut_gen   = 1u;
+
+    static uint8_t ybuf[4][64 * 64];
+    static uint8_t uvbuf[4][64 * 32];
+    static uint8_t req[0x140];
+
+    for (int f = 0; f < 4; f++) {
+        memset(ybuf[f], (uint8_t)(0x20 + f * 0x10), sizeof(ybuf[f]));
+        memset(uvbuf[f], 0x80, sizeof(uvbuf[f]));
+    }
+
+    /* Frame 0: initial frame (menu exit / EVF<->LCD switch), no retained previous frame yet.
+     * Must NOT grade Frame 0 in-place so the first frame never tears top/bottom half. */
+    memset(req, 0, sizeof(req));
+    *(uint32_t *)(req + 0x08 + FW_LV_DESC_FMT_OFF)   = FW_LV_FMT_NV12_8BIT;
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_Y_VA_OFF)  = (uint64_t)(uintptr_t)ybuf[0];
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_UV_VA_OFF) = (uint64_t)(uintptr_t)uvbuf[0];
+    uint64_t regs53[8] = { (uint64_t)(uintptr_t)req };
+    z52_lv_pipe_task_submit_before(regs53);
+    assert(ybuf[0][0] == 0x20u && uvbuf[0][0] == 0x80u); /* Frame 0 untouched */
+    uint64_t regs17[8] = { (uint64_t)(uintptr_t)(req + 0x08) };
+    z52_lv_pipe_submit_before(regs17);
+    assert(ybuf[0][0] == 0x20u && uvbuf[0][0] == 0x80u); /* Frame 0 still untouched in slot 17 */
+    assert(regs17[0] == (uint64_t)(uintptr_t)(req + 0x08));
+    regs17[0] = 1u;
+    z52_lv_pipe_submit_after(regs17);
+    assert(z52_lv_pipe_cache()->busy == 0u);
+    set_disp_active(g_disp1, (uint64_t)(uintptr_t)ybuf[0]);
+
+    /* Frame 1: ybuf[0] is retained AND currently scanned out by DISP1 -> prime delay read-only! */
+    set_retained_node((uint64_t)(uintptr_t)ybuf[0], (uint64_t)(uintptr_t)uvbuf[0], FW_LV_FMT_NV12_8BIT);
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_Y_VA_OFF)  = (uint64_t)(uintptr_t)ybuf[1];
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_UV_VA_OFF) = (uint64_t)(uintptr_t)uvbuf[1];
+    z52_lv_pipe_task_submit_before(regs53);
+    /* Incoming ybuf[1] must NOT be touched while under DMA! */
+    assert(ybuf[1][0] == 0x30u);
+    assert(uvbuf[1][0] == 0x80u);
+    regs17[0] = (uint64_t)(uintptr_t)(req + 0x08);
+    z52_lv_pipe_submit_before(regs17);
+    assert(regs17[0] == (uint64_t)(uintptr_t)z52_lv_pipe_cache()->direct_desc);
+    assert(*(uint64_t *)(uintptr_t)(regs17[0] + FW_LV_DESC_Y_VA_OFF) == (uint64_t)(uintptr_t)ybuf[0]);
+    assert(z52_lv_pipe_cache()->fc_inflight == 1u);
+    assert(z52_lv_pipe_cache()->busy == 1u);
+    regs17[0] = 1u;
+    z52_lv_pipe_submit_after(regs17);
+    assert(z52_lv_pipe_cache()->fc_inflight == 0u);
+    assert(z52_lv_pipe_cache()->busy == 0u);
+    assert(z52_lv_pipe_cache()->fc_delayed == 1u);
+
+    /* Frame 2: ybuf[1] is retained and NOT scanned out (DISP1 still scans ybuf[0]).
+     * Slot 53 grades ybuf[1]/uvbuf[1]; incoming ybuf[2]/uvbuf[2] stays untouched! */
+    set_retained_node((uint64_t)(uintptr_t)ybuf[1], (uint64_t)(uintptr_t)uvbuf[1], FW_LV_FMT_NV12_8BIT);
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_Y_VA_OFF)  = (uint64_t)(uintptr_t)ybuf[2];
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_UV_VA_OFF) = (uint64_t)(uintptr_t)uvbuf[2];
+    z52_lv_pipe_task_submit_before(regs53);
+    assert(ybuf[1][0] == (0x30u ^ 0x55u));
+    assert(uvbuf[1][0] == 0x44u && uvbuf[1][1] == 0xCCu);
+    assert(ybuf[2][0] == 0x40u && uvbuf[2][0] == 0x80u); /* incoming untouched! */
+    uint32_t frames_before = z52_core_ram()->lv.fc_frames;
+    regs17[0] = (uint64_t)(uintptr_t)(req + 0x08);
+    z52_lv_pipe_submit_before(regs17);
+    /* Slot 17 must hit the 8-slot guard (no double-grade!) and redirect to ybuf[1]. */
+    assert(z52_core_ram()->lv.fc_frames == frames_before);
+    assert(regs17[0] == (uint64_t)(uintptr_t)z52_lv_pipe_cache()->direct_desc);
+    assert(*(uint64_t *)(uintptr_t)(regs17[0] + FW_LV_DESC_Y_VA_OFF) == (uint64_t)(uintptr_t)ybuf[1]);
+    regs17[0] = 1u;
+    z52_lv_pipe_submit_after(regs17);
+    assert(z52_lv_pipe_cache()->busy == 0u);
+    assert(z52_lv_pipe_cache()->fc_delayed == 2u);
+
+    puts("FC_RETAINED_OK");
+    return 0;
+}
+"""
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "test_fc_retained.c"
+            exe = Path(td) / "test_fc_retained"
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run(
+                [
+                    "clang", "-O2", "-Wall", "-Wextra",
+                    f"-I{ROOT / 'firmware' / 'z52_c120'}",
+                    f"-I{ROOT / 'runtime'}",
+                    str(src), "-o", str(exe),
+                ],
+                check=True,
+            )
+            out = subprocess.check_output([str(exe)], text=True)
+            self.assertIn("FC_RETAINED_OK", out)
+
+
 if __name__ == "__main__":
     unittest.main()

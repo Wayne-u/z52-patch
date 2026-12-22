@@ -197,7 +197,7 @@ Z52_CUSTOM_FIRMWARE/
 │   ├── display/                    false_color
 │   └── audio/                      shutter_sound
 ├── tests/                          Host unit tests, Unicorn code slices and C fault injection tests
-├── tools/                          selftest, z52_ctl, color charts, color evaluation, audio and ZLUT tools
+├── tools/                          selftest, z52_ctl, color charts, color evaluation, audio and offline LUT reference tools
 ├── qemu/                           Emulator patches, synthetic SNOR, NAND setup and launch scripts
 ├── docs/                           Documentation index in docs/README.md
 └── build/                          Local images, patches, manifests and intermediate files

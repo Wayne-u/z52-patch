@@ -236,7 +236,7 @@ static uint16_t g_drv_cx1 = 128u;
 static uint16_t g_drv_cy1 = 128u;
 #define Z52_STATE_RAM_VA            ((uint64_t)(uintptr_t)g_ram)
 #define Z52_RAM_GATE_VA             (Z52_STATE_RAM_VA + 0x200ULL)
-#define Z52_RAM_GATE_SIZE           1280u
+#define Z52_RAM_GATE_SIZE           1600u
 #define Z52_RAM_PHOTO_FX_VA         (Z52_STATE_RAM_VA + 0x100ULL)
 #define Z52_RAM_PHOTO_FX_SIZE       192u
 #define FW_SHOOT_MODE_VA            ((uint64_t)(uintptr_t)&g_shoot_mode)

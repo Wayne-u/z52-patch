@@ -167,7 +167,7 @@ void z52_false_color_tick(void) {
     uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
     volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
 
-    if (target == Z52_FC_MODE_OFF || shoot_mode != 1u || disp_state > 1u) {
+    if (target == Z52_FC_MODE_OFF || shoot_mode != 1u) {
         if (lv->fc_lut_va != 0ULL) {
             lv->fc_lut_va = 0ULL;
             lv->lut_gen++;
@@ -187,6 +187,16 @@ void z52_false_color_tick(void) {
     if (lv->fc_lut_va != lut_va) {
         lv->fc_lut_va = lut_va;
         lv->lut_gen++;
+    }
+
+    /* Keep lv->fc_lut_va armed while in menu / EVF-LCD transition (disp_state > 1)
+     * so z52_lv_pipe.c resumes immediately on the first LiveView frame without
+     * waiting for the periodic tick; z52_lv_pipe.c gates pixel writes on disp_state <= 1. */
+    if (disp_state > 1u) {
+        z52_core_ram()->osd.active_mask &= ~Z52_OSD_OWNER_FC;
+        st->menu_paused   = 1u;
+        st->overlay_dirty = 0u;
+        return;
     }
     z52_core_ram()->osd.active_mask |= Z52_OSD_OWNER_FC;
     st->menu_paused   = 0u;
