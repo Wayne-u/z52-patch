@@ -246,52 +246,50 @@ int main(void) {
     /* 2. Word 2 empty -> initializes cleanly preserving stock low byte, independent of Word 1. */
     wr32(FW_PERSIST_WORD_VA, valid_w1);
     wr32(FW_PERSIST_WORD2_VA, 0x000000C3u); /* factory-empty with stock low byte 0xC3 */
-    z52_persist2_set_field(Z52_PERSIST2_LOG_LUT_SHIFT, Z52_PERSIST2_LOG_LUT_MASK, 3u);
+    z52_persist2_set_field(4u, 0xFu, 3u);
     uint32_t w2 = rd32(FW_PERSIST_WORD2_VA);
     assert((w2 & 0xFFu) == 0xC3u);
     assert(z52_persist_classify_word(w2, &p) == Z52_PERSIST_WORD_VALID);
-    assert(((p >> Z52_PERSIST2_PHOTO_LUT_SHIFT) & Z52_PERSIST2_PHOTO_LUT_MASK) == 0u);
-    assert(((p >> Z52_PERSIST2_LOG_LUT_SHIFT) & Z52_PERSIST2_LOG_LUT_MASK) == 3u);
+    assert((p & 0xFu) == 0u);
+    assert(((p >> 4u) & 0xFu) == 3u);
     assert(((p >> Z52_PERSIST2_NRAW_SHIFT) & Z52_PERSIST2_NRAW_MASK) == 0u);
 
     /* 3. N-RAW initializes Word 2 via z52_persist2_update_word -> preserves stock byte, clean payload. */
     uint32_t w2_nraw = z52_persist2_update_word(0x0000007Eu, Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, 0x13u);
     assert((w2_nraw & 0xFFu) == 0x7Eu);
     assert(z52_persist_classify_word(w2_nraw, &p) == Z52_PERSIST_WORD_VALID);
-    assert(((p >> Z52_PERSIST2_PHOTO_LUT_SHIFT) & Z52_PERSIST2_PHOTO_LUT_MASK) == 0u);
-    assert(((p >> Z52_PERSIST2_LOG_LUT_SHIFT) & Z52_PERSIST2_LOG_LUT_MASK) == 0u);
+    assert((p & 0xFFu) == 0u);
     assert(((p >> Z52_PERSIST2_NRAW_SHIFT) & Z52_PERSIST2_NRAW_MASK) == 0x13u);
 
-    /* 4. Explicit Photo LUT = OFF (0) into Word 2 remains 0 across subsequent updates. */
+    /* 4. Explicit low-bit field = 0 into Word 2 remains 0 across subsequent updates. */
     wr32(FW_PERSIST_WORD_VA, valid_w1);
     wr32(FW_PERSIST_WORD2_VA, 0x00000042u);
-    z52_persist2_set_field(Z52_PERSIST2_PHOTO_LUT_SHIFT, Z52_PERSIST2_PHOTO_LUT_MASK, 0u);
-    z52_persist2_set_field(Z52_PERSIST2_LOG_LUT_SHIFT, Z52_PERSIST2_LOG_LUT_MASK, 5u);
+    z52_persist2_set_field(0u, 0xFu, 0u);
+    z52_persist2_set_field(4u, 0xFu, 5u);
     w2 = rd32(FW_PERSIST_WORD2_VA);
     w2 = z52_persist2_update_word(w2, Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, 0x17u);
     assert((w2 & 0xFFu) == 0x42u);
     assert(z52_persist_classify_word(w2, &p) == Z52_PERSIST_WORD_VALID);
-    assert(((p >> Z52_PERSIST2_PHOTO_LUT_SHIFT) & Z52_PERSIST2_PHOTO_LUT_MASK) == 0u);
-    assert(((p >> Z52_PERSIST2_LOG_LUT_SHIFT) & Z52_PERSIST2_LOG_LUT_MASK) == 5u);
+    assert((p & 0xFu) == 0u);
+    assert(((p >> 4u) & 0xFu) == 5u);
     assert(((p >> Z52_PERSIST2_NRAW_SHIFT) & Z52_PERSIST2_NRAW_MASK) == 0x17u);
 
     /* 5. Corrupt Word 2 -> recovers cleanly, preserves stock low byte. */
     wr32(FW_PERSIST_WORD_VA, valid_w1);
     wr32(FW_PERSIST_WORD2_VA, 0xDEADBE88u); /* bad CRC, stock low byte 0x88 */
-    z52_persist2_set_field(Z52_PERSIST2_LOG_LUT_SHIFT, Z52_PERSIST2_LOG_LUT_MASK, 1u);
+    z52_persist2_set_field(4u, 0xFu, 1u);
     w2 = rd32(FW_PERSIST_WORD2_VA);
     assert((w2 & 0xFFu) == 0x88u);
     assert(z52_persist_classify_word(w2, &p) == Z52_PERSIST_WORD_VALID);
-    assert(((p >> Z52_PERSIST2_PHOTO_LUT_SHIFT) & Z52_PERSIST2_PHOTO_LUT_MASK) == 0u);
-    assert(((p >> Z52_PERSIST2_LOG_LUT_SHIFT) & Z52_PERSIST2_LOG_LUT_MASK) == 1u);
+    assert((p & 0xFu) == 0u);
+    assert(((p >> 4u) & 0xFu) == 1u);
 
     /* 6. Multiple updates preserve all fields independently */
-    z52_persist2_set_field(Z52_PERSIST2_PHOTO_LUT_SHIFT, Z52_PERSIST2_PHOTO_LUT_MASK, 7u);
+    z52_persist2_set_field(0u, 0xFu, 7u);
     z52_persist2_set_field(Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, 0x1Bu);
-    z52_persist2_set_field(Z52_PERSIST2_LOG_LUT_SHIFT, Z52_PERSIST2_LOG_LUT_MASK, 4u);
-    uint32_t pl = 0u, ll = 0u;
-    assert(z52_persist2_load(&pl, &ll) == 1);
-    assert(pl == 7u && ll == 4u);
+    z52_persist2_set_field(4u, 0xFu, 4u);
+    assert(z52_persist2_get_field(0u, 0xFu, 0u) == 7u);
+    assert(z52_persist2_get_field(4u, 0xFu, 0u) == 4u);
     assert(z52_persist2_get_field(Z52_PERSIST2_NRAW_SHIFT, Z52_PERSIST2_NRAW_MASK, 0u) == 0x1Bu);
     assert((rd32(FW_PERSIST_WORD2_VA) & 0xFFu) == 0x88u);
     return 0;
@@ -432,7 +430,7 @@ int main(void) {
     assert((sb0[OG_RESTORE] & 0xFFu) == 0xA5u);
     uint16_t p2 = 0u;
     assert(z52_persist_classify_word(sb0[OG_RESTORE], &p2) == Z52_PERSIST_WORD_VALID);
-    assert(((p2 >> Z52_PERSIST2_PHOTO_LUT_SHIFT) & Z52_PERSIST2_PHOTO_LUT_MASK) == 0u);
+    assert((p2 & 0xFFu) == 0u);
     assert(((p2 >> Z52_PERSIST2_NRAW_SHIFT) & Z52_PERSIST2_NRAW_MASK) == og_restore_tag(3u, 7u));
     /* Bank 2 must NOT have been shadowed (original pointer preserved, independent restore info intact) */
     assert(blocks[3u * 2u] == b2);
@@ -450,7 +448,7 @@ int main(void) {
     sb0 = (uint32_t *)(uintptr_t)blocks[0];
     assert(z52_persist_classify_word(sb0[OG_RESTORE], &p2) == Z52_PERSIST_WORD_VALID);
     assert(((p2 >> Z52_PERSIST2_NRAW_SHIFT) & Z52_PERSIST2_NRAW_MASK) == 0u);
-    assert(((p2 >> Z52_PERSIST2_PHOTO_LUT_SHIFT) & Z52_PERSIST2_PHOTO_LUT_MASK) == 5u); /* Photo LUT untouched */
+    assert((p2 & 0xFu) == 5u); /* Other Word 2 bits untouched */
     assert((sb0[OG_RESTORE] & 0xFFu) == 0x77u);
 
     /* 6. Manual selection overrides deferred auto-restore */

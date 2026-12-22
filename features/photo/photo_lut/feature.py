@@ -66,6 +66,7 @@ class PhotoLutFeature(Feature):
         ROOT / "runtime" / "z52_isp_mipu.c",
         ROOT / "runtime" / "z52_ui_kit.c",
         ROOT / "runtime" / "z52_cube_fit.c",
+        ROOT / "runtime" / "z52_cube_fit_photo.c",
         FEAT_DIR / "photo_lut.c",
     )
     include_dirs = (FEAT_DIR,)

@@ -78,24 +78,6 @@
 #define Z52_LUT_SRC_SD_B          3u
 #define Z52_LUT_SRC_QEMU_VFS      4u           /* QSD2 / QSD1 */
 
-#define Z52_LUT_OK                0
-#define Z52_LUT_ERR_ARG          (-1)
-#define Z52_LUT_ERR_BUSY         (-2)
-#define Z52_LUT_ERR_NOT_FOUND    (-3)
-#define Z52_LUT_ERR_READ         (-4)
-#define Z52_LUT_ERR_BAD_HDR      (-5)
-#define Z52_LUT_ERR_BAD_CRC      (-6)
-
-typedef struct z52_lut_meta {
-    uint32_t crc32;
-    uint32_t flags;
-    uint16_t version;                     /* 3 */
-    uint8_t  source;                      /* Z52_LUT_SRC_* */
-    uint8_t  has_name;                    /* 1 if header supplied a non-empty name */
-    char     name[Z52_ZLUT_NAME_MAX];     /* Sanitized NUL-terminated ASCII */
-    char     short_name[Z52_ZLUT_SHORT_MAX]; /* Sanitized <=6 char NUL-terminated ASCII */
-} z52_lut_meta_t;
-
 /* ---- Fixed Pool Slot Pointer Helpers ---- */
 
 static inline uint8_t *z52_lut_photo_slot_ptr(uint32_t slot) {
@@ -240,38 +222,9 @@ static inline void z52_lut_trilinear_17(
     *ocr = (uint8_t)(rcr > 255u ? 255u : rcr);
 }
 
-/* ---- Compiled Pure-RO Loader Functions (runtime/z52_lut_io.c) ---- */
+/* ---- Compiled Pure-RO Helper (runtime/z52_lut_io.c) ---- */
 
 /* Compute IEEE 802.3 CRC32 over `len` bytes. */
 uint32_t z52_lut_crc32(const uint8_t *buf, uint32_t len);
-
-/* Validate an in-memory .ZLUT v3 (15,251 B, Video) buffer and verify CRC32 and VA bundle bounds.
- * On Z52_LUT_OK, sets `*out_table` to the 14,739B payload inside `raw` and fills `*out_meta`. */
-int32_t  z52_lut_parse_zlut(
-    const uint8_t  *raw,
-    uint32_t        raw_len,
-    const uint8_t **out_table,
-    z52_lut_meta_t *out_meta);
-
-/* Validate an in-memory .ZPLUT (.ZLUT v4, 3,264 B, Photo 2A) buffer, CRC32, and all 4 MIPU grades.
- * On Z52_LUT_OK, sets `*out_grades` to the 3,200B payload (4 x 800B z52_mipu_grade_t) and fills `*out_meta`. */
-int32_t  z52_lut_parse_zlut_v4(
-    const uint8_t  *raw,
-    uint32_t        raw_len,
-    const uint8_t **out_grades,
-    z52_lut_meta_t *out_meta);
-
-/* Probe QSD2 -> QSD1 -> A:\ -> B:\ for Photo (.ZPLUT/.ZPL v4) slot 1..8 or
- * Video (.ZLUT/.ZLT v3) slot 2..8, verify in scratch, and commit to the fixed DRAM pool.
- * Corrupt/bad-CRC files never overwrite an already-loaded live slot. */
-int32_t  z52_lut_load_slot(uint32_t kind, uint32_t slot, z52_lut_meta_t *out_meta);
-
-/* Format "<slot>: <name>" (<= 31 chars) and short label (<= 6 chars) from metadata. */
-void     z52_lut_format_slot_label(
-    uint32_t    slot,
-    const char *raw_name,
-    const char *raw_short,
-    char        out_label[Z52_ZLUT_NAME_MAX],
-    char        out_short[Z52_ZLUT_SHORT_MAX]);
 
 #endif /* Z52_LUT_IO_H */

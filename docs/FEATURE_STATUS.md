@@ -66,7 +66,7 @@
 | 扩展功能区 RAM（`0x0A16580000..0x0A1659DFFF`） | 122,880 B | ~5,888 B | ~116,992 B | `early_reset` 清零；顶 8 KiB（`0x0A1659E000`）专供 Layer-2 `z52_ui_kit` |
 | 驱动专属 RAM（`+0xD000..+0xEFFF`） | 8,192 B | `MIPU_LV` + `DISP_VA` 各 4 KiB | 0 | 功能区禁入 |
 | LUT 池（`0x0A165A0000..0x0A165DFFFF`） | 256 KiB | 照片 16 槽 64 KiB + 视频 15 槽 7.5 KiB + 照片暂存 4 KiB + 临时 16 KiB | 164.5 KiB | 锁在核心区 `0x0A165F0098` |
-| SNOR Word 1..5（`0x0F0B/20/2C/2D/2E`） | 65 bit | 41 bit | 24 bit | Word 4 存 16 槽照片/视频 LUT，Word 5 存 16 槽快门音，见[持久化](ARCHITECTURE.md#断电持久化) |
+| SNOR Word 1..4（`0x0F0B/20/2C/4B`，均为 u8 属性项） | 52 bit | 46 bit（含旧版回退字段） | 6 bit | Word 3 高 5 位存 16 槽快门音，Word 4 存 16 槽照片/视频 LUT；视频组已无空余 u8 项，见[持久化](ARCHITECTURE.md#断电持久化) |
 
 | 模块 | `ram_bytes` | 逻辑槽 | SNOR 位 | 菜单入口 |
 | --- | ---: | --- | --- | --- |

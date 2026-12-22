@@ -386,3 +386,14 @@ const char *z52_asset_mgr_short_label(const z52_asset_mgr_desc_t *desc) {
     z52_ui_strlcat(ram->am_short, num, sizeof(ram->am_short));
     return ram->am_short;
 }
+
+void z52_ui_ensure_asset_dirs(uint32_t bit, const char *import_dir, const char *lib_dir) {
+    z52_ui_shared_ram_t *ram = z52_ui_ram();
+    if ((ram->dirs_init_mask & bit) != 0u) return;
+    if (z52_fs_is_recording_active() || !z52_fs_is_mounted()) return;
+    int32_t r1 = import_dir ? z52_fs_mkdir_p(import_dir, 0) : Z52_FS_OK;
+    int32_t r2 = lib_dir    ? z52_fs_mkdir_p(lib_dir, 0)    : Z52_FS_OK;
+    if (r1 == Z52_FS_OK && r2 == Z52_FS_OK) {
+        ram->dirs_init_mask |= bit;
+    }
+}

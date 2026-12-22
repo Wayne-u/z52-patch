@@ -190,4 +190,14 @@ int32_t  z52_fs_list_dir(
     uint32_t          *out_count,
     char              *out_drive);
 
+/* Return 1 while stock movie recording is active (state >= 2), so background
+ * tick handlers can defer SD scans/reads and avoid contending with N-RAW/video writes. */
+static inline int z52_fs_is_recording_active(void) {
+#ifdef FW_MOVIE_REC_STATE_VA
+    return (*(const volatile uint32_t *)(uintptr_t)FW_MOVIE_REC_STATE_VA >= 2u) ? 1 : 0;
+#else
+    return 0;
+#endif
+}
+
 #endif /* Z52_FS_H */

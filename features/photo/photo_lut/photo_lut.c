@@ -89,11 +89,9 @@ static void photo_lut_sync_from_persist(void) {
         m = ((uint32_t)raw >> Z52_PERSIST4_PHOTO_LUT_SHIFT) & Z52_PERSIST4_PHOTO_LUT_MASK;
         found = 1;
     }
+#else
+    (void)raw;
 #endif
-    if (!found && z52_persist2_read_raw(&raw)) {
-        m = ((uint32_t)raw >> Z52_PERSIST2_PHOTO_LUT_SHIFT) & Z52_PERSIST2_PHOTO_LUT_MASK;
-        found = 1;
-    }
     if (found) {
         if (m > Z52_PHOTO_LUT_MODE_MAX) m = Z52_PHOTO_LUT_MODE_OFF;
         st->mode     = m;
@@ -183,9 +181,12 @@ void z52_photo_lut_tick(void) {
         return;
     }
 
+    z52_ui_ensure_asset_dirs(1u << 1, "IMPORT\\PHOTO", "Z52\\LIB\\PHOTO");
+
     uint32_t vfs_gen = z52_lut_vfs_generation();
-    if (st->rescan_req != 0u || vfs_gen != st->last_vfs_gen ||
-        (st->scan_done == 0u && st->mode >= 1u)) {
+    if (!z52_fs_is_recording_active() &&
+        (st->rescan_req != 0u || vfs_gen != st->last_vfs_gen ||
+         (st->scan_done == 0u && st->mode >= 1u && z52_fs_is_mounted()))) {
         photo_lut_scan_slots(st);
     }
 
@@ -247,8 +248,6 @@ void z52_photo_lut_menu_pick(uint32_t mode) {
 
 #ifdef FW_PERSIST_WORD4_VA
     z52_persist4_set_field(Z52_PERSIST4_PHOTO_LUT_SHIFT, Z52_PERSIST4_PHOTO_LUT_MASK, mode);
-#else
-    z52_persist2_set_field(Z52_PERSIST2_PHOTO_LUT_SHIFT, Z52_PERSIST2_PHOTO_LUT_MASK, mode & 0xFu);
 #endif
     st->persist_saves++;
 }
@@ -437,6 +436,11 @@ const char *z52_photo_lut_mgr_menu_option_label(uint32_t row) {
 
 const char *z52_photo_lut_mgr_menu_short_label(uint32_t idx) {
     (void)idx;
+    volatile z52_photo_lut_state_t *st = z52_photo_lut_state();
+    photo_lut_init_if_needed(st);
+    if (st->scan_done == 0u && !z52_fs_is_recording_active() && z52_fs_is_mounted()) {
+        photo_lut_scan_slots(st);
+    }
     return z52_asset_mgr_short_label(&k_photo_lut_mgr);
 }
 

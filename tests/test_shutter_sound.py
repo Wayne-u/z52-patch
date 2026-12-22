@@ -207,10 +207,11 @@ class TestShutterSoundFeature(unittest.TestCase):
 #include <string.h>
 
 #include "fw_api.h"
+#undef FW_MOVIE_REC_STATE_VA
 #include "z52_fs.h"
 #include "z52_wav_io.h"
 #undef Z52_UI_SHARED_RAM_VA
-#undef FW_PERSIST_WORD5_VA
+#undef FW_PERSIST_WORD3_VA /* Word 3 codec is covered by test_persist_items */
 
 static uint8_t  g_state_ram[0x2200] __attribute__((aligned(64)));
 static uint8_t  g_ui_ram[0x2000] __attribute__((aligned(64)));
@@ -240,6 +241,7 @@ void z52_persist_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
 }
 void fw_save_settings(void) {}
 int  z52_fs_is_mounted(void) { return 0; }
+int32_t z52_fs_mkdir_p(const char *p, char d) { (void)p; (void)d; return 0; }
 int32_t z52_fs_list_dir(const char *d, const char *e, z52_fs_dir_item_t *o, uint32_t m, uint32_t *c, char *dr) {
     (void)d; (void)e; (void)o; (void)m; if (c) *c = 0u; if (dr) *dr = 0; return 0;
 }

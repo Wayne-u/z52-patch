@@ -34,6 +34,7 @@ class VideoLogLutFeature(Feature):
         ROOT / "runtime" / "z52_disp_va.c",
         ROOT / "runtime" / "z52_ui_kit.c",
         ROOT / "runtime" / "z52_cube_fit.c",
+        ROOT / "runtime" / "z52_cube_fit_video.c",
         FEAT_DIR / "z52_log_lut.c",
     )
     include_dirs = (FEAT_DIR,)

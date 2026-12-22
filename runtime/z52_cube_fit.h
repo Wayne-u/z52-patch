@@ -78,11 +78,10 @@ void z52_zvl_slot_path(uint32_t slot, char *out, uint32_t cap);
 void z52_zpl_slot_path(uint32_t slot, char *out, uint32_t cap);
 
 /* Direct fitters (callable from host tests or in-camera importers) */
-void z52_cube_fit_va_bundle(const uint8_t *rgb17, uint32_t table_crc32, z52_va_bundle_t *out_bundle);
-/* Match the host --input-log sample profiles. Auto may infer from filename. */
+/* Match the host --input-log sample profiles (explicit input curve required). */
 enum {
     Z52_INPUT_LINEAR = 0, Z52_INPUT_SDR = 1, Z52_INPUT_SLOG3 = 2,
-    Z52_INPUT_NLOG = 3, Z52_INPUT_LOG3G10 = 4, Z52_INPUT_AUTO = 0xff
+    Z52_INPUT_NLOG = 3, Z52_INPUT_LOG3G10 = 4
 };
 void z52_cube_fit_va_bundle_hint(const uint8_t *rgb17, uint32_t table_crc32, z52_va_bundle_t *out_bundle, uint32_t hint);
 void z52_cube_fit_mipu_grades(const uint8_t *rgb17, z52_mipu_grade_t out_grades[4]);

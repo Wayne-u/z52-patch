@@ -171,16 +171,19 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`：照片槽 `01–16` 位于 `0x0A165A0000.
 
 ## 断电持久化
 
-设置跟随菜单值保存。`z52_persist.c` 与 `z52_persist.h` 负责读写、字段掩码和 CRC，功能只负责解释自己的位。Word 1 对应 `0x0A03EA2374`（`0x0F0B`），Word 2 对应 `0x0A03EA23C8`（`0x0F20`），Word 3–5 分别对应 `0x0A03EA23F8`（`0x0F2C`）、`0x0A03EA23FC`（`0x0F2D`）、`0x0A03EA2400`（`0x0F2E`，均通过 `static inline` 读写）。菜单重开正常、关机后丢失时，先用 `persist-status` 检查原始字和解码结果，再查模块初始化读取。
+设置跟随菜单值保存。`z52_persist.c` 与 `z52_persist.h` 负责读写、字段掩码和 CRC，功能只负责解释自己的位。Word 1 对应 `0x0A03EA2374`（`0x0F0B`），Word 2 对应 `0x0A03EA23C8`（`0x0F20`），Word 3 对应 `0x0A03EA23F8`（`0x0F2C`），Word 4 对应 `0x0A03EA2584`（`0x0F4B`）。Word 2–4 通过 `static inline` 读写。菜单重开正常、关机后丢失时，先用 `persist-status` 检查原始字和解码结果，再查模块初始化读取。
 
 `runtime/z52_persist.h` 保留各 SNOR 字的低 8 位，高 24 位存放 13 位载荷、3 位魔数（0xA000 的高三位）和 CRC-8（多项式 0x07）。下表位号相对载荷。新增字段需兼容旧值并保留其他位。
+
+> [!IMPORTANT]
+> 宿主项必须是 u8 属性：描述符类型 0、大小 1，原厂读取走 `ldrb`（`0x40FE9C18`）。描述符表见 `FW_DATA.PROP_*`，`tests/test_persist_items.py` 逐项核对。u32 项（类型 9，`ldr w`）会把载荷当成设置值，见 [P-PER-01](PITFALLS.md#p-per-01-持久化字写入-u32-视频设置项)。视频组 `0x0F` 只剩这四个 u8 项。
 
 ### Word 1：设置项 `0x0F0B`（`FW_PERSIST_WORD_VA = 0x0A03EA2374`）
 
 | 载荷位域 | 宏前缀 | 归属功能 | 取值说明 |
 | --- | --- | --- | --- |
 | `0..1` | `Z52_PERSIST_FC_*` | `false_color` | `0=OFF, 1=ARRI IRE, 2=SmallHD` |
-| `2..3` | `Z52_PERSIST_SHUTTER_*` | *（旧版废弃）* | 16 槽升级后迁至 Word 5 |
+| `2..3` | `Z52_PERSIST_SHUTTER_*` | *（旧版回退）* | 快门音已迁至 Word 3；Word 3 未保存过时只读此处 |
 | `4..5` | *（预留）* | — | 空闲 2 bit |
 | `6..7` | `Z52_PERSIST_NRAW_TIER_*` | `nraw_opengate` | `0=Normal 1.5, 1=Basic 1.0, 2=Low 0.8, 3=Fine 2.0` |
 | `8..9` | `Z52_PERSIST_LOG_*` | `log` | `0=N-Log, 1=S-Log3, 2=Log3G10` |
@@ -202,22 +205,15 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`：照片槽 `01–16` 位于 `0x0A165A0000.
 | `0..2` | `Z52_PERSIST3_MIST_*` | `photo_fx` | `0=OFF, 1..3=白柔 1/4..1, 4..6=黑柔 1/4..1` |
 | `3..5` | `Z52_PERSIST3_GRAIN_*` | `photo_fx` | `0=OFF, 1..3=Fuji 400 L/M/H, 4..6=HP5 L/M/H` |
 | `6..7` | `Z52_PERSIST3_LUT_STR_*` | `photo_lut` | `0=100%（默认）, 1=25%, 2=50%, 3=75%`（`0` 对应默认值，避免同字首次写入偏移） |
-| `8..12` | *（预留）* | — | 空闲 5 bit |
+| `8..12` | `Z52_PERSIST3_SHUTTER_*` | `shutter_sound` | 存 `模式 + 1`：`0=未保存（回退 Word 1）`，`1=Stock`，`2..4=内置预设`，`5..17=Slot 04..16` |
 
-### Word 4：设置项 `0x0F2D`（`FW_PERSIST_WORD4_VA = 0x0A03EA23FC`）
+### Word 4：设置项 `0x0F4B`（`FW_PERSIST_WORD4_VA = 0x0A03EA2584`）
 
 | 载荷位域 | 宏前缀 | 归属功能 | 取值说明 |
 | --- | --- | --- | --- |
 | `0..4` | `Z52_PERSIST4_PHOTO_LUT_*` | `photo_lut` | `0=OFF, 1..16=Slot 01..16` |
 | `5..9` | `Z52_PERSIST4_LOG_LUT_*` | `log_lut` | `0=OFF, 1=Rec.709, 2..16=Slot 02..16` |
 | `10..12` | *（预留）* | — | 空闲 3 bit |
-
-### Word 5：设置项 `0x0F2E`（`FW_PERSIST_WORD5_VA = 0x0A03EA2400`）
-
-| 载荷位域 | 宏前缀 | 归属功能 | 取值说明 |
-| --- | --- | --- | --- |
-| `0..4` | `Z52_PERSIST5_SHUTTER_*` | `shutter_sound` | `0=Stock, 1..3=内置预设, 4..16=Slot 04..16` |
-| `5..12` | *（预留）* | — | 空闲 8 bit |
 
 ## 功能之间的联动
 

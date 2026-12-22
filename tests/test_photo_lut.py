@@ -332,6 +332,7 @@ class TestPhotoLutFeature(unittest.TestCase):
         self.assertIn(RUNTIME_DIR / "z52_isp_mipu.c", feat.c_sources)
         self.assertIn(RUNTIME_DIR / "z52_ui_kit.c", feat.c_sources)
         self.assertIn(RUNTIME_DIR / "z52_cube_fit.c", feat.c_sources)
+        self.assertIn(RUNTIME_DIR / "z52_cube_fit_photo.c", feat.c_sources)
         self.assertIn(PHOTO_LUT_DIR / "photo_lut.c", feat.c_sources)
 
         self.assertEqual(len(PHOTO_LUT_OPTIONS), 17)
@@ -419,6 +420,7 @@ class TestPhotoLutFeature(unittest.TestCase):
                 RUNTIME_DIR / "z52_isp_mipu.c",
                 RUNTIME_DIR / "z52_ui_kit.c",
                 RUNTIME_DIR / "z52_cube_fit.c",
+                RUNTIME_DIR / "z52_cube_fit_photo.c",
                 PHOTO_LUT_DIR / "photo_lut.c",
             ):
                 obj = td_path / f"{src.stem}.o"
@@ -531,7 +533,6 @@ extern uint8_t  g_mock_ui_ram[0x2000];
 #define FW_PERSIST_WORD2_VA ((uint64_t)(uintptr_t)&g_mock_p2)
 #define FW_PERSIST_WORD3_VA ((uint64_t)(uintptr_t)&g_mock_p3)
 #define FW_PERSIST_WORD4_VA ((uint64_t)(uintptr_t)&g_mock_p4)
-#define FW_PERSIST_WORD5_VA ((uint64_t)(uintptr_t)&g_mock_p5)
 #define FW_SHOOT_MODE_VA    ((uint64_t)(uintptr_t)&g_mock_shoot_mode)
 #define FW_DISP_VA_STATE_VA ((uint64_t)(uintptr_t)&g_mock_disp_va_state)
 #define FW_STILL_BE_ACTIVE_CNT_VA ((uint64_t)(uintptr_t)&g_mock_be_active_cnt)
@@ -610,6 +611,9 @@ static inline void z52_gate_arm_from_menu(void) { g_mock_armed = 1; }
 #define Z52_FS_DIR_SHORT_MAX 16u
 typedef struct z52_fs_dir_item { char name[64]; char short_name[16]; uint32_t size; uint32_t flags; } z52_fs_dir_item_t;
 int32_t z52_fs_list_dir(const char *d, const char *e, z52_fs_dir_item_t *o, uint32_t m, uint32_t *c, char *dr);
+static inline int32_t z52_fs_mkdir_p(const char *p, char d) { (void)p; (void)d; return 0; }
+static inline int z52_fs_is_mounted(void) { return 1; }
+static inline int z52_fs_is_recording_active(void) { return 0; }
 #endif
 """,
                 encoding="utf-8",

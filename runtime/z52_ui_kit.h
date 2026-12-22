@@ -97,6 +97,7 @@ void        z52_asset_mgr_open(const z52_asset_mgr_desc_t *desc);
 void        z52_asset_mgr_pick(const z52_asset_mgr_desc_t *desc, uint32_t row);
 const char *z52_asset_mgr_row_label(const z52_asset_mgr_desc_t *desc, uint32_t row);
 const char *z52_asset_mgr_short_label(const z52_asset_mgr_desc_t *desc);
+void        z52_ui_ensure_asset_dirs(uint32_t bit, const char *import_dir, const char *lib_dir);
 
 /* ---- Shared Session RAM (8 KB at Z52_UI_SHARED_RAM_VA) ---- */
 
@@ -105,7 +106,7 @@ typedef struct z52_ui_shared_ram {
     const z52_asset_mgr_desc_t *am_owner;
     uint32_t count, cursor;
     uint32_t am_view, am_selected_file, am_confirm_slot, am_file_count;
-    uint32_t home_row, new_slot, option_row;
+    uint32_t home_row, new_slot, option_row, dirs_init_mask;
     uint8_t slots[17];
     char am_drive;
     char am_status[Z52_UI_ROW_TEXT_CAP];

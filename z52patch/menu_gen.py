@@ -36,6 +36,7 @@ MENU_SLOT_SUB_OPT_BASE = 171   # 171..179: shared across leaf sub-pages (max 9 o
 MENU_MAX_OPTIONS = 9
 MENU_SLOT_ITEM_BASE = 180      # 180..267: dynamically allocated by TextSlotAllocator (88 slots = 44 items)
 MENU_SLOT_MAX = 267
+assert MENU_SLOT_MAX < 268, "Dynamic menu slots must not collide with fwver (268..269) or FSFR (271..273)"
 MENU_ITEM_ID_BASE = 12181      # 0x2F95+, guaranteed unused on Z5 II C1.20
 
 MENU_LIST_CAPACITY = 64

@@ -112,16 +112,18 @@ void z52_shutter_sound_sync_from_persist(void) {
     uint16_t raw = 0u;
     uint32_t mode = Z52_SHUTTER_MODE_STOCK;
     int found = 0;
-#ifdef FW_PERSIST_WORD5_VA
-    if (z52_persist5_read_raw(&raw)) {
-        mode = ((uint32_t)raw >> Z52_PERSIST5_SHUTTER_SHIFT) & Z52_PERSIST5_SHUTTER_MASK;
-        found = 1;
+#ifdef FW_PERSIST_WORD3_VA
+    /* Word 3 stores mode + 1, so 0 means never saved. */
+    if (z52_persist3_read_raw(&raw)) {
+        uint32_t enc = ((uint32_t)raw >> Z52_PERSIST3_SHUTTER_SHIFT) & Z52_PERSIST3_SHUTTER_MASK;
+        if (enc != 0u) {
+            mode = enc - 1u;
+            found = 1;
+        }
     }
+#else
+    (void)raw;
 #endif
-    if (!found && z52_persist_read_raw(&raw)) {
-        mode = ((uint32_t)raw >> Z52_PERSIST_SHUTTER_SHIFT) & Z52_PERSIST_SHUTTER_MASK;
-        found = 1;
-    }
     if (found && mode <= Z52_SHUTTER_MODE_MAX) {
         st->persist_loaded = 1u;
         st->mode           = mode;
@@ -350,6 +352,8 @@ void z52_shutter_sound_tick(void) {
     z52_shutter_sound_sync_from_persist();
 
     uint32_t target = Z52_SHUTTER_MODE_STOCK;
+    z52_ui_ensure_asset_dirs(1u << 2, "IMPORT\\SOUND", "Z52\\LIB\\SOUND");
+
     if (z52_feature_enabled(Z52_FEAT_SHUTTER_SOUND)) {
         uint32_t req = st->mode;
         if (req >= Z52_SHUTTER_MODE_LEICA && req <= Z52_SHUTTER_MODE_MAX) {
@@ -363,6 +367,8 @@ void z52_shutter_sound_tick(void) {
             ram->wav_loaded_slot = 0u;
             st->applied_mode = Z52_SHUTTER_MODE_STOCK;
             st->restore_count++;
+        } else if (target >= Z52_SHUTTER_WAV_MIN && z52_fs_is_recording_active()) {
+            /* Defer SD .ZSM load until movie recording stops. */
         } else if (z52_shutter_apply_mode(ram, target)) {
             st->applied_mode = target;
             st->apply_count++;
@@ -413,10 +419,8 @@ static void z52_shutter_select_mode(uint32_t mode) {
     if (mode != Z52_SHUTTER_MODE_STOCK) {
         z52_gate_arm_from_menu();
     }
-#ifdef FW_PERSIST_WORD5_VA
-    z52_persist5_set_field(Z52_PERSIST5_SHUTTER_SHIFT, Z52_PERSIST5_SHUTTER_MASK, mode);
-#else
-    z52_persist_set_field(Z52_PERSIST_SHUTTER_SHIFT, Z52_PERSIST_SHUTTER_MASK, mode & 3u);
+#ifdef FW_PERSIST_WORD3_VA
+    z52_persist3_set_field(Z52_PERSIST3_SHUTTER_SHIFT, Z52_PERSIST3_SHUTTER_MASK, mode + 1u);
 #endif
     st->persist_saves++;
     z52_shutter_sound_tick();
@@ -579,5 +583,10 @@ const char *z52_shutter_mgr_menu_option_label(uint32_t row) {
 
 const char *z52_shutter_mgr_menu_short_label(uint32_t idx) {
     (void)idx;
+    volatile z52_shutter_sound_ram_t *ram = z52_shutter_sound_ram();
+    z52_shutter_sound_init_if_needed(ram);
+    if (!ram->wav_scanned && !z52_fs_is_recording_active()) {
+        z52_shutter_scan_wav_slots(ram, 0);
+    }
     return z52_asset_mgr_short_label(&k_shutter_mgr);
 }

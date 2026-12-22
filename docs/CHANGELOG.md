@@ -8,14 +8,18 @@
 
 | 项 | 值 |
 | --- | --- |
-| 日期 / 提交 | 2026-12-21（工作区） |
+| 日期 / 提交 | 2026-12-22（工作区） |
 | 常驻 Loader | ABI v2，`loader_id = 0x2b168337`，53 / 64 逻辑槽，98 个物理调用点（29,144 B） |
 | 动态补丁 | `full` 预设 10 模块，`data = 0 B, bss = 0 B`，8 个周期任务，86 个动态回调，12 项原生菜单 |
-| 验证 | 宿主 `tools/selftest.py` 111 项通过（含 `test_in_camera_import.py`）；实机 UI 与成片待验 |
+| 验证 | 宿主 `tools/selftest.py` 115 项通过（含 `test_in_camera_import.py` 4 KiB 栈限、`test_persist_items.py` 全 6 bank 修复）；`check_docs` 0 问题；实机待验 |
+
+- **视频/照片 LUT 机内导入改进（仅 WL.PATCH）**：删除视频 LUT 导入 `LUT input curve` 菜单中的 `Auto (filename)` 项以及 `Z52_INPUT_AUTO` / 文件名推断回退逻辑，导入视频 `.cube` 须显式选择输入曲线；补齐照片黑白 LUT 机内拟合的 Q10 三原色通道配比优化（非负、行和 1024，复用 136 点 OKLab 评估集，零额外栈开销，`kodak_tri-x_400.cube` 宿主均值 ΔE00 由 5.08 降至 2.34、肤色 0.34）；修复首次开机进视频/照片/声音父菜单时资产数量显示 `0/N` 的问题（在 `*_mgr_menu_short_label` 首次渲染且 SD 已挂载非录制态时按需扫描槽位）；新增 `z52_ui_ensure_asset_dirs`，在 SD 卡挂载且非录制态时自动创建缺失的 `IMPORT/{PHOTO,VIDEO,SOUND}` 与 `Z52/LIB/{PHOTO,VIDEO,SOUND}` 目录（每次开机仅执行一次）。
+
+- **修复 N-RAW 录制中断与 H.265 预览花屏及关联隐患（仅 WL.PATCH）**：Word 4/5 曾写入 u32 视频设置项 `0x0F2D`/`0x0F2E`（[P-PER-01](PITFALLS.md#p-per-01-持久化字写入-u32-视频设置项)）。Word 4 迁至 u8 项 `0x0F4B`，快门音迁至 Word 3 位 `8..12`，回收旧 Word 1/2 兼容位（Group `0x0F` 释放至 16 bit 空闲），实机修复完成后已移除一次性迁移代码；将 `z52_cube_fit.c` 拆分为公共/视频/照片 3 个只读模块并把拟合大数组迁至照片池后半闲置区（`0x0A165B1000`），最大单函数栈帧由 13,968 B / 9,904 B 降至 3,168 B / 1,648 B 并加 `-fstack-usage` 4 KiB 宿主断言；视频/照片 LUT 与自定义快门音后台 SD 读取增加 `FW_MOVIE_REC_STATE_VA` 录制门控；清理 `z52_lut_io.c` 已废弃的 8 槽 `.ZLUT` 加载死代码（约 450 行）与零引用的 `tools/archive/`。宿主测试通过，实机已确认 N-RAW/H.265 恢复正常。
 
 - **文件选择与覆盖**。原厂滚动列表、右侧箭头、逐级返回和稀疏槽映射。视频增加输入曲线选择。库文件覆盖后回读校验，照片先暂存再发布，视频当前槽强制刷新。沿用本工作区 Loader `0x2b168337`。QEMU 通过照片长列表返回、视频曲线返回和 S02 同文件改曲线覆盖。物理卡重启回读与实际色彩待验。
 
-- **基础设施扩容（需重刷常驻 Loader）**：启用 +128 KiB 扩展 RAM（`0x0A16580000..0x0A1659FFFF`，顶 8 KiB 专供 `z52_ui_kit`，其余 120 KiB 供 `RamAllocator` 溢出，冷启动与暖唤醒统一清零）；新增 SNOR Word 4（`0x0F2D`）/ Word 5（`0x0F2E`）；扩充 `TextSlotAllocator` 至 `180..267`（88 槽 / 44 菜单项）；封装 `fw_fs_enum_dir`（`0x402E44E4`）、`z52_fs_list_dir`、`z52_fs_mkdir_p`、`z52_fs_unlink`。
+- **基础设施扩容（需重刷常驻 Loader）**：启用 +128 KiB 扩展 RAM（`0x0A16580000..0x0A1659FFFF`，顶 8 KiB 专供 `z52_ui_kit`，其余 120 KiB 供 `RamAllocator` 溢出，冷启动与暖唤醒统一清零）；新增 SNOR Word 4（`0x0F2D`）/ Word 5（`0x0F2E`，已废弃，见上条修复）；扩充 `TextSlotAllocator` 至 `180..267`（88 槽 / 44 菜单项）；封装 `fw_fs_enum_dir`（`0x402E44E4`）、`z52_fs_list_dir`、`z52_fs_mkdir_p`、`z52_fs_unlink`。
 - **通用 UI 与机内导入引擎**：新增纯只读 `runtime/z52_ui_kit.{h,c}`（滚动选择器、资产管理器、文件名省略与简名）、`runtime/z52_wav_io.{h,c}`（WAV→48 kHz 16-bit 立体声 `.ZSM`）与 `runtime/z52_cube_fit.{h,c}`（流式 `.cube` 解析、`TITLE` 优先、OKLab 拟合 DISP `.ZVL` 与 MIPU 2A 4 档 `.ZPL`）。
 - **16 槽资产管理升级**：`Photo LUT`（16 槽纯导入）、`Video Log LUT`（内置 `01: Rec.709` + 槽 `02–16` 导入）、`Shutter sound`（3 内置 + 槽 `04–16` 导入）全部升级为滚动 16 槽与独立导入/删除菜单；删除仅删 `SD:/Z52/LIB/` 库文件，不动 `SD:/IMPORT/` 源文件；移除旧 `.ZLUT`/`.ZPLUT` SD 扫描。
 

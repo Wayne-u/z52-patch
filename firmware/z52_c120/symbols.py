@@ -320,8 +320,16 @@ FW_DATA = SimpleNamespace(
 
     # SNOR-persisted RAM settings words (1-byte-in-4-byte; bits 0..7 stock, 8..31 patch)
     PERSIST_WORD_VA=0x0A03EA2374,   # Item 0x0F0B
-    PERSIST_WORD2_VA=0x0A03EA23C8,  # Item 0x0F20 (Photo/Video 8-slot LUT persistence)
-    PERSIST_WORD3_VA=0x0A03EA23F8,  # Item 0x0F2C (Photo FX & LUT strength persistence)
+    PERSIST_WORD2_VA=0x0A03EA23C8,  # Item 0x0F20 (N-RAW restore; bits 0..7 free)
+    PERSIST_WORD3_VA=0x0A03EA23F8,  # Item 0x0F2C (Photo FX, LUT strength & Shutter sound)
+    PERSIST_WORD4_VA=0x0A03EA2584,  # Item 0x0F4B (16-slot Photo/Video LUT)
+    # Property tables read by 0x40FE9B64: group stride 0x30 (+0x18 first item, +0x1A count),
+    # item stride 0x18 {u32 type, u32 size, u64 ptr, ...}; type jump table has 10 entries.
+    PROP_GROUP_TABLE_VA=0x43EA1D00,
+    PROP_ITEM_TABLE_VA=0x43E85920,
+    PROP_TYPE_JUMP_VA=0x0A02BB3188,
+    PROP_READ_U8_VA=0x40FE9C18,     # ldrb path (types 0, 1)
+    PROP_READ_U32_VA=0x40FE9C08,    # ldr w path (types 3, 7, 9)
 
     # UI window stack (C1.20 403E6FCC -> 403F63A4), read by QEMU tooling.
     UI_STACK_PTR_VA=0x0A0341AEA8,

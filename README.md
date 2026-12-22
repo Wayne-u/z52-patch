@@ -141,7 +141,7 @@ Z52/
 | 视频拍摄 → `False color` | `OFF`、`ARRI IRE`、`SmallHD IRE` |
 | 视频文件类型 → `N-RAW` → 画面尺寸/帧频 | FX `6K`/`4K` 的 `3:2` 与 `16:9`（`30p`/`25p`/`24p`） |
 | 视频拍摄 → `Video quality (N-RAW)` | `Normal`、`Basic`、`Low`、`Fine`，估算见[N-RAW 写入量](docs/reference/SENSOR_VIDEO.md#n-raw-四档写入量估算) |
-| 设定 → 照相机声音 → `Shutter sound` | 滚动选择 `OFF`、内置 `01–03`（`Leica M`/`Mech DSLR`/`Film Click`）或已导入槽 `04–16`（SNOR Word 5）；静音模式自动灰显 |
+| 设定 → 照相机声音 → `Shutter sound` | 滚动选择 `OFF`、内置 `01–03`（`Leica M`/`Mech DSLR`/`Film Click`）或已导入槽 `04–16`（SNOR Word 3）；静音模式自动灰显 |
 | 设定 → 照相机声音 → `Import shutter WAV` | 从 `SD:/IMPORT/SOUND/` 浏览 `.wav` 并导入至槽 `04–16`，或二段确认删除已导入槽位 |
 | 设定 → 固件版本 | 底部第 4 行显示 `WL`（`Loader v2 + Patch OK (<T>T/<H>H)` 等状态）或 `CF`（静态构建） |
 

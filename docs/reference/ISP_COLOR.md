@@ -9,11 +9,11 @@
 
 ## 输入文件与机内硬件拟合
 
-[runtime/z52_cube_fit.c](../../runtime/z52_cube_fit.c) 在机内以 1 KiB 流式解析 `SD:/IMPORT/{PHOTO,VIDEO}/*.cube`（`17³`/`33³`/`65³`，优先使用文件名，缺失时读取 `TITLE`），在 OKLab 空间直接拟合硬件参数并写入 `SD:/Z52/LIB/`：
+[runtime/z52_cube_fit.c](../../runtime/z52_cube_fit.c)（公共 `.cube` 流式解析）配合 [z52_cube_fit_video.c](../../runtime/z52_cube_fit_video.c) 与 [z52_cube_fit_photo.c](../../runtime/z52_cube_fit_photo.c) 在机内以 1 KiB 流式解析 `SD:/IMPORT/{PHOTO,VIDEO}/*.cube`（`17³`/`33³`/`65³`，优先使用文件名，缺失时读取 `TITLE`），在 OKLab 空间直接拟合硬件参数并写入 `SD:/Z52/LIB/`：
 - **视频监看 `.ZVL`**（`512 B`，`Z52/LIB/VIDEO/S02..S16.ZVL`）：64 B 头（魔数 `"ZVL1"`、名称、短名与 IEEE CRC32）+ 448 B LCD+EVF 硬件 `z52_va_bundle_t`（含 Q10 `[-2048..2047]` 溢出重缩放与 EVF OLED OETF）。
 - **照片 2A `.ZPL`**（`3,264 B`，`Z52/LIB/PHOTO/S01..S16.ZPL`）：64 B 头（魔数 `"ZPL1"`、名称、短名、`base_profile=1` 与 IEEE CRC32）+ 4 × 800 B EXPEED 7 MIPU 2A 硬件参数（`25% / 50% / 75% / 100%` 四档强度）。切换槽位时直接加载进共享 LUT 池（照片每槽 4 KiB、视频每槽 512 B），运行时零拟合。
 
-视频导入的 `LUT input curve` 只指定拟合用的输入采样域。Auto 根据文件名推断，未知时自动评分。手选 N-Log / BT.2020、S-Log3 / S-Gamut3.Cine、Log3G10 / RWG、SDR 或 Linear 对应电脑端 `--input-log`。DISP 内部解码器由该采样域下的损失决定，`cra_profile` 可能与输入曲线不同。
+视频导入的 `LUT input curve` 只指定拟合用的输入采样域（已移除 Auto，须显式手选）。手选 N-Log / BT.2020、S-Log3 / S-Gamut3.Cine、Log3G10 / RWG、SDR 或 Linear 对应电脑端 `--input-log`。DISP 内部解码器由该采样域下的损失决定，`cra_profile` 可能与输入曲线不同。
 
 照片、视频和声音库文件经 [z52_fs_replace.c](../../runtime/z52_fs_replace.c) 写入。按 A、B 读序寻找已有槽，新建使用源卡。使用原厂整文件写法（`0x40C076C8` 的 `0x301`），关闭后检查长度和内容，成功才提交 RAM。原地写入遇掉电或短写时旧库文件可能损坏。QSD2 仅模拟成功，不写回虚拟目录。
 

@@ -587,6 +587,7 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
                 {
                     "z52_fs_dcache_clean": 0x408D4F80,
                     "z52_fs_dcache_inv": 0x408D4FC0,
+                    "z52_fs_is_mounted": 0x408D4FD0,
                     "z52_fs_read_file": 0x408D5000,
                     "z52_fs_exists": 0x408D5040,
                     "z52_fs_stat_size": 0x408D5060,
@@ -606,6 +607,7 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
                     RUNTIME_DIR / "z52_ui_kit.c",
                     RUNTIME_DIR / "z52_fs_replace.c",
                     RUNTIME_DIR / "z52_cube_fit.c",
+                    RUNTIME_DIR / "z52_cube_fit_video.c",
                     LOG_LUT_DIR / "z52_log_lut.c",
                 ],
                 include_dirs=[RUNTIME_DIR, FW_DIR, LOG_LUT_DIR],
@@ -618,7 +620,7 @@ class TestAArch64CompileAndBuild(unittest.TestCase):
             self.assertEqual(hdr.data_size, 0, "Pure-RO log_lut + lut_io WL.PATCH should have 0 B .data")
             self.assertEqual(hdr.bss_size, 0, "Pure-RO log_lut + lut_io WL.PATCH should have 0 B .bss")
             self.assertIn("z52_log_lut_tick", syms)
-            self.assertIn("z52_lut_load_slot", syms)
+            self.assertIn("z52_lut_crc32", syms)
 
 
 def _make_valid_v2_manifest_dict() -> dict[str, object]:

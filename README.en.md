@@ -141,7 +141,7 @@ Z52/
 | Video recording → `False color` | `OFF`, `ARRI IRE`, `SmallHD IRE` |
 | Video file type → `N-RAW` → Frame size/frame rate | FX `6K`/`4K`, `3:2` or `16:9`, at `30p`/`25p`/`24p` |
 | Video recording → `Video quality (N-RAW)` | `Normal`, `Basic`, `Low`, `Fine`. See [estimated write rates](docs/reference/SENSOR_VIDEO.md#n-raw-四档写入量估算). |
-| Setup → Camera sounds → `Shutter sound` | Scrolling selector for `OFF`, built-in `01–03` (`Leica M`, `Mech DSLR`, `Film Click`) or imported slots `04–16` (SNOR Word 5). Unavailable in silent mode. |
+| Setup → Camera sounds → `Shutter sound` | Scrolling selector for `OFF`, built-in `01–03` (`Leica M`, `Mech DSLR`, `Film Click`) or imported slots `04–16` (SNOR Word 3). Unavailable in silent mode. |
 | Setup → Camera sounds → `Import shutter WAV` | Browse `SD:/IMPORT/SOUND/*.wav` to import into slots `04–16`, or 2-tap confirm delete an imported slot. |
 | Setup → Firmware version | The fourth line from the bottom shows `WL` with status such as `Loader v2 + Patch OK (<T>T/<H>H)`, or `CF` for static builds. |
 

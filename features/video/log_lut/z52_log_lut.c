@@ -81,11 +81,9 @@ static void log_lut_sync_from_persist(volatile z52_log_lut_state_t *st) {
         saved = ((uint32_t)raw >> Z52_PERSIST4_LOG_LUT_SHIFT) & Z52_PERSIST4_LOG_LUT_MASK;
         found = 1;
     }
+#else
+    (void)raw;
 #endif
-    if (!found && z52_persist2_read_raw(&raw)) {
-        saved = ((uint32_t)raw >> Z52_PERSIST2_LOG_LUT_SHIFT) & Z52_PERSIST2_LOG_LUT_MASK;
-        found = 1;
-    }
     if (found) {
         if (saved > Z52_LOG_LUT_MODE_MAX) saved = Z52_LOG_LUT_MODE_OFF;
         st->persist_loaded = 1u;
@@ -203,9 +201,12 @@ void z52_log_lut_tick(void) {
     st->lv_frames = 0u;
     st->tick_div  = 0u;
 
+    z52_ui_ensure_asset_dirs(1u << 0, "IMPORT\\VIDEO", "Z52\\LIB\\VIDEO");
+
     uint32_t vfs_gen = z52_lut_vfs_generation();
-    if (st->rescan_req != 0u || vfs_gen != st->last_vfs_gen ||
-        (st->scan_done == 0u && st->mode >= Z52_LOG_LUT_USER_MIN)) {
+    if (!z52_fs_is_recording_active() &&
+        (st->rescan_req != 0u || vfs_gen != st->last_vfs_gen ||
+         (st->scan_done == 0u && st->mode >= Z52_LOG_LUT_USER_MIN && z52_fs_is_mounted()))) {
         log_lut_scan_slots(st);
     }
 
@@ -307,8 +308,6 @@ static void log_lut_select_slot(uint32_t idx) {
 
 #ifdef FW_PERSIST_WORD4_VA
     z52_persist4_set_field(Z52_PERSIST4_LOG_LUT_SHIFT, Z52_PERSIST4_LOG_LUT_MASK, idx);
-#else
-    z52_persist2_set_field(Z52_PERSIST2_LOG_LUT_SHIFT, Z52_PERSIST2_LOG_LUT_MASK, idx & 0xFu);
 #endif
     st->persist_saves++;
     z52_log_lut_tick();
@@ -456,7 +455,6 @@ static int32_t log_lut_mgr_delete_slot(uint32_t slot) {
 }
 
 static const z52_import_option_t k_input_curves[] = {
-    { "Auto (filename)", Z52_INPUT_AUTO },
     { "N-Log / BT.2020", Z52_INPUT_NLOG },
     { "S-Log3 / S-Gamut3.Cine", Z52_INPUT_SLOG3 },
     { "Log3G10 / RWG", Z52_INPUT_LOG3G10 },
@@ -496,6 +494,11 @@ const char *z52_log_lut_mgr_menu_option_label(uint32_t row) {
 
 const char *z52_log_lut_mgr_menu_short_label(uint32_t idx) {
     (void)idx;
+    volatile z52_log_lut_state_t *st = z52_log_lut_state();
+    log_lut_init_if_needed(st);
+    if (st->scan_done == 0u && !z52_fs_is_recording_active() && z52_fs_is_mounted()) {
+        log_lut_scan_slots(st);
+    }
     return z52_asset_mgr_short_label(&k_log_lut_mgr);
 }
 

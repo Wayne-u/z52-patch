@@ -28,14 +28,6 @@
 #define Z52_FEAT_SHUTTER_SOUND    (1u << 9)
 #endif
 
-/* SNOR persistence bitfield fallbacks (if not yet defined in runtime/z52_persist.h) */
-#ifndef Z52_PERSIST_SHUTTER_SHIFT
-#define Z52_PERSIST_SHUTTER_SHIFT 2u
-#endif
-#ifndef Z52_PERSIST_SHUTTER_MASK
-#define Z52_PERSIST_SHUTTER_MASK  0x3u
-#endif
-
 /*
  * Verified Nikon Z5 II (C1.20) Electronic Shutter Sound path:
  *   1. CaptureService.c (0x40F51FB0 / 0x40F406A8) checks setting 0x220A

@@ -29,7 +29,7 @@ class TestInCameraImportRuntime(unittest.TestCase):
 extern uint8_t g_ui_ram[0x2000];
 extern uint8_t g_state_ram[0x100];
 extern uint8_t g_lut_scratch[0x4000];
-extern uint8_t g_photo_pool[17][4096];
+extern uint8_t g_photo_pool[21][4096];
 extern uint8_t g_video_pool[15][512];
 #define Z52_STATE_RAM_VA       ((uint64_t)(uintptr_t)&g_state_ram[0])
 #define Z52_STATE_RAM_SIZE     0x100u
@@ -86,9 +86,16 @@ typedef struct z52_va_bundle {
             (mock / "z52_isp_mipu.h").write_text((RUNTIME_DIR / "z52_isp_mipu.h").read_text(encoding="utf-8"), encoding="utf-8")
             (mock / "z52_ui_kit.h").write_text((RUNTIME_DIR / "z52_ui_kit.h").read_text(encoding="utf-8"), encoding="utf-8")
             (mock / "z52_cube_fit.h").write_text((RUNTIME_DIR / "z52_cube_fit.h").read_text(encoding="utf-8"), encoding="utf-8")
+            (mock / "z52_cube_fit_internal.h").write_text((RUNTIME_DIR / "z52_cube_fit_internal.h").read_text(encoding="utf-8"), encoding="utf-8")
 
             # Copy sources so #include "..." resolves cleanly
-            for name in ("z52_ui_kit.c", "z52_cube_fit.c", "z52_fs_replace.c"):
+            for name in (
+                "z52_ui_kit.c",
+                "z52_cube_fit.c",
+                "z52_cube_fit_video.c",
+                "z52_cube_fit_photo.c",
+                "z52_fs_replace.c",
+            ):
                 (td_p / name).write_text((RUNTIME_DIR / name).read_text(encoding="utf-8"), encoding="utf-8")
 
             test_c = td_p / "test_main.c"
@@ -103,13 +110,15 @@ typedef struct z52_va_bundle {
 uint8_t g_ui_ram[0x2000];
 uint8_t g_state_ram[0x100];
 uint8_t g_lut_scratch[0x4000];
-uint8_t g_photo_pool[17][4096];
+uint8_t g_photo_pool[21][4096];
 uint8_t g_video_pool[15][512];
 
 /* Stubs for FS */
 void z52_fs_dcache_clean(const void *b, uint32_t l) { (void)b; (void)l; }
 void z52_fs_dcache_inv(void *b, uint32_t l) { (void)b; (void)l; }
-int32_t z52_fs_mkdir_p(const char *p, char d) { (void)p; (void)d; return 0; }
+int z52_fs_is_mounted(void) { return 1; }
+static int g_mkdir_cnt;
+int32_t z52_fs_mkdir_p(const char *p, char d) { (void)p; (void)d; g_mkdir_cnt++; return 0; }
 unsigned char g_vfs[2112];
 static const char cube[] = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
 static unsigned char disk[4096];
@@ -231,7 +240,7 @@ int main(void) {
     assert(z52_ui_ram()->cursor == 1);
 
     const z52_import_option_t curves[] = {
-        {"Auto", Z52_INPUT_AUTO}, {"N-Log", Z52_INPUT_NLOG}, {"Linear", Z52_INPUT_LINEAR}
+        {"N-Log", Z52_INPUT_NLOG}, {"S-Log3", Z52_INPUT_SLOG3}, {"Linear", Z52_INPUT_LINEAR}
     };
     z52_asset_mgr_desc_t video = k_mgr;
     video.options = curves;
@@ -250,16 +259,17 @@ int main(void) {
     z52_asset_mgr_back(1);
     assert(z52_ui_ram()->cursor == 1 && z52_ui_ram()->count == 2);
     z52_asset_mgr_pick(&video, 1);
-    z52_asset_mgr_pick(&video, 1);
+    z52_asset_mgr_pick(&video, 0);
     z52_asset_mgr_pick(&video, 0);
     assert(g_input == Z52_INPUT_NLOG && g_last_slot == 2);
 
-    /* Reimport the same S-Log3 filename into a slot on A, sourcing from B.
-     * The explicit linear input overrides the filename and survives reload. */
+    /* Reimport the same file into a slot on A, sourcing from B, with explicit
+     * S-Log3 then Linear curves; invalid input_curve is rejected. */
     z52_fs_dir_item_t it = { .name = "Vision_SLog3.cube" };
     z52_va_bundle_t v, reload;
     z52_zvl_header_t vh;
-    assert(!z52_zvl_import_cube(&it, 'A', 16, Z52_INPUT_AUTO, &vh, &v));
+    assert(z52_zvl_import_cube(&it, 'A', 16, 0xFFu, &vh, &v) == Z52_CUBE_ERR_ARG);
+    assert(!z52_zvl_import_cube(&it, 'A', 16, Z52_INPUT_SLOG3, &vh, &v));
     assert(v.cra_profile != 0x100);
     assert(!z52_zvl_import_cube(&it, 'B', 16, Z52_INPUT_LINEAR, &vh, &v));
     assert(v.cra_profile == 0x100);
@@ -291,7 +301,7 @@ int main(void) {
                 p[2] = (uint8_t)((b * 255u + 8u) / 16u);
             }
     z52_va_bundle_t va;
-    z52_cube_fit_va_bundle(rgb17, 0xAABBCCDDu, &va);
+    z52_cube_fit_va_bundle_hint(rgb17, 0xAABBCCDDu, &va, Z52_INPUT_SDR);
     assert(va.magic == Z52_VA_SLOT_CACHE_MAGIC);
     assert(va.crc32 == 0xAABBCCDDu);
 
@@ -304,6 +314,25 @@ int main(void) {
         assert(grades[i].cmat[3] + grades[i].cmat[4] + grades[i].cmat[5] == 1024);
         assert(grades[i].cmat[6] + grades[i].cmat[7] + grades[i].cmat[8] == 1024);
     }
+
+    /* 5. Monochrome 17^3 with red-heavy channel mix optimizes M1 away from BT.601 */
+    for (uint32_t r = 0u; r < 17u; r++)
+        for (uint32_t g = 0u; g < 17u; g++)
+            for (uint32_t b = 0u; b < 17u; b++) {
+                uint8_t *p = rgb17 + (((r * 17u + g) * 17u + b) * 3u);
+                uint32_t y = (uint32_t)((r * 70u + g * 20u + b * 10u) * 255u / 1600u);
+                p[0] = p[1] = p[2] = (uint8_t)y;
+            }
+    z52_cube_fit_mipu_grades(rgb17, grades);
+    assert((grades[3].flags & Z52_MIPU_GRADE_MONO) != 0u);
+    assert(grades[3].cmat[0] > 500 && grades[3].cmat[0] + grades[3].cmat[1] + grades[3].cmat[2] == 1024);
+    assert(grades[3].cmat[0] == grades[3].cmat[3] && grades[3].cmat[1] == grades[3].cmat[4] && grades[3].cmat[2] == grades[3].cmat[5]);
+
+    /* 6. Auto-create asset dirs once per boot */
+    g_mkdir_cnt = 0;
+    z52_ui_ensure_asset_dirs(1u << 0, "IMPORT\\VIDEO", "Z52\\LIB\\VIDEO");
+    z52_ui_ensure_asset_dirs(1u << 0, "IMPORT\\VIDEO", "Z52\\LIB\\VIDEO");
+    assert(g_mkdir_cnt == 2);
 
     printf("IN_CAMERA_IMPORT_ALL_OK\n");
     return 0;
@@ -318,6 +347,8 @@ int main(void) {
                     f"-I{mock}",
                     str(td_p / "z52_ui_kit.c"),
                     str(td_p / "z52_cube_fit.c"),
+                    str(td_p / "z52_cube_fit_video.c"),
+                    str(td_p / "z52_cube_fit_photo.c"),
                     str(td_p / "z52_fs_replace.c"),
                     str(test_c),
                     "-o", str(bin_p),
@@ -328,6 +359,40 @@ int main(void) {
             run = subprocess.run([str(bin_p)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"Run failed:\n{run.stdout}\n{run.stderr}")
             self.assertIn("IN_CAMERA_IMPORT_ALL_OK", run.stdout)
+
+    def test_cube_fit_stack_usage_under_4kb(self) -> None:
+        """Every function in z52_cube_fit{,_video,_photo}.c must stay within 4 KiB stack on AArch64."""
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            for name in ("z52_cube_fit.c", "z52_cube_fit_video.c", "z52_cube_fit_photo.c"):
+                stem = Path(name).stem
+                obj = td_p / f"{stem}.o"
+                res = subprocess.run(
+                    [
+                        "clang", "--target=aarch64-none-elf", "-O2", "-Wall", "-Wextra",
+                        "-ffreestanding", "-fno-pic", "-fno-asynchronous-unwind-tables",
+                        "-fno-unwind-tables", "-fstack-usage",
+                        f"-I{FW_DIR}", f"-I{RUNTIME_DIR}",
+                        "-c", str(RUNTIME_DIR / name),
+                        "-o", str(obj),
+                    ],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"AArch64 compile failed for {name}:\n{res.stderr}")
+                su_file = td_p / f"{stem}.su"
+                self.assertTrue(su_file.exists(), f".su file not emitted for {name}")
+                worst_fn, worst_bytes = "", 0
+                for line in su_file.read_text(encoding="utf-8").splitlines():
+                    parts = line.split("\t")
+                    if len(parts) >= 2:
+                        sz = int(parts[1])
+                        if sz > worst_bytes:
+                            worst_fn, worst_bytes = parts[0], sz
+                        self.assertLessEqual(
+                            sz, 4096,
+                            f"{parts[0]} uses {sz} B stack (limit 4096 B)",
+                        )
+                self.assertGreater(worst_bytes, 0, f"empty stack usage output for {name} ({worst_fn})")
 
 
 if __name__ == "__main__":

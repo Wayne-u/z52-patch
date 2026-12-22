@@ -22,9 +22,13 @@
 /* ---- SNOR-persisted RAM settings words (1-byte-in-4-byte; bits 0..7 stock) ---- */
 #define FW_PERSIST_WORD_VA        0x0A03EA2374ULL /* item 0x0F0B */
 #define FW_PERSIST_WORD2_VA       0x0A03EA23C8ULL /* item 0x0F20 (N-RAW restore) */
-#define FW_PERSIST_WORD3_VA       0x0A03EA23F8ULL /* item 0x0F2C (Photo FX & LUT strength) */
-#define FW_PERSIST_WORD4_VA       0x0A03EA23FCULL /* item 0x0F2D (16-slot Photo/Video LUT) */
-#define FW_PERSIST_WORD5_VA       0x0A03EA2400ULL /* item 0x0F2E (16-slot Shutter sound & future) */
+#define FW_PERSIST_WORD3_VA       0x0A03EA23F8ULL /* item 0x0F2C (Photo FX, LUT strength, Shutter sound) */
+#define FW_PERSIST_WORD4_VA       0x0A03EA2584ULL /* item 0x0F4B (16-slot Photo/Video LUT) */
+/* Persist words must be u8 items (descriptor type 0, ldrb at 0x40FE9C18).
+ * Never use 0x0F2D (0x0A03EA23FC) or 0x0F2E (0x0A03EA2400) — they are u32 video items. */
+#ifndef FW_MOVIE_REC_STATE_VA
+#define FW_MOVIE_REC_STATE_VA     0x0A03D1C07CULL /* >= 2 while movie recording is active */
+#endif
 
 /* ---- Native Menus & Domain-Isolated Leaf Sub-pages ---- */
 #define FW_PHOTO_PAGE_VA          0x0A028D0780ULL

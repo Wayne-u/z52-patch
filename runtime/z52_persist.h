@@ -10,6 +10,10 @@
  *   - Word 1: item 0x0F0B at FW_PERSIST_WORD_VA  (0x0A03EA2374)
  *   - Word 2: item 0x0F20 at FW_PERSIST_WORD2_VA (0x0A03EA23C8)
  *   - Word 3: item 0x0F2C at FW_PERSIST_WORD3_VA (0x0A03EA23F8)
+ *   - Word 4: item 0x0F4B at FW_PERSIST_WORD4_VA (0x0A03EA2584)
+ *
+ * Every host item must be a u8 property (descriptor type 0, read with ldrb).
+ * u32 items read all 32 bits, so a payload changes the stock setting value.
  *
  * Common 32-bit word layout (all words):
  *   bits  0.. 7 : Nikon stock setting byte (NEVER modified)
@@ -20,23 +24,26 @@
  *
  * Word 1 (0x0F0B) 13-bit payload allocation:
  *   bits  0.. 1 : False color mode     (Z52_PERSIST_FC_*)
- *   bits  2.. 3 : Shutter sound preset (Z52_PERSIST_SHUTTER_*)
- *   bits  4.. 5 : Reserved (unused)
+ *   bits  2.. 5 : Reserved (4 bits free)
  *   bits  6.. 7 : N-RAW bitrate tier   (Z52_PERSIST_NRAW_TIER_*)
  *   bits  8.. 9 : Multi-Log mode       (Z52_PERSIST_LOG_*)
  *   bits 10..11 : N-RAW OpenGate mode  (Z52_PERSIST_OPENGATE_*)
- *   bit  12     : Reserved (1 bit)
+ *   bit  12     : Reserved (1 bit free)
  *
  * Word 2 (0x0F20) 13-bit payload allocation:
- *   bits  0.. 3 : Photo 3D LUT slot    (0=OFF, 1..8=Slot 1..8)
- *   bits  4.. 7 : Video Log LUT slot   (0=OFF, 1=Rec.709, 2..8=Slot 2..8)
+ *   bits  0.. 7 : Reserved (8 bits free)
  *   bits  8..12 : N-RAW restore (format, rate index, valid)
  *
  * Word 3 (0x0F2C) 13-bit payload allocation:
  *   bits  0.. 2 : Photo Mist filter    (0=OFF, 1..3=White 1/4..1, 4..6=Black 1/4..1)
  *   bits  3.. 5 : Photo Film grain     (0=OFF, 1..3=Fuji400 L/M/H, 4..6=HP5 L/M/H)
  *   bits  6.. 7 : Photo LUT strength   (0=100% default, 1=25%, 2=50%, 3=75%)
- *   bits  8..12 : Reserved (5 bits free)
+ *   bits  8..12 : Shutter sound        (0=unset, n=mode n-1: 0=Stock, 1..3=Builtin, 4..16=WAV)
+ *
+ * Word 4 (0x0F4B) 13-bit payload allocation:
+ *   bits  0.. 4 : Photo LUT slot       (0=OFF, 1..16)
+ *   bits  5.. 9 : Video Log LUT slot   (0=OFF, 1=Rec.709, 2..16)
+ *   bits 10..12 : Reserved
  */
 
 #define Z52_PERSIST_MAGIC_MASK  0xE000u
@@ -45,8 +52,6 @@
 /* Word 1 (0x0F0B) field slices within the 13-bit payload (bits 0..12; 13..15 = magic) */
 #define Z52_PERSIST_FC_SHIFT        0u
 #define Z52_PERSIST_FC_MASK         0x3u
-#define Z52_PERSIST_SHUTTER_SHIFT   2u
-#define Z52_PERSIST_SHUTTER_MASK    0x3u
 #define Z52_PERSIST_NRAW_TIER_SHIFT 6u
 #define Z52_PERSIST_NRAW_TIER_MASK  0x3u
 #define Z52_PERSIST_LOG_SHIFT       8u
@@ -55,10 +60,6 @@
 #define Z52_PERSIST_OPENGATE_MASK   0x3u
 
 /* Word 2 (0x0F20) field slices within the 13-bit payload (bits 0..12; 13..15 = magic) */
-#define Z52_PERSIST2_PHOTO_LUT_SHIFT 0u
-#define Z52_PERSIST2_PHOTO_LUT_MASK  0xFu
-#define Z52_PERSIST2_LOG_LUT_SHIFT   4u
-#define Z52_PERSIST2_LOG_LUT_MASK    0xFu
 #define Z52_PERSIST2_NRAW_SHIFT      8u
 #define Z52_PERSIST2_NRAW_MASK       0x1Fu
 
@@ -69,16 +70,14 @@
 #define Z52_PERSIST3_GRAIN_MASK      0x7u
 #define Z52_PERSIST3_LUT_STR_SHIFT   6u
 #define Z52_PERSIST3_LUT_STR_MASK    0x3u
+#define Z52_PERSIST3_SHUTTER_SHIFT   8u
+#define Z52_PERSIST3_SHUTTER_MASK    0x1Fu  /* stored as mode + 1; 0 = never saved */
 
-/* Word 4 (0x0F2D) field slices (16-slot Photo & Video LUT) */
+/* Word 4 (0x0F4B) field slices (16-slot Photo & Video LUT) */
 #define Z52_PERSIST4_PHOTO_LUT_SHIFT 0u
 #define Z52_PERSIST4_PHOTO_LUT_MASK  0x1Fu  /* 0=OFF, 1..16=Slot 1..16 */
 #define Z52_PERSIST4_LOG_LUT_SHIFT   5u
 #define Z52_PERSIST4_LOG_LUT_MASK    0x1Fu  /* 0=OFF, 1=Rec.709, 2..16=Slot 2..16 */
-
-/* Word 5 (0x0F2E) field slices (16-slot Shutter sound & future) */
-#define Z52_PERSIST5_SHUTTER_SHIFT   0u
-#define Z52_PERSIST5_SHUTTER_MASK    0x1Fu  /* 0=OFF/Stock, 1..3=Builtin, 4..16=WAV Slot 4..16 */
 
 /* Shared CRC-8 and word encode/decode helpers (inline so Word 2 needs no loader reflash) */
 static inline uint32_t z52_persist_crc8_16(uint32_t payload) {
@@ -211,7 +210,8 @@ static inline uint32_t z52_persist_word_get_field(
     return ((uint32_t)payload >> shift) & mask;
 }
 
-static inline void z52_persist_word_set_field(
+/* Update one field in RAM only. Returns 1 if the word changed. */
+static inline int z52_persist_word_update_field(
     uint64_t va, uint32_t shift, uint32_t mask, uint32_t val) {
     uint32_t *slot = (uint32_t *)(uintptr_t)va;
     uint32_t old_w = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
@@ -219,13 +219,18 @@ static inline void z52_persist_word_set_field(
     for (uint32_t tries = 0u; tries < 8u; tries++) {
         uint32_t new_w = z52_persist2_update_word(old_w, shift, mask, val);
         if (new_w == old_w) {
-            break;
+            return 0;
         }
         if (__atomic_compare_exchange_n(slot, &old_w, new_w, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
-            break;
+            return 1;
         }
     }
+    return 0;
+}
 
+static inline void z52_persist_word_set_field(
+    uint64_t va, uint32_t shift, uint32_t mask, uint32_t val) {
+    (void)z52_persist_word_update_field(va, shift, mask, val);
     z52_core_ram()->persist.save_count++;
     fw_save_settings();
 }
@@ -282,7 +287,7 @@ static inline void z52_persist3_set_field(uint32_t shift, uint32_t mask, uint32_
 }
 #endif
 
-/* ---- Word 4 (0x0F2D) API ---- */
+/* ---- Word 4 (0x0F4B) API ---- */
 #ifdef FW_PERSIST_WORD4_VA
 static inline int z52_persist4_read_raw(uint16_t *out_payload) {
     return z52_persist_word_read_raw(FW_PERSIST_WORD4_VA, out_payload);
@@ -296,42 +301,5 @@ static inline void z52_persist4_set_field(uint32_t shift, uint32_t mask, uint32_
     z52_persist_word_set_field(FW_PERSIST_WORD4_VA, shift, mask, val);
 }
 #endif
-
-/* ---- Word 5 (0x0F2E) API ---- */
-#ifdef FW_PERSIST_WORD5_VA
-static inline int z52_persist5_read_raw(uint16_t *out_payload) {
-    return z52_persist_word_read_raw(FW_PERSIST_WORD5_VA, out_payload);
-}
-
-static inline uint32_t z52_persist5_get_field(uint32_t shift, uint32_t mask, uint32_t default_val) {
-    return z52_persist_word_get_field(FW_PERSIST_WORD5_VA, shift, mask, default_val);
-}
-
-static inline void z52_persist5_set_field(uint32_t shift, uint32_t mask, uint32_t val) {
-    z52_persist_word_set_field(FW_PERSIST_WORD5_VA, shift, mask, val);
-}
-#endif
-
-/* Load both 4-bit LUT slots (0..8) from Word 2. Returns 1 if Word 2 was valid, 0 if empty/invalid. */
-static inline int z52_persist2_load(uint32_t *out_photo_lut, uint32_t *out_log_lut) {
-    uint16_t payload = 0u;
-    if (!z52_persist2_read_raw(&payload)) {
-        return 0;
-    }
-    if (out_photo_lut) {
-        *out_photo_lut = ((uint32_t)payload >> Z52_PERSIST2_PHOTO_LUT_SHIFT) & Z52_PERSIST2_PHOTO_LUT_MASK;
-    }
-    if (out_log_lut) {
-        *out_log_lut = ((uint32_t)payload >> Z52_PERSIST2_LOG_LUT_SHIFT) & Z52_PERSIST2_LOG_LUT_MASK;
-    }
-    return 1;
-}
-
-/* Atomically save both 4-bit LUT slots (photo_lut 0..8, log_lut 0..8) to Word 2 and flush SNOR. */
-static inline void z52_persist2_save(uint32_t photo_lut, uint32_t log_lut) {
-    uint32_t combined = ((photo_lut & Z52_PERSIST2_PHOTO_LUT_MASK) << Z52_PERSIST2_PHOTO_LUT_SHIFT)
-                      | ((log_lut   & Z52_PERSIST2_LOG_LUT_MASK)   << Z52_PERSIST2_LOG_LUT_SHIFT);
-    z52_persist2_set_field(0u, 0xFFu, combined);
-}
 
 #endif /* Z52_PERSIST_H */

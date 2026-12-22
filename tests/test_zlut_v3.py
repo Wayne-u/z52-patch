@@ -92,18 +92,6 @@ class TestZlutV3Prefit(unittest.TestCase):
         with self.assertRaises(ValueError):
             unpack_zlut(bytes(blob))
 
-    def test_runtime_lut_io_supports_v3_within_scratch(self) -> None:
-        hdr = (ROOT / "runtime" / "z52_lut_io.h").read_text(encoding="utf-8")
-        src = (ROOT / "runtime" / "z52_lut_io.c").read_text(encoding="utf-8")
-        self.assertIn("Z52_ZLUT_V3_FILE_SIZE", hdr)
-        self.assertIn("Z52_ZLUT_VA_BUNDLE_MAGIC", hdr)
-        self.assertIn("Z52_ZLUT_FLAG_VA_PREFIT", hdr)
-        self.assertIn("Z52_LUT_SCRATCH_LOCK_VA", src)
-        self.assertIn("0x3C00u", src)
-        self.assertIn("version != 3u", src)
-        # Ensure 15,251 B fits inside 16,380 B scratch buffer
-        self.assertLessEqual(ZLUT_FILE_SIZE_V3, 0x3FFC)
-
 
 if __name__ == "__main__":
     unittest.main()
