@@ -390,6 +390,318 @@ static void lv_apply_false_color(
 
 #endif
 
+/* ---- 1/4-Grid 17^3 Tetrahedral YUV->YUV 3D LUT + Full-Res 1D Y Kernel ---- */
+
+static inline uint8_t lv_v3d_add_sat_u8(uint8_t y, int8_t dy) {
+    int32_t v = (int32_t)y + (int32_t)dy;
+    if (v < 0) return 0u;
+    if (v > 255) return 255u;
+    return (uint8_t)v;
+}
+
+/* Pure integer Q4 SWAR tetrahedral interpolation over 17^3 { dy+128, cb, cr, 0 } table.
+ * 4 aligned 32-bit loads + SWAR dual-lane multiply-add (computes dy+128 & cr together). */
+static inline void lv_v3d_eval_tetra(
+    const uint8_t table[Z52_V3D_ENTRIES][4],
+    uint32_t y_avg,
+    uint32_t cb,
+    uint32_t cr,
+    int log_chroma_window,
+    int8_t  *dy_out,
+    uint8_t *cb_out,
+    uint8_t *cr_out) {
+    uint32_t y_q4 = (y_avg * 257u + 128u) >> 8u; /* [0..256] */
+    uint32_t u_q4, v_q4;
+    if (log_chroma_window) {
+        uint32_t uc = (cb <= 64u) ? 0u : ((cb >= 192u) ? 128u : (cb - 64u));
+        uint32_t vc = (cr <= 64u) ? 0u : ((cr >= 192u) ? 128u : (cr - 64u));
+        u_q4 = uc << 1u; /* [0..256] */
+        v_q4 = vc << 1u;
+    } else {
+        u_q4 = (cb * 257u + 128u) >> 8u;
+        v_q4 = (cr * 257u + 128u) >> 8u;
+    }
+
+    uint32_t y0 = y_q4 >> 4u, fy = y_q4 & 15u;
+    uint32_t u0 = u_q4 >> 4u, fu = u_q4 & 15u;
+    uint32_t v0 = v_q4 >> 4u, fv = v_q4 & 15u;
+    if (y0 >= 16u) { y0 = 15u; fy = 16u; }
+    if (u0 >= 16u) { u0 = 15u; fu = 16u; }
+    if (v0 >= 16u) { v0 = 15u; fv = 16u; }
+
+    const uint32_t SY = 289u;
+    const uint32_t SU = 17u;
+    const uint32_t SV = 1u;
+    const uint32_t *t32 = (const uint32_t *)(const void *)table;
+    uint32_t base = (y0 * 17u + u0) * 17u + v0;
+
+    uint32_t p0 = t32[base];
+    uint32_t p1 = t32[base + SY + SU + SV];
+    uint32_t pa, pb;
+    uint32_t w0, wa, wb, w1;
+
+    if (fy >= fu) {
+        if (fu >= fv) {
+            pa = t32[base + SY];
+            pb = t32[base + SY + SU];
+            w0 = 16u - fy; wa = fy - fu; wb = fu - fv; w1 = fv;
+        } else if (fy >= fv) {
+            pa = t32[base + SY];
+            pb = t32[base + SY + SV];
+            w0 = 16u - fy; wa = fy - fv; wb = fv - fu; w1 = fu;
+        } else {
+            pa = t32[base + SV];
+            pb = t32[base + SY + SV];
+            w0 = 16u - fv; wa = fv - fy; wb = fy - fu; w1 = fu;
+        }
+    } else {
+        if (fv >= fu) {
+            pa = t32[base + SV];
+            pb = t32[base + SU + SV];
+            w0 = 16u - fv; wa = fv - fu; wb = fu - fy; w1 = fy;
+        } else if (fv >= fy) {
+            pa = t32[base + SU];
+            pb = t32[base + SU + SV];
+            w0 = 16u - fu; wa = fu - fv; wb = fv - fy; w1 = fy;
+        } else {
+            pa = t32[base + SU];
+            pb = t32[base + SY + SU];
+            w0 = 16u - fu; wa = fu - fy; wb = fy - fv; w1 = fv;
+        }
+    }
+
+    /* SWAR: lane 0 = (dy+128), lane 2 = cr; max sum per 16-bit lane = 16 * 255 = 4080 (zero carry). */
+    uint32_t ac = (p0 & 0x00FF00FFu) * w0 + (pa & 0x00FF00FFu) * wa +
+                  (pb & 0x00FF00FFu) * wb + (p1 & 0x00FF00FFu) * w1 + 0x00080008u;
+    uint32_t b  = ((p0 >> 8u) & 0xFFu) * w0 + ((pa >> 8u) & 0xFFu) * wa +
+                  ((pb >> 8u) & 0xFFu) * wb + ((p1 >> 8u) & 0xFFu) * w1 + 8u;
+
+    int32_t dy = (int32_t)((ac >> 4u) & 0xFFu) - 128;
+    if (dy < -127) dy = -127;
+    if (dy > 127)  dy = 127;
+    *dy_out = (int8_t)dy;
+    *cb_out = (uint8_t)(b >> 4u);
+    *cr_out = (uint8_t)((ac >> 20u) & 0xFFu);
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+
+/* Full-res NEON 1D luma table + 2x2-broadcast signed delta saturation add on 2 NV12 rows. */
+static void lv_v3d_y_pair_neon(
+    uint8_t *yr0,
+    uint8_t *yr1,
+    uint32_t w,
+    const uint8_t *y1d,
+    const int8_t *dy_buf) {
+    const uint8x16x4_t b0 = vld1q_u8_x4(y1d +   0u);
+    const uint8x16x4_t b1 = vld1q_u8_x4(y1d +  64u);
+    const uint8x16x4_t b2 = vld1q_u8_x4(y1d + 128u);
+    const uint8x16x4_t b3 = vld1q_u8_x4(y1d + 192u);
+    const uint8x16_t   c64 = vdupq_n_u8(64u);
+    const int8x16_t    z0  = vdupq_n_s8(0);
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        uint8x16_t a  = vld1q_u8(yr0 + x);
+        uint8x16_t b  = vld1q_u8(yr1 + x);
+        uint8x16_t ra = vqtbl4q_u8(b0, a);
+        uint8x16_t rb = vqtbl4q_u8(b0, b);
+        a  = vsubq_u8(a, c64);
+        b  = vsubq_u8(b, c64);
+        ra = vqtbx4q_u8(ra, b1, a);
+        rb = vqtbx4q_u8(rb, b1, b);
+        a  = vsubq_u8(a, c64);
+        b  = vsubq_u8(b, c64);
+        ra = vqtbx4q_u8(ra, b2, a);
+        rb = vqtbx4q_u8(rb, b2, b);
+        a  = vsubq_u8(a, c64);
+        b  = vsubq_u8(b, c64);
+        ra = vqtbx4q_u8(ra, b3, a);
+        rb = vqtbx4q_u8(rb, b3, b);
+
+        int8x8_t  d8  = vld1_s8(dy_buf + (x >> 1));
+        int8x16_t d16 = vcombine_s8(vzip1_s8(d8, d8), vzip2_s8(d8, d8));
+        uint8x16_t pos = vreinterpretq_u8_s8(vmaxq_s8(d16, z0));
+        uint8x16_t neg = vreinterpretq_u8_s8(vabsq_s8(vminq_s8(d16, z0)));
+        ra = vqsubq_u8(vqaddq_u8(ra, pos), neg);
+        rb = vqsubq_u8(vqaddq_u8(rb, pos), neg);
+
+        vst1q_u8(yr0 + x, ra);
+        vst1q_u8(yr1 + x, rb);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        int8_t d = dy_buf[x >> 1];
+        yr0[x]      = lv_v3d_add_sat_u8(y1d[yr0[x]], d);
+        yr0[x + 1u] = lv_v3d_add_sat_u8(y1d[yr0[x + 1u]], d);
+        yr1[x]      = lv_v3d_add_sat_u8(y1d[yr1[x]], d);
+        yr1[x + 1u] = lv_v3d_add_sat_u8(y1d[yr1[x + 1u]], d);
+    }
+}
+
+static void lv_v3d_y_row_neon(
+    uint8_t *yr,
+    uint32_t w,
+    const uint8_t *y1d,
+    const int8_t *dy_buf) {
+    const uint8x16x4_t b0 = vld1q_u8_x4(y1d +   0u);
+    const uint8x16x4_t b1 = vld1q_u8_x4(y1d +  64u);
+    const uint8x16x4_t b2 = vld1q_u8_x4(y1d + 128u);
+    const uint8x16x4_t b3 = vld1q_u8_x4(y1d + 192u);
+    const uint8x16_t   c64 = vdupq_n_u8(64u);
+    const int8x16_t    z0  = vdupq_n_s8(0);
+
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        uint8x16_t a  = vld1q_u8(yr + x);
+        uint8x16_t ra = vqtbl4q_u8(b0, a);
+        a  = vsubq_u8(a, c64);
+        ra = vqtbx4q_u8(ra, b1, a);
+        a  = vsubq_u8(a, c64);
+        ra = vqtbx4q_u8(ra, b2, a);
+        a  = vsubq_u8(a, c64);
+        ra = vqtbx4q_u8(ra, b3, a);
+
+        int8x8_t  d8  = vld1_s8(dy_buf + (x >> 1));
+        int8x16_t d16 = vcombine_s8(vzip1_s8(d8, d8), vzip2_s8(d8, d8));
+        uint8x16_t pos = vreinterpretq_u8_s8(vmaxq_s8(d16, z0));
+        uint8x16_t neg = vreinterpretq_u8_s8(vabsq_s8(vminq_s8(d16, z0)));
+        ra = vqsubq_u8(vqaddq_u8(ra, pos), neg);
+
+        vst1q_u8(yr + x, ra);
+    }
+
+    for (; x + 1u < w; x += 2u) {
+        int8_t d = dy_buf[x >> 1];
+        yr[x]      = lv_v3d_add_sat_u8(y1d[yr[x]], d);
+        yr[x + 1u] = lv_v3d_add_sat_u8(y1d[yr[x + 1u]], d);
+    }
+}
+
+#endif
+
+static void lv_apply_video_3dlut(
+    uint8_t *y_crop, uint8_t *uv_crop,
+    uint32_t w, uint32_t h,
+    uint32_t ystride, uint32_t uvstride,
+    int is_nv12,
+    const z52_video_3dlut_t *v3d) {
+    int8_t dy_buf[1024]; /* up to w <= 2048 -> 1024 chroma pairs (1 KB stack) */
+    int log_win = (v3d->c_lo == Z52_V3D_LOG_C_LO && v3d->c_hi == Z52_V3D_LOG_C_HI);
+
+    if (is_nv12) {
+        for (uint32_t y = 0u; y + 1u < h; y += 2u) {
+            uint8_t *yr0 = y_crop + (uint64_t)y * ystride;
+            uint8_t *yr1 = yr0 + ystride;
+            uint8_t *uvr = uv_crop + (uint64_t)(y >> 1) * uvstride;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            lv_dcache_inv_nodsb(yr0, w);
+            lv_dcache_inv_nodsb(yr1, w);
+            lv_dcache_inv_nodsb(uvr, w);
+            lv_dsb_sy();
+#endif
+            /* 4x2 chroma sub-grid (1/8 pixel 3D LUT lookups + horizontal interpolation)
+             * keeps total frame time ~1.2-1.5 ms (60/120fps safe) while Y stays full-res. */
+            uint32_t x = 0u;
+            int8_t  prev_dy = 0;
+            uint8_t prev_cb = 128u, prev_cr = 128u;
+            if (w >= 2u) {
+                lv_v3d_eval_tetra(v3d->table, yr0[0], uvr[0], uvr[1], log_win, &prev_dy, &prev_cb, &prev_cr);
+                uvr[0] = prev_cb;
+                uvr[1] = prev_cr;
+                dy_buf[0] = prev_dy;
+                x = 4u;
+            }
+            for (; x + 1u < w; x += 4u) {
+                int8_t  cur_dy;
+                uint8_t cur_cb, cur_cr;
+                lv_v3d_eval_tetra(v3d->table, yr0[x], uvr[x], uvr[x + 1u], log_win, &cur_dy, &cur_cb, &cur_cr);
+                uvr[x - 2u]       = (uint8_t)(((uint32_t)prev_cb + (uint32_t)cur_cb + 1u) >> 1u);
+                uvr[x - 1u]       = (uint8_t)(((uint32_t)prev_cr + (uint32_t)cur_cr + 1u) >> 1u);
+                dy_buf[(x >> 1u) - 1u] = (int8_t)(((int32_t)prev_dy + (int32_t)cur_dy) >> 1);
+                uvr[x]            = cur_cb;
+                uvr[x + 1u]       = cur_cr;
+                dy_buf[x >> 1u]   = cur_dy;
+                prev_dy = cur_dy;
+                prev_cb = cur_cb;
+                prev_cr = cur_cr;
+            }
+            if (x >= 2u && x - 2u + 1u < w) {
+                uvr[x - 2u]            = prev_cb;
+                uvr[x - 1u]            = prev_cr;
+                dy_buf[(x >> 1u) - 1u] = prev_dy;
+            }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            lv_v3d_y_pair_neon(yr0, yr1, w, v3d->y1d, dy_buf);
+            lv_dcache_clean_inv_nodsb(yr0, w);
+            lv_dcache_clean_inv_nodsb(yr1, w);
+            lv_dcache_clean_inv_nodsb(uvr, w);
+#else
+            for (uint32_t x = 0u; x + 1u < w; x += 2u) {
+                int8_t d = dy_buf[x >> 1u];
+                yr0[x]      = lv_v3d_add_sat_u8(v3d->y1d[yr0[x]], d);
+                yr0[x + 1u] = lv_v3d_add_sat_u8(v3d->y1d[yr0[x + 1u]], d);
+                yr1[x]      = lv_v3d_add_sat_u8(v3d->y1d[yr1[x]], d);
+                yr1[x + 1u] = lv_v3d_add_sat_u8(v3d->y1d[yr1[x + 1u]], d);
+            }
+#endif
+        }
+    } else {
+        for (uint32_t y = 0u; y < h; y++) {
+            uint8_t *yr  = y_crop + (uint64_t)y * ystride;
+            uint8_t *uvr = uv_crop + (uint64_t)y * uvstride;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            lv_dcache_inv_nodsb(yr, w);
+            lv_dcache_inv_nodsb(uvr, w);
+            lv_dsb_sy();
+#endif
+            uint32_t x = 0u;
+            int8_t  prev_dy = 0;
+            uint8_t prev_cb = 128u, prev_cr = 128u;
+            if (w >= 2u) {
+                lv_v3d_eval_tetra(v3d->table, yr[0], uvr[0], uvr[1], log_win, &prev_dy, &prev_cb, &prev_cr);
+                uvr[0] = prev_cb;
+                uvr[1] = prev_cr;
+                dy_buf[0] = prev_dy;
+                x = 4u;
+            }
+            for (; x + 1u < w; x += 4u) {
+                int8_t  cur_dy;
+                uint8_t cur_cb, cur_cr;
+                lv_v3d_eval_tetra(v3d->table, yr[x], uvr[x], uvr[x + 1u], log_win, &cur_dy, &cur_cb, &cur_cr);
+                uvr[x - 2u]            = (uint8_t)(((uint32_t)prev_cb + (uint32_t)cur_cb + 1u) >> 1u);
+                uvr[x - 1u]            = (uint8_t)(((uint32_t)prev_cr + (uint32_t)cur_cr + 1u) >> 1u);
+                dy_buf[(x >> 1u) - 1u] = (int8_t)(((int32_t)prev_dy + (int32_t)cur_dy) >> 1);
+                uvr[x]                 = cur_cb;
+                uvr[x + 1u]            = cur_cr;
+                dy_buf[x >> 1u]        = cur_dy;
+                prev_dy = cur_dy;
+                prev_cb = cur_cb;
+                prev_cr = cur_cr;
+            }
+            if (x >= 2u && x - 2u + 1u < w) {
+                uvr[x - 2u]            = prev_cb;
+                uvr[x - 1u]            = prev_cr;
+                dy_buf[(x >> 1u) - 1u] = prev_dy;
+            }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            lv_v3d_y_row_neon(yr, w, v3d->y1d, dy_buf);
+            lv_dcache_clean_inv_nodsb(yr, w);
+            lv_dcache_clean_inv_nodsb(uvr, w);
+#else
+            for (uint32_t x = 0u; x + 1u < w; x += 2u) {
+                int8_t d = dy_buf[x >> 1u];
+                yr[x]      = lv_v3d_add_sat_u8(v3d->y1d[yr[x]], d);
+                yr[x + 1u] = lv_v3d_add_sat_u8(v3d->y1d[yr[x + 1u]], d);
+            }
+#endif
+        }
+    }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    lv_dsb_sy();
+#endif
+}
+
 /* Check 8-slot ring guard: returns 1 if this exact buffer was already graded. */
 static int lv_guard_check(
     const z52_lv_pipe_cache_t *c,
@@ -463,19 +775,38 @@ static int lv_pipe_grade_frame(
     volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
     z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
 
-    /* Ultra-fast path: when False Color is disabled, exit in ~3 instructions (0% overhead).
-     * Video Log LUT & Photo LV LUT execute in 0%-CPU hardware (DISP View Assist / ISP). */
-    uint64_t fc_va = lv->fc_lut_va;
-    if (fc_va == 0ULL || (fc_va & 3ULL) != 0ULL) {
+    /* Ultra-fast path: when neither False Color nor Video 3D LUT is active, exit in ~4 instructions.
+     * Priority: False Color > Video 3D LUT (HQ mode). */
+    uint64_t fc_va  = lv->fc_lut_va;
+    uint64_t log_va = lv->log_lut_va;
+    uint32_t owner  = Z52_LV_OWNER_NONE;
+    uint64_t active_va = 0ULL;
+    if (fc_va != 0ULL && (fc_va & 3ULL) == 0ULL) {
+        owner     = Z52_LV_OWNER_FC;
+        active_va = fc_va;
+    } else if (log_va != 0ULL && (log_va & 3ULL) == 0ULL) {
+        const z52_video_3dlut_t *v3d_chk = (const z52_video_3dlut_t *)(uintptr_t)log_va;
+        if (v3d_chk->magic == Z52_V3D_MAGIC && v3d_chk->grid == Z52_V3D_GRID) {
+            owner     = Z52_LV_OWNER_LOG_LUT;
+            active_va = log_va;
+        }
+    }
+    if (owner == Z52_LV_OWNER_NONE) {
         lv->active_owner = Z52_LV_OWNER_NONE;
         lv_fc_reset_pair(cache);
         return 0;
     }
 
-    /* Require active LiveView (disp_state <= 1) and Video shoot mode (1) */
-    uint32_t disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
-    if (disp_state > 1u) {
-        lv_fc_reset_pair(cache);
+    /* Require active LiveView (disp_state <= 1) and Video shoot mode (1).
+     * Exception for Video 3D LUT: while the menu OSD is open (disp_state == 2), the ISP
+     * may still submit LiveView frames behind the menu overlay; grading those ISP-queue
+     * frames prevents a raw gray frame from flashing when the menu OSD hides. Playback
+     * frames do not use FW_LV_RELEASE_FN and are strictly skipped. */
+    int menu_bg_lv = (owner == Z52_LV_OWNER_LOG_LUT && g->disp_state == 2u);
+    if (g->disp_state > 1u && !menu_bg_lv) {
+        if (task_submit) {
+            lv_fc_reset_pair(cache);
+        }
         return 0;
     }
     uint32_t shoot_mode = *(volatile const uint32_t *)(uintptr_t)FW_SHOOT_MODE_VA;
@@ -541,6 +872,12 @@ static int lv_pipe_grade_frame(
      * Write-Back Cacheable VA (0x0C40..0x0CFF for Image Bank, 0x0E00..0x0E3F for Sys DRAM). */
     uint64_t raw_y   = *(volatile const uint64_t *)(uintptr_t)(desc + FW_LV_DESC_Y_VA_OFF);
     uint64_t raw_uv  = *(volatile const uint64_t *)(uintptr_t)(desc + FW_LV_DESC_UV_VA_OFF);
+    if (menu_bg_lv && !z52_lv_is_isp_queue_frame(raw_y, raw_uv, fmt)) {
+        if (task_submit) {
+            lv_fc_reset_pair(cache);
+        }
+        return 0;
+    }
     uint64_t y_disp  = (uint64_t)ystride * (uint64_t)uy0;
     uint64_t uv_row  = is_nv12 ? ((uint64_t)uy0 >> 1) : (uint64_t)uy0;
     uint64_t uv_disp = (uint64_t)uvstride * uv_row;
@@ -562,9 +899,10 @@ static int lv_pipe_grade_frame(
     }
 
     /* Acquire non-blocking atomic lock so concurrent/nested callers can never double-grade
-     * the same frame buffer or overlap NEON strips. */
+     * the same frame buffer or overlap NEON strips. Return 0 (not -1) when busy so the
+     * caller does NOT reset fc_input_y and cause 60/120fps frame-order bouncing. */
     if (__atomic_exchange_n(&cache->busy, 1u, __ATOMIC_ACQUIRE) != 0u) {
-        return -1;
+        return 0;
     }
     z52_lv_guard_init(cache);
 
@@ -629,6 +967,13 @@ static int lv_pipe_grade_frame(
         }
     }
 
+    /* When slot 53 (unlocked task_submit) is active, NEVER grade pixels in slot 17
+     * (VSYNC-locked submit) — slot 17 only redirects disp_regs[0] to direct_desc.
+     * Eliminates any possibility of Slot-53 + Slot-17 double-grading the same frame. */
+    if (!task_submit && cache->task_active != 0u) {
+        goto submit;
+    }
+
     if (!has_retained && cache->task_active != 0u) {
         if (task_submit) {
             if (!same) {
@@ -637,18 +982,21 @@ static int lv_pipe_grade_frame(
                 cache->fc_no_retain_streak++;
             }
         }
-        /* Wait for the retained +0xA60 pair to prime after menu exit or EVF/LCD switch
-         * instead of grading Frame 0 in-place (prevents top-half / bottom-half tear).
-         * Falls back to in-place grading after 2 consecutive unretained frames. */
-        if (cache->fc_no_retain_streak < 2u) {
+        /* For False Color, wait for +0xA60 retain to prime (avoids top/bottom half tear).
+         * For Video 3D LUT (DISP passthrough), grade Frame 0 immediately even if menu-exit
+         * replays a buffered req directly through slot 17 (0x402D5BA0 -> 0x402D5C28) so no
+         * raw Log gray frame flashes. */
+        if (owner == Z52_LV_OWNER_FC && cache->fc_no_retain_streak < 2u) {
             goto submit;
         }
     }
 
-    /* Never write in-place to a buffer currently being scanned out by DISP0 or DISP1.
-     * On the first retained frame this repeats the active frame read-only to prime delay. */
-    if (y_pa == z52_lv_direct_y_pa(FW_DISP0_BASE) ||
-        y_pa == z52_lv_direct_y_pa(FW_DISP1_BASE)) {
+    /* Never write in-place to a retained buffer currently being scanned out by DISP0/DISP1.
+     * On Frame 0 of Video 3D LUT (!has_retained), allow grading even if DISP still holds
+     * the pre-menu buffer PA so the first returning frame is never left raw Log gray. */
+    if ((owner == Z52_LV_OWNER_FC || has_retained) &&
+        (y_pa == z52_lv_direct_y_pa(FW_DISP0_BASE) ||
+         y_pa == z52_lv_direct_y_pa(FW_DISP1_BASE))) {
         goto submit;
     }
 
@@ -661,32 +1009,43 @@ static int lv_pipe_grade_frame(
     uint32_t crop_wh = crop_h | ((uint32_t)is_nv12 << 16);
     uint32_t pre_fp  = lv_sample_fp(y_crop, uv_crop, crop_w, crop_h, ystride, uvstride, is_nv12, 1);
 
-    if (lv_guard_check(cache, y_pa, uv_pa, fc_va, Z52_LV_OWNER_FC, cur_gen,
+    if (lv_guard_check(cache, y_pa, uv_pa, active_va, owner, cur_gen,
                        crop_xy, crop_wh, pre_fp)) {
         lv->skip_count++;
         goto submit;
     }
 
-    /* Unpack 256-entry False Color LUT into planar 64B-aligned NEON tables (once per mode) */
-    const uint32_t *fc_lut = (const uint32_t *)(uintptr_t)fc_va;
-    lv_prepare_fc_planar(cache, fc_lut, fc_va, cur_gen);
+    if (owner == Z52_LV_OWNER_FC) {
+        /* Unpack 256-entry False Color LUT into planar 64B-aligned NEON tables (once per mode) */
+        const uint32_t *fc_lut = (const uint32_t *)(uintptr_t)active_va;
+        lv_prepare_fc_planar(cache, fc_lut, active_va, cur_gen);
 
-    /* Apply 60-FPS L1D-streaming NEON False Color in-place over active crop box
-     * (handles per-strip dc ivac before read and dc civac after write + final dsb sy). */
-    lv_apply_false_color(
-        y_crop, uv_crop,
-        crop_w, crop_h,
-        ystride, uvstride,
-        is_nv12,
-        cache->fc_y, cache->fc_cb, cache->fc_cr);
+        /* Apply 60-FPS L1D-streaming NEON False Color in-place over active crop box
+         * (handles per-strip dc ivac before read and dc civac after write + final dsb sy). */
+        lv_apply_false_color(
+            y_crop, uv_crop,
+            crop_w, crop_h,
+            ystride, uvstride,
+            is_nv12,
+            cache->fc_y, cache->fc_cb, cache->fc_cr);
+        lv->fc_frames++;
+    } else {
+        const z52_video_3dlut_t *v3d = (const z52_video_3dlut_t *)(uintptr_t)active_va;
+        lv_apply_video_3dlut(
+            y_crop, uv_crop,
+            crop_w, crop_h,
+            ystride, uvstride,
+            is_nv12,
+            v3d);
+        lv->log_lut_frames++;
+    }
 
     /* Record 8-slot ring guard fingerprint & diagnostics */
     uint32_t post_fp = lv_sample_fp(y_crop, uv_crop, crop_w, crop_h, ystride, uvstride, is_nv12, 0);
-    lv_guard_record(cache, y_pa, uv_pa, fc_va, Z52_LV_OWNER_FC, cur_gen,
+    lv_guard_record(cache, y_pa, uv_pa, active_va, owner, cur_gen,
                     crop_xy, crop_wh, pre_fp, post_fp);
 
-    lv->fc_frames++;
-    lv->active_owner = Z52_LV_OWNER_FC;
+    lv->active_owner = owner;
     lv->last_w       = crop_w;
     lv->last_h       = crop_h;
     lv->last_y_va    = y_va;
@@ -708,8 +1067,11 @@ submit:
 void z52_lv_pipe_task_submit_before(uint64_t *regs) {
     volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
     z52_lv_pipe_cache_t *cache = z52_lv_pipe_cache();
-    uint64_t fc_va = lv->fc_lut_va;
-    if (fc_va == 0ULL || (fc_va & 3ULL) != 0ULL) {
+    uint64_t fc_va  = lv->fc_lut_va;
+    uint64_t log_va = lv->log_lut_va;
+    int has_fc  = (fc_va != 0ULL && (fc_va & 3ULL) == 0ULL);
+    int has_log = (log_va != 0ULL && (log_va & 3ULL) == 0ULL);
+    if (!has_fc && !has_log) {
         lv->active_owner = Z52_LV_OWNER_NONE;
         lv_fc_reset_pair(cache);
         return;
@@ -744,8 +1106,11 @@ void z52_lv_pipe_task_submit_before(uint64_t *regs) {
  * in <1 us (zero NEON under DISP lock) and redirects regs[0] via direct_desc. */
 void z52_lv_pipe_submit_before(uint64_t *regs) {
     volatile z52_lv_pipe_ctrl_t *lv = &z52_core_ram()->lv;
-    uint64_t fc_va = lv->fc_lut_va;
-    if (fc_va == 0ULL || (fc_va & 3ULL) != 0ULL) {
+    uint64_t fc_va  = lv->fc_lut_va;
+    uint64_t log_va = lv->log_lut_va;
+    int has_fc  = (fc_va != 0ULL && (fc_va & 3ULL) == 0ULL);
+    int has_log = (log_va != 0ULL && (log_va & 3ULL) == 0ULL);
+    if (!has_fc && !has_log) {
         return;
     }
 

@@ -64,6 +64,8 @@ int32_t fw_fs_close(int32_t);
 #include "z52_fs.h"
 #define Z52_LUT_SLOT_STRIDE 0x4000u
 #define Z52_ZLUT_BASE_NEUTRAL 1u
+extern unsigned char g_v3d_stage[24576];
+#define Z52_LUT_VIDEO_3D_STAGE_VA ((uintptr_t)g_v3d_stage)
 static inline uint8_t *z52_lut_slot_ptr(uint32_t k, uint32_t s) { (void)k; (void)s; return NULL; }
 #endif
 """,
@@ -120,8 +122,9 @@ int z52_fs_is_mounted(void) { return 1; }
 static int g_mkdir_cnt;
 int32_t z52_fs_mkdir_p(const char *p, char d) { (void)p; (void)d; g_mkdir_cnt++; return 0; }
 unsigned char g_vfs[2112];
+unsigned char g_v3d_stage[24576];
 static const char cube[] = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
-static unsigned char disk[4096];
+static unsigned char disk[24576];
 static uint32_t size, pos;
 static int corrupt;
 int z52_fs_exists(const char *p) { return size && p[0]=='A'; }
@@ -263,16 +266,15 @@ int main(void) {
     z52_asset_mgr_pick(&video, 0);
     assert(g_input == Z52_INPUT_NLOG && g_last_slot == 2);
 
-    /* Reimport the same file into a slot on A, sourcing from B, with explicit
-     * S-Log3 then Linear curves; invalid input_curve is rejected. */
+    /* Reimport the same file into a slot on A, sourcing from B (fixed Log chroma window). */
     z52_fs_dir_item_t it = { .name = "Vision_SLog3.cube" };
-    z52_va_bundle_t v, reload;
+    static z52_video_3dlut_t v, reload;
     z52_zvl_header_t vh;
-    assert(z52_zvl_import_cube(&it, 'A', 16, 0xFFu, &vh, &v) == Z52_CUBE_ERR_ARG);
-    assert(!z52_zvl_import_cube(&it, 'A', 16, Z52_INPUT_SLOG3, &vh, &v));
-    assert(v.cra_profile != 0x100);
-    assert(!z52_zvl_import_cube(&it, 'B', 16, Z52_INPUT_LINEAR, &vh, &v));
-    assert(v.cra_profile == 0x100);
+    assert(z52_zvl_import_cube(&it, 'A', 1u, &vh, &v) == Z52_CUBE_ERR_ARG);
+    assert(!z52_zvl_import_cube(&it, 'A', 16, &vh, &v));
+    assert(v.c_lo == 64u && v.c_hi == 192u);
+    assert(!z52_zvl_import_cube(&it, 'B', 16, &vh, &v));
+    assert(v.c_lo == 64u && v.c_hi == 192u);
     /* 2^3 identity must fill every node, including the old sparse-map holes. */
     for (unsigned j = 0; j < 4913; ++j) {
         assert(g_lut_scratch[3*j] == ((j/289)*255+8)/16);
@@ -281,7 +283,7 @@ int main(void) {
     }
     assert(!z52_zvl_load_slot(16, &vh, &reload) && !memcmp(&reload, &v, sizeof(v)));
     corrupt = 1;
-    assert(z52_zvl_import_cube(&it, 'A', 16, Z52_INPUT_NLOG, &vh, &v) == Z52_CUBE_ERR_WRITE);
+    assert(z52_zvl_import_cube(&it, 'A', 16, &vh, &v) == Z52_CUBE_ERR_WRITE);
     assert(!memcmp(&reload, &v, sizeof(v)));
     z52_mipu_grade_t live[4] = {0};
     assert(z52_zpl_import_cube(&it, 'A', 1, NULL, live) == Z52_CUBE_ERR_WRITE);
@@ -300,10 +302,16 @@ int main(void) {
                 p[1] = (uint8_t)((g * 255u + 8u) / 16u);
                 p[2] = (uint8_t)((b * 255u + 8u) / 16u);
             }
-    z52_va_bundle_t va;
-    z52_cube_fit_va_bundle_hint(rgb17, 0xAABBCCDDu, &va, Z52_INPUT_SDR);
-    assert(va.magic == Z52_VA_SLOT_CACHE_MAGIC);
-    assert(va.crc32 == 0xAABBCCDDu);
+    static z52_video_3dlut_t v3d;
+    z52_cube_bake_video_3dlut(rgb17, 2u, &v3d);
+    assert(v3d.magic == Z52_V3D_MAGIC);
+    assert(v3d.grid == 17u);
+    assert(v3d.c_lo == 64u && v3d.c_hi == 192u);
+    assert(v3d.y1d[0] == 0u && v3d.y1d[128] == 128u && v3d.y1d[255] == 255u);
+    /* Neutral center node (8, 8, 8) of identity LUT must have dy==0 (stored as 128), cb==128, cr==128 */
+    uint32_t mid = (8u * 17u + 8u) * 17u + 8u;
+    assert(v3d.table[mid][0] == 128u);
+    assert(v3d.table[mid][1] == 128u && v3d.table[mid][2] == 128u);
 
     z52_mipu_grade_t grades[4];
     z52_cube_fit_mipu_grades(rgb17, grades);

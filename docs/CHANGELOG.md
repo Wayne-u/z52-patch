@@ -11,7 +11,9 @@
 | 日期 / 提交 | 2026-12-22（工作区） |
 | 常驻 Loader | ABI v2，`loader_id = 0x2b168337`，53 / 64 逻辑槽，98 个物理调用点（29,144 B） |
 | 动态补丁 | `full` 预设 10 模块，`data = 0 B, bss = 0 B`，8 个周期任务，87 个动态回调，12 项原生菜单 |
-| 验证 | 宿主 `tools/selftest.py` 114 项通过（含 `test_in_camera_import.py` 4 KiB 栈限、`test_persist_items.py` 全 6 bank 修复与伪色保留帧宿主测试）；`check_docs` 0 问题；实机待验 |
+| 验证 | 宿主 `tools/selftest.py` 114 项通过；`check_docs` 0 问题；实机已通过 H.265 24/30/60/120p、N-RAW、`g11` 视图辅助开关、SDR/HLG 跳过、伪色与菜单切换 |
+
+- **视频监看升级为单模式 17³ NEON 3D LUT 并修复槽 17 双重处理（仅 WL.PATCH，实机通过）**：[z52_cube_fit_video.c](../runtime/z52_cube_fit_video.c) 与 [z52_lv_pipe.c](../runtime/z52_lv_pipe.c) 将视频自定义槽 `S02..S16` 升级为 `.ZVL` v3（`20,036 B`：256 B 中性轴 `y1d` + 17³ `{dy+128, Cb', Cr', 0}` 固定 Log `[64..192]` 色度窗，10 份 S-Log3 `.cube` 均值 ΔE00 由 DISP 3.57 降至 0.75，彻底移除 `LUT input curve` 二级导入菜单与旧 `.ZVL` 兼容）；`lv_v3d_eval_tetra` 采用 Q4 SWAR 双通道插值 + 4×2 色度子网格（约 1.2–1.5 ms/帧）且 `cache->busy` 冲突返回 `0` 避免重置帧配对，解决 H.265 60/120p 帧序跳动；槽 17 在 `cache->task_active != 0` 时严格只做保留帧重定向、禁止二次处理像素（同时根治 3D LUT 双套过饱和高反差与伪色闪烁，见 [P-LV-08](PITFALLS.md#p-lv-08-槽-53-与槽-17-双重处理与-mode-1-直通)）；[z52_disp_va.c](../runtime/z52_disp_va.c) 新增 `z52_disp_va_is_video_log_tone()`（经 `fw_prop_get_u32` 对齐原厂 `0x403A9A70`，仅 Log 色调生效，H.264 / H.265 8-bit / SDR / HLG 自动暂停），Mode-1 LCD 直通改用 `enB=1, enA=1` + 单位阵 + `sRGB EOTF/OETF` 恒等曲线；内置 `01: Rec.709` 走 0% CPU 硬件 DISP View Assist，自定义槽 `S02..S16` 在取景与 Log/代理视频回放中同步生效（实机已确认，回放旧 SDR 素材时关闭 `Video Log LUT` 或切照片档即可还原）。沿用常驻 Loader `0x2b168337`，无需重刷。
 
 - **修复 H.265 30/60p 伪色块状闪烁花屏与清理旧 `.ZLUT` 死代码（仅 WL.PATCH）**：[z52_lv_pipe.c](../runtime/z52_lv_pipe.c) 与 `photo_fx` 统一采用原厂队列 `+0xA60` 保留帧（`z52_lv_retained`）的 1 帧安全延迟、`DISP0/DISP1` 正在扫描缓冲保护及菜单/EVF 切换首帧预热跳过（[P-LV-02](PITFALLS.md#p-lv-02-disp-格式裁剪与重复帧)）；`false_color.c` 在 `disp_state > 1` 时保持 `lv->fc_lut_va` 就绪以消除切回取景延迟；`z52_lv_pipe_cache_t` 扩至 `1,600 B` 将 `direct_desc` 与伪色 NEON 表分离，新增槽 17 after 回调 `z52_lv_pipe_submit_after`；删除 [z52_isp_mipu.c](../runtime/z52_isp_mipu.c) 零调用的旧版 17³ `.ZLUT` 实时拟合死代码（约 530 行）、[z52_lut_io.h](../runtime/z52_lut_io.h) 冗余常量/内联函数与旧 `tests/test_zlut_v3.py`，无需重刷常驻 Loader。
 

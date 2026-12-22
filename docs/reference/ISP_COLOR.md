@@ -10,10 +10,8 @@
 ## 输入文件与机内硬件拟合
 
 [runtime/z52_cube_fit.c](../../runtime/z52_cube_fit.c)（公共 `.cube` 流式解析）配合 [z52_cube_fit_video.c](../../runtime/z52_cube_fit_video.c) 与 [z52_cube_fit_photo.c](../../runtime/z52_cube_fit_photo.c) 在机内以 1 KiB 流式解析 `SD:/IMPORT/{PHOTO,VIDEO}/*.cube`（`17³`/`33³`/`65³`，优先使用文件名，缺失时读取 `TITLE`），在 OKLab 空间直接拟合硬件参数并写入 `SD:/Z52/LIB/`：
-- **视频监看 `.ZVL`**（`512 B`，`Z52/LIB/VIDEO/S02..S16.ZVL`）：64 B 头（魔数 `"ZVL1"`、名称、短名与 IEEE CRC32）+ 448 B LCD+EVF 硬件 `z52_va_bundle_t`（含 Q10 `[-2048..2047]` 溢出重缩放与 EVF OLED OETF）。
-- **照片 2A `.ZPL`**（`3,264 B`，`Z52/LIB/PHOTO/S01..S16.ZPL`）：64 B 头（魔数 `"ZPL1"`、名称、短名、`base_profile=1` 与 IEEE CRC32）+ 4 × 800 B EXPEED 7 MIPU 2A 硬件参数（`25% / 50% / 75% / 100%` 四档强度）。切换槽位时直接加载进共享 LUT 池（照片每槽 4 KiB、视频每槽 512 B），运行时零拟合。
-
-视频导入的 `LUT input curve` 只指定拟合用的输入采样域（已移除 Auto，须显式手选）。手选 N-Log / BT.2020、S-Log3 / S-Gamut3.Cine、Log3G10 / RWG、SDR 或 Linear 对应电脑端 `--input-log`。DISP 内部解码器由该采样域下的损失决定，`cra_profile` 可能与输入曲线不同。
+- **视频监看 `.ZVL`**（`20,036 B`，`Z52/LIB/VIDEO/S02..S16.ZVL`）：64 B 头（魔数 `"ZVL1"`、`version=3`、名称、短名与 IEEE CRC32）+ 19,972 B `z52_video_3dlut_t`（256 B 全分辨率中性轴 `y1d` + 17³ `{dy, Cb', Cr', 0}` 四面体 3D 表，固定 Log `[64..192]` 色度窗，导入无需手选输入曲线）。仅在视频 Log 色调模式（`z52_disp_va_is_video_log_tone()`，与原厂 `0x403A9A70` 一致）下生效，切到 H.264 / H.265 8-bit / SDR / HLG 自动暂停。槽 `01: Rec.709` 走 0% CPU 硬件 DISP View Assist；自定义槽 `S02..S16` 直接走 4×2 色度子网格 17³ NEON 四面体 3D LUT（复用 `+0xA60` 1 帧保留管线，DISP Mode-1 切 LCD `enB=1,enA=1` 恒等直通 + EVF 原厂 OLED 校准，槽 17 仅重定向不二次处理像素，开启伪色或切回照片档时自动让位并恢复 DISP）。视频档开启 Log 自定义槽时，Log/代理视频回放因同样经 8-bit NV12/NV16 与 `disp_state <= 1` 进入 DISP 直通表（`PB 0x4167EB80`），会同步套用当前 17³ 3D LUT（回放旧 SDR 视频时可临时关闭 `Video Log LUT` 或拨回照片档还原）。
+- **照片 2A `.ZPL`**（`3,264 B`，`Z52/LIB/PHOTO/S01..S16.ZPL`）：64 B 头（魔数 `"ZPL1"`、名称、短名、`base_profile=1` 与 IEEE CRC32）+ 4 × 800 B EXPEED 7 MIPU 2A 硬件参数（`25% / 50% / 75% / 100%` 四档强度）。切换槽位时直接加载进共享 LUT 池（照片每槽 4 KiB），运行时零拟合。
 
 照片、视频和声音库文件经 [z52_fs_replace.c](../../runtime/z52_fs_replace.c) 写入。按 A、B 读序寻找已有槽，新建使用源卡。使用原厂整文件写法（`0x40C076C8` 的 `0x301`），关闭后检查长度和内容，成功才提交 RAM。原地写入遇掉电或短写时旧库文件可能损坏。QSD2 仅模拟成功，不写回虚拟目录。
 
@@ -160,13 +158,13 @@ LCD 原厂旁路曲线，启用 LUT 时检查 enA 和 enB。EVF 使用 MAT_M0[1]
 - **Mode-0 开关**：LCD `0x0A02810B40` 原厂 `enB=0, enA=0`（旁路），置 `1, 1` 即启用完整 Curve A + 3×3 + Curve B。
 - **EVF OLED 校准**（`MAT_M0[1] 0x0A02810B58`、`CRB_M0[1] 0x0A028117B8`）：左乘 `M_evf = [892,123,9; 6,1041,-23; 6,-19,1037] / 1024` 并复合面板 Curve B。
 - **刷新与状态**：`CB` 字节 `0x0A02F8DFA1` 原子写 `0xFF`（`dmb ishst`）在下次 VSYNC 生效。相关状态：`FW_VA_IX_VA=0x0A02F8DF9E`、`FW_VA_VARIANT_VA=0x0A028104C4`、`FW_VA_G14_ITEM_VA=0x0A03EA4F14`、色调模式 `0x0A03EA243C/440/588/58C`（`2=N-Log`）。
-- **仲裁与拟合包**：Mode-1 用基线/覆盖双层（`z52_disp_va_set_m1_{baseline,custom}`），Mode-0 用 `m0_owner`（`VIDEO_SDR=1`/`PHOTO_LV=2`）；`.ZVL`（512 B = 64 B 头 + 448 B `z52_va_bundle_t`）由机内 `z52_cube_fit.c` 拟合后存入 `Z52/LIB/VIDEO/S02..S16.ZVL`，加载进 512 B 步长槽位。
+- **仲裁与 3D LUT 包**：Mode-1 用基线/直通双层（`z52_disp_va_set_m1_{baseline,passthrough}`，LCD 直通使用 `enB=1, enA=1` + 单位阵 + `sRGB EOTF/OETF` 恒等曲线强制刷新 LUT-RAM）；Mode-0 用 `m0_owner`（`VIDEO_SDR=1` 仅用于 Log 模式且原厂 `g11` 关闭时让 `01: Rec.709` 生效）；`.ZVL` v3（`20,036 B` = 64 B 头 + 19,972 B `z52_video_3dlut_t`）由机内 `z52_cube_fit_video.c` 烘焙后存入 `Z52/LIB/VIDEO/S02..S16.ZVL`，切槽时按需加载进 `0x0A165C2000`（24 KiB）。
 
 ## 伪色与 JPEG
 
-CPU 处理 DMA 缓冲前，先校验尺寸、步长与地址范围。通过 `z52_mem_to_cacheable` 获取 WB 别名，读前 `z52_mem_dcache_inv`，写后 `z52_mem_dcache_clean` 或 `z52_mem_dcache_clean_inv`。不要在取景路径增加逐像素 LUT。
+CPU 处理 DMA 缓冲前，先校验尺寸、步长与地址范围。通过 `z52_mem_to_cacheable` 获取 WB 别名，读前 `z52_mem_dcache_inv`，写后 `z52_mem_dcache_clean` 或 `z52_mem_dcache_clean_inv`。除已授权的视频 17³ 3D LUT（4×2 色度子网格 + 全分辨率 NEON 亮度）外，不再在取景路径新增逐像素 CPU LUT。
 
-- **伪色**在 DISP 加锁前处理（槽 53：`0x402BF514 → 0x402D5978`），仅处理 fmt 3 NV16、fmt 4 NV12，跳过 fmt 5；按 `0x0A02F8E144–0x0A02F8E14A` 裁剪，用规范物理地址与 FNV-1a 指纹在 8 槽环中识别重复帧。为避免 H.265 30/60p 等 60 Hz 同频场景下当前帧尚未完成 ISP/RSZ DMA 或仍被 DISP 扫描而产生块状闪烁花屏，与 `photo_fx` 统一采用原厂 `+0xA60` 保留帧（`z52_lv_retained`）的 1 帧安全延迟：槽 53 处理上一帧并跳过正由 DISP0/DISP1 扫描的缓冲，槽 17 before（`0x402D5C28 → 0x402D9094`）命中指纹环后经独立 `direct_desc` 重定向提交，槽 17 after 释放 `cache->busy`。
+- **伪色与视频 3D LUT**共享槽 53（`0x402BF514 → 0x402D5978`）与槽 17（`0x402D5C28 → 0x402D9094`）取景管线，优先级 `伪色 > 视频 3D LUT`，仅处理 fmt 3 NV16、fmt 4 NV12，跳过 fmt 5；按 `0x0A02F8E144–0x0A02F8E14A` 裁剪，用规范物理地址与 FNV-1a 指纹在 8 槽环中识别重复帧。为避免 H.265 30/60p 等 60 Hz 同频场景下当前帧尚未完成 ISP/RSZ DMA 或仍被 DISP 扫描而产生块状闪烁花屏，与 `photo_fx` 统一采用原厂 `+0xA60` 保留帧（`z52_lv_retained`）的 1 帧安全延迟：所有像素写入均只在槽 53（解锁态）执行一次并跳过正由 DISP0/DISP1 扫描的缓冲；槽 17 在 `cache->task_active != 0` 时仅将 `disp_regs[0]` 重定向到独立 `direct_desc`、禁止二次处理像素（[P-LV-08](../PITFALLS.md#p-lv-08-槽-53-与槽-17-双重处理与-mode-1-直通)），槽 17 after 释放 `cache->busy`。
 - **照片柔光与颗粒**只修改取景 Y 平面。原厂 `0x40CDA740..0x40CDA7D4` 在提交前把队列 `+0xA58` 的节点移到 `+0xA60`。槽 53 查找与上次请求的 Y、UV、格式和回收回调相符的保留节点，校验两次请求的尺寸、步长、裁剪和配置。若该帧正由 DISP 使用，重复显示一次，让下一帧有时间完成写入。稳态下在原厂保留帧就地处理并引入约一帧延迟，采用 16 像素 NEON 叠加内核缩短槽 53 耗时。没有匹配时沿用当前帧处理。
 - **HSFC+ C15/C30**由 `FW_STILL_IMB_LAYOUT_SEL_VA == 1` 识别（普通拍摄与 H+/CH+ 为 `4`）。槽 53/17 与徽标绘制均跳过 `photo_fx`，并清零上一帧配对状态与保留帧地址；切回其他释放模式后自动恢复取景处理和徽标。不清理共享 `cache->busy`；若切模式时已有延迟提交，由槽 17 after 正常释放。JPEG 预编码仍按原策略在布局 `1` 时旁路。
 - 槽 17 提交前复核节点、驱动布局与像素。仅为同步调用 `0x402D9094` 提供包含格式及成对 Y、UV 地址的独立描述符，原厂请求、队列与释放回调保持原样。与伪色共用非阻塞锁和去重环，临时借用解包表前清除 `fc_cache_va`，返回后不论成功与否均释放锁。下一次伪色处理重新解包。周期任务不再补写像素。诊断见 [P-LV-06](../PITFALLS.md#p-lv-06-照片效果有徽标但取景无变化)、[P-LV-07](../PITFALLS.md#p-lv-07-柔光叠加-hp5-高时偶发闪烁)。

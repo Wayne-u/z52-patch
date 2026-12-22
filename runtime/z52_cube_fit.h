@@ -14,17 +14,40 @@
  *   and downsamples on-the-fly to a 17^3 RGB table (14,739 B) in Z52_LUT_SCRATCH_VA.
  * - Display name = filename (generic Resolve TITLE ignored), fallback to TITLE and formats
  *   <=23 char middle-ellipsized names + <=6 char parent short badges.
- * - Video LUT (.ZVL, 512 B): OKLab DISP View Assist fitter (Curve A + 3x3 M + Curve B,
- *   LCD & EVF OLED) -> SD:/Z52/LIB/VIDEO/S02.ZVL..S16.ZVL.
+ * - Video LUT (.ZVL v3, 20,036 B): 17^3 YUV->YUV tetrahedral 3D LUT baker
+ *   (fixed Log [64..192] chroma window + 256 B neutral y1d) -> SD:/Z52/LIB/VIDEO/S02..S16.ZVL.
  * - Photo LUT (.ZPL, 3,264 B): OKLab MIPU 2A fitter (4 strengths 25/50/75/100%,
  *   continuous 32-sector CPXS + M1 coordinate descent + Neutral Stage-0 base)
  *   -> SD:/Z52/LIB/PHOTO/S01.ZPL..S16.ZPL.
  */
 
 #define Z52_ZVL_MAGIC           0x314C565Au  /* "ZVL1" LE */
-#define Z52_ZVL_VERSION         1u
+#define Z52_ZVL_VERSION         3u
 #define Z52_ZVL_HDR_SIZE        64u
-#define Z52_ZVL_FILE_SIZE       (Z52_ZVL_HDR_SIZE + sizeof(z52_va_bundle_t)) /* 512 B */
+#ifndef Z52_VIDEO_3DLUT_DEFINED
+#define Z52_VIDEO_3DLUT_DEFINED
+#define Z52_V3D_MAGIC           0x31443356u  /* "V3D1" LE */
+#define Z52_V3D_GRID            17u
+#define Z52_V3D_ENTRIES         (17u * 17u * 17u) /* 4,913 */
+#define Z52_V3D_LOG_C_LO        64u
+#define Z52_V3D_LOG_C_HI        192u
+
+typedef struct z52_video_3dlut {
+    uint32_t magic;                       /* +0x000: Z52_V3D_MAGIC */
+    uint32_t crc32;                       /* +0x004: IEEE CRC32 of y1d[256] + table[4913][4] */
+    uint16_t grid;                        /* +0x008: 17 */
+    uint8_t  c_lo;                        /* +0x00A: chroma low bound (64 Log / 0 SDR) */
+    uint8_t  c_hi;                        /* +0x00B: chroma high bound (192 Log / 255 SDR) */
+    uint32_t slot;                        /* +0x00C: slot number (2..16) */
+    uint32_t reserved[12];                /* +0x010..+0x03F: pad to 64 B */
+    uint8_t  y1d[256];                    /* +0x040..+0x13F: neutral-axis 1D luma curve */
+    uint8_t  table[Z52_V3D_ENTRIES][4];   /* +0x140..+0x4E03: { (u8)(i8)dy, cb, cr, 0 } */
+} z52_video_3dlut_t;
+
+_Static_assert(sizeof(z52_video_3dlut_t) == 19972u, "z52_video_3dlut_t must be 19,972 B");
+#endif
+
+#define Z52_ZVL_FILE_SIZE       (Z52_ZVL_HDR_SIZE + sizeof(z52_video_3dlut_t)) /* 20,036 B */
 
 #define Z52_ZPL_MAGIC           0x314C505Au  /* "ZPL1" LE */
 #define Z52_ZPL_VERSION         1u
@@ -49,7 +72,7 @@ typedef struct z52_zvl_header {
     uint32_t magic;                       /* +0x00: Z52_ZVL_MAGIC */
     uint16_t version;                     /* +0x04: 1 */
     uint16_t cube_size;                   /* +0x06: original .cube grid size */
-    uint32_t va_crc32;                    /* +0x08: IEEE CRC32 of 448 B z52_va_bundle_t */
+    uint32_t va_crc32;                    /* +0x08: IEEE CRC32 of z52_video_3dlut_t payload */
     uint32_t flags;                       /* +0x0C: 0 */
     char     name[Z52_CUBE_NAME_MAX];     /* +0x10..+0x27: <=23 char display name */
     char     short_name[Z52_CUBE_SHORT_MAX]; /* +0x28..+0x2F: <=6 char parent short badge */
@@ -83,7 +106,7 @@ enum {
     Z52_INPUT_LINEAR = 0, Z52_INPUT_SDR = 1, Z52_INPUT_SLOG3 = 2,
     Z52_INPUT_NLOG = 3, Z52_INPUT_LOG3G10 = 4
 };
-void z52_cube_fit_va_bundle_hint(const uint8_t *rgb17, uint32_t table_crc32, z52_va_bundle_t *out_bundle, uint32_t hint);
+void z52_cube_bake_video_3dlut(const uint8_t *rgb17, uint32_t slot, z52_video_3dlut_t *out_v3d);
 void z52_cube_fit_mipu_grades(const uint8_t *rgb17, z52_mipu_grade_t out_grades[4]);
 
 /* Video LUT managed library I/O (SD:/IMPORT/VIDEO .cube -> SD:/Z52/LIB/VIDEO/Sxx.ZVL) */
@@ -91,11 +114,10 @@ int32_t z52_zvl_import_cube(
     const z52_fs_dir_item_t *item,
     char                     src_drive,
     uint32_t                 slot,
-    uint32_t                 input_curve,
     z52_zvl_header_t        *out_hdr,
-    z52_va_bundle_t         *out_bundle);
+    z52_video_3dlut_t       *out_v3d);
 
-int32_t z52_zvl_load_slot(uint32_t slot, z52_zvl_header_t *out_hdr, z52_va_bundle_t *out_bundle);
+int32_t z52_zvl_load_slot(uint32_t slot, z52_zvl_header_t *out_hdr, z52_video_3dlut_t *out_v3d);
 int32_t z52_zvl_delete_slot(uint32_t slot);
 
 /* Photo LUT managed library I/O (SD:/IMPORT/PHOTO .cube -> SD:/Z52/LIB/PHOTO/Sxx.ZPL) */

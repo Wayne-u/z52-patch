@@ -32,8 +32,9 @@ static inline uint64_t z52_lv_direct_y_pa(uint64_t base) {
  *   - 4-slot double-apply ring guard (zero flicker on EVF+LCD / RSZ ring re-submits)
  *   - Zero recording / Still JPEG contamination (strictly display-out buffer)
  *
- * Note: Video Log LUT and Photo LiveView LUT run in 0%-CPU hardware (DISP View Assist
- * / ISP color pipeline); legacy Z52_LV_OWNER_* constants are preserved for ABI stability.
+ * Note: Photo LiveView LUT runs in 0%-CPU hardware (ISP MIPU_LV); Video Log LUT
+ * Slot 01 (Rec.709) runs in 0%-CPU hardware (DISP View Assist), while user slots
+ * S02..S16 run 17^3 SWAR 4x2 + NEON Y 3D LUT through this shared pipeline.
  */
 
 #define Z52_LV_OWNER_NONE       0u
@@ -41,6 +42,31 @@ static inline uint64_t z52_lv_direct_y_pa(uint64_t base) {
 #define Z52_LV_OWNER_LOG_LUT    2u
 #define Z52_LV_OWNER_PHOTO_LUT  3u
 #define Z52_LV_OWNER_PHOTO_FX   4u
+
+#ifndef Z52_VIDEO_3DLUT_DEFINED
+#define Z52_VIDEO_3DLUT_DEFINED
+/* 17^3 YUV->(dY, Cb', Cr') 3D LUT + full-res 1D Y table for Video Log LUT HQ mode.
+ * Lives in Z52_LUT_VIDEO_3D_VA (0x0A165C2000, 24 KB slot inside the 256 KB LUT pool). */
+#define Z52_V3D_MAGIC           0x31443356u  /* "V3D1" LE */
+#define Z52_V3D_GRID            17u
+#define Z52_V3D_ENTRIES         (17u * 17u * 17u) /* 4,913 */
+#define Z52_V3D_LOG_C_LO        64u
+#define Z52_V3D_LOG_C_HI        192u
+
+typedef struct z52_video_3dlut {
+    uint32_t magic;                       /* +0x000: Z52_V3D_MAGIC */
+    uint32_t crc32;                       /* +0x004: IEEE CRC32 of y1d[256] + table[4913][4] */
+    uint16_t grid;                        /* +0x008: 17 */
+    uint8_t  c_lo;                        /* +0x00A: chroma low bound (64 Log / 0 SDR) */
+    uint8_t  c_hi;                        /* +0x00B: chroma high bound (192 Log / 255 SDR) */
+    uint32_t slot;                        /* +0x00C: slot number (2..16) */
+    uint32_t reserved[12];                /* +0x010..+0x03F: pad to 64 B */
+    uint8_t  y1d[256];                    /* +0x040..+0x13F: neutral-axis 1D luma curve */
+    uint8_t  table[Z52_V3D_ENTRIES][4];   /* +0x140..+0x4E03: { (u8)(i8)dy, cb, cr, 0 } */
+} z52_video_3dlut_t;
+
+_Static_assert(sizeof(z52_video_3dlut_t) == 19972u, "z52_video_3dlut_t must be 19,972 B");
+#endif
 
 #define Z52_LV_CACHE_MAGIC      0x5A354C56u  /* "Z5LV" */
 #define Z52_LV_GUARD_SLOTS      8u
@@ -106,6 +132,17 @@ static inline z52_lv_pipe_cache_t *z52_lv_pipe_cache(void) {
 #endif
 }
 
+static inline int z52_lv_node_matches(uintptr_t base, uintptr_t node,
+                                      uint64_t y, uint64_t uv, uint32_t fmt) {
+    uintptr_t offset = node - (base + FW_LV_QUEUE_FIRST);
+    if (offset >= 8u * FW_LV_QUEUE_NODE_SIZE || offset % FW_LV_QUEUE_NODE_SIZE) return 0;
+    return *(volatile const uint8_t *)node == 1 &&
+           *(volatile const uint64_t *)(node + 0xb0) == FW_LV_RELEASE_FN &&
+           *(volatile const uint64_t *)(node + 0x20) == y &&
+           *(volatile const uint64_t *)(node + 0x28) == uv &&
+           *(volatile const uint32_t *)(node + 0x30) == fmt;
+}
+
 /* Only accept the last observed pair while the producer still owns it.
  * At submission +A58 has moved to +A60. +A68 is next for release. */
 static inline int z52_lv_retained(uint64_t y, uint64_t uv, uint32_t fmt) {
@@ -116,13 +153,28 @@ static inline int z52_lv_retained(uint64_t y, uint64_t uv, uint32_t fmt) {
         volatile const uint64_t *prev = (volatile const uint64_t *)(base + FW_LV_QUEUE_PREV);
         if (prev[-1]) continue; /* +A58 must be clear during submission */
         uintptr_t node = *prev;
-        uintptr_t offset = node - (base + FW_LV_QUEUE_FIRST);
-        if (offset >= 8u * FW_LV_QUEUE_NODE_SIZE || offset % FW_LV_QUEUE_NODE_SIZE) continue;
-        if (*(volatile const uint8_t *)node == 1 &&
-            *(volatile const uint64_t *)(node + 0xb0) == FW_LV_RELEASE_FN &&
-            *(volatile const uint64_t *)(node + 0x20) == y &&
-            *(volatile const uint64_t *)(node + 0x28) == uv &&
-            *(volatile const uint32_t *)(node + 0x30) == fmt && *prev == node && !prev[-1]) return 1;
+        if (z52_lv_node_matches(base, node, y, uv, fmt) && *prev == node && !prev[-1]) return 1;
+    }
+    return 0;
+}
+
+/* Returns 1 if (y, uv, fmt) belongs to an active ISP LiveView queue node (release_fn ==
+ * FW_LV_RELEASE_FN), distinguishing LiveView behind a menu overlay (disp_state == 2) from
+ * Playback frames (which never use the ISP LiveView queue). */
+static inline int z52_lv_is_isp_queue_frame(uint64_t y, uint64_t uv, uint32_t fmt) {
+    for (unsigned i = 0; i < 4; ++i) {
+        if (i == 1) continue;
+        uintptr_t base = FW_LV_QUEUE_VA + i * FW_LV_QUEUE_STRIDE;
+        volatile const uint64_t *prev = (volatile const uint64_t *)(base + FW_LV_QUEUE_PREV);
+        if (z52_lv_node_matches(base, prev[-1], y, uv, fmt) ||
+            z52_lv_node_matches(base, prev[0], y, uv, fmt)) {
+            return 1;
+        }
+        /* Scan the 8-node ring in case +A58/+A60 already rotated */
+        for (unsigned n = 0; n < 8u; ++n) {
+            uintptr_t node = base + FW_LV_QUEUE_FIRST + n * FW_LV_QUEUE_NODE_SIZE;
+            if (z52_lv_node_matches(base, node, y, uv, fmt)) return 1;
+        }
     }
     return 0;
 }
@@ -149,24 +201,30 @@ typedef struct z52_lv_geom {
     uint32_t crop_w;
     uint32_t crop_h;
     uint32_t fmt;
+    uint32_t disp_state;
 } z52_lv_geom_t;
 
 /* Read current DISP driver geometry, applying pre-commit request overrides when
  * `req != 0` (slot 53). Pass `req == 0` in slot 17 where driver fields are committed. */
 static inline void z52_lv_read_drv_geom(uint64_t req, z52_lv_geom_t *g) {
     uint32_t dim = *(volatile const uint32_t *)(uintptr_t)FW_DISP_DRV_DIM_VA;
-    g->buf_w    = dim & 0xFFFFu;
-    g->buf_h    = (dim >> 16) & 0x3FFFu;
-    g->ystride  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
-    g->uvstride = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_UV_STRIDE_VA;
-    g->crop_x0  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
-    g->crop_y0  = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
-    g->crop_x1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
-    g->crop_y1  = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
-    g->crop_w   = 0u;
-    g->crop_h   = 0u;
-    g->fmt      = 0u;
+    g->buf_w      = dim & 0xFFFFu;
+    g->buf_h      = (dim >> 16) & 0x3FFFu;
+    g->ystride    = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_Y_STRIDE_VA;
+    g->uvstride   = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_UV_STRIDE_VA;
+    g->crop_x0    = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X0_VA;
+    g->crop_y0    = (int32_t)*(volatile const int16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y0_VA;
+    g->crop_x1    = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_X1_VA;
+    g->crop_y1    = *(volatile const uint16_t *)(uintptr_t)FW_DISP_DRV_CROP_Y1_VA;
+    g->crop_w     = 0u;
+    g->crop_h     = 0u;
+    g->fmt        = 0u;
+    g->disp_state = *(volatile const uint32_t *)(uintptr_t)FW_DISP_VA_STATE_VA;
     if (req != 0ULL) {
+        /* 0x402D5D48..54 commits *(u32*)(req + 0x0C) into FW_DISP_VA_STATE_VA AFTER
+         * slot 17 (0x402D5C28). Reading req+0x0C here detects the returning LiveView
+         * Frame 0 while global disp_state is still 2 (menu), preventing a gray flash. */
+        g->disp_state = *(volatile const uint32_t *)(uintptr_t)(req + 0x0CULL);
         if (*(volatile const uint8_t *)(uintptr_t)(req + 0x14ULL) != 0u) {
             g->buf_w    = *(volatile const uint16_t *)(uintptr_t)(req + 0x16ULL);
             g->buf_h    = *(volatile const uint16_t *)(uintptr_t)(req + 0x18ULL);

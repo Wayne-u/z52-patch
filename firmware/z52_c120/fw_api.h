@@ -75,7 +75,10 @@
 #define FW_SUB_GEOM_CLEAN_28      0x02C4003A004C01E0ULL
 #define FW_SUB_GEOM_CLEAN_30      0x00000000000001E0ULL
 #define FW_PROP_VIDEO_FILE_TYPE   0x06000F06u
+#define FW_PROP_TONE_H265_MP4     0x06000F3Du
+#define FW_PROP_TONE_H265_MOV     0x06000F3Eu
 #define FW_PROP_NRAW_TONE_MODE    0x04000F4Cu
+#define FW_PROP_TONE_RAW2         0x04000F4Du
 
 /* ---- ISP N-Log colour pipeline (.data) ---- */
 #define FW_DATA_M1_NLOG_VA        0x0A029C68E2ULL /* 9 x int16_t (Q10), row 2 */

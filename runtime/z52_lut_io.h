@@ -13,17 +13,23 @@
  *   - 0x0A165A0000..0x0A165AFFFF (64 KB) : Photo LUT Slots 1..16 (4 KB stride, .ZPL 3,264 B)
  *   - 0x0A165B0000..0x0A165B0FFF (4 KB)  : Photo .ZPL import staging buffer
  *   - 0x0A165B1000..0x0A165BFFFF (60 KB) : In-camera cube fitter scratch workspace (z52_cube_fit_internal.h)
- *   - 0x0A165C0000..0x0A165DFFFF (128 KB): Video LUT Slots 2..16 (512 B stride, .ZVL) + 16 KB scratch
+ *   - 0x0A165C0000..0x0A165C1FFF (8 KB)  : Reserved (former DISP bundle slots)
+ *   - 0x0A165C2000..0x0A165C7FFF (24 KB) : Active Video 17^3 YUV 3D LUT (z52_video_3dlut_t, 19,972 B)
+ *   - 0x0A165C8000..0x0A165CDFFF (24 KB) : .ZVL v3 import/load staging buffer (under lut_scratch_lock)
  *   - 0x0A165DC000..0x0A165DFFFB (16380 B): Shared 17^3 RGB / WAV scratch buffer
  *   - 0x0A165F0098..0x0A165F009B (4 B)   : Atomic try-lock in z52_core_ram_t (zeroed on boot/resume)
  */
 
 /* ---- Fixed 256 KB DRAM LUT Pool ---- */
-#define Z52_LUT_POOL_VA           0x0A165A0000ULL
-#define Z52_LUT_POOL_SIZE         0x00040000u  /* 256 KB */
+#define Z52_LUT_POOL_VA             0x0A165A0000ULL
+#define Z52_LUT_POOL_SIZE           0x00040000u  /* 256 KB */
 
-#define Z52_LUT_PHOTO_POOL_VA     0x0A165A0000ULL
-#define Z52_LUT_VIDEO_POOL_VA     0x0A165C0000ULL
+#define Z52_LUT_PHOTO_POOL_VA       0x0A165A0000ULL
+#define Z52_LUT_VIDEO_POOL_VA       0x0A165C0000ULL
+#define Z52_LUT_VIDEO_3D_VA         0x0A165C2000ULL
+#define Z52_LUT_VIDEO_3D_SIZE       0x00006000u  /* 24 KB */
+#define Z52_LUT_VIDEO_3D_STAGE_VA   0x0A165C8000ULL
+#define Z52_LUT_VIDEO_3D_STAGE_SIZE 0x00006000u  /* 24 KB */
 
 #define Z52_LUT_SCRATCH_VA        0x0A165DC000ULL
 #define Z52_LUT_SCRATCH_SIZE      0x00003FFCu  /* 16,380 B */

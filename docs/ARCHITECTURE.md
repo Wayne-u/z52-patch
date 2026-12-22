@@ -167,7 +167,7 @@ flowchart LR
 | 0x0A165E0000–0x0A165EFFFF | QEMU 文件邮箱，QSD1 从区首开始，QSD2 目录在 +0xF000 |
 | 0x0A165F0000–0x0A165FFFFF | 上述状态 RAM |
 
-LUT 池 `0x0A165A0000..0x0A165DFFFF`：照片槽 `01–16` 位于 `0x0A165A0000..0x0A165AFFFF`（每槽 4 KiB，共 64 KiB，存 `.ZPL` 4 档 2A 包）。`0x0A165B0000..0x0A165B0FFF` 预留 4 KiB 暂存待写照片包，复用 LUT 原子锁。视频 VA 槽 `02–16` 位于 `0x0A165C0000..0x0A165C1DFF`（每槽 512 B，共 7.5 KiB，存 `.ZVL` DISP 包）；临时缓冲位于 `0x0A165DC000..0x0A165DFFFF`（16 KiB，末尾 `+0x3FC0` 供 `z52_fs_list_dir` 回调上下文），原子锁位于核心状态区 `z52_core_ram_t.lut_scratch_lock`（`0x0A165F0098`），确保冷启动与唤醒均自动清零。
+LUT 池 `0x0A165A0000..0x0A165DFFFF`：照片槽 `01–16` 位于 `0x0A165A0000..0x0A165AFFFF`（每槽 4 KiB，共 64 KiB，存 `.ZPL` 4 档 2A 包）；`0x0A165B0000..0x0A165B0FFF`（4 KiB）暂存待写照片包；`0x0A165B1000..0x0A165BFFFF`（60 KiB）为照片拟合工作区。视频 17³ 3D LUT 当前槽位于 `0x0A165C2000..0x0A165C7FFF`（24 KiB，存 19,972 B `z52_video_3dlut_t`），`0x0A165C8000..0x0A165CDFFF`（24 KiB）为 `.ZVL` v3 导入/加载暂存区；临时缓冲位于 `0x0A165DC000..0x0A165DFFFF`（16 KiB，末尾 `+0x3FC0` 供 `z52_fs_list_dir` 回调上下文），原子锁位于核心状态区 `z52_core_ram_t.lut_scratch_lock`（`0x0A165F0098`），确保冷启动与唤醒均自动清零。
 
 ## 断电持久化
 

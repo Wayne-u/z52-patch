@@ -265,8 +265,8 @@ typedef struct {
     uint64_t log_lut_va;
     uint64_t photo_lut_va;
     uint32_t fc_frames;
-    uint32_t log_frames;
-    uint32_t photo_frames;
+    uint32_t log_lut_frames;
+    uint32_t photo_lut_frames;
     uint32_t lut_gen;
     uint32_t last_w;
     uint32_t last_h;
@@ -389,6 +389,59 @@ int main(void) {
     assert(z52_lv_pipe_cache()->fc_delayed == 2u);
 
     puts("FC_RETAINED_OK");
+    /* Verify 17^3 Video 3D LUT (lv->log_lut_va) grades retained NV12 frame when FC is OFF. */
+    static z52_video_3dlut_t v3d;
+    memset(&v3d, 0, sizeof(v3d));
+    v3d.magic = Z52_V3D_MAGIC;
+    v3d.grid  = Z52_V3D_GRID;
+    v3d.c_lo  = Z52_V3D_LOG_C_LO;
+    v3d.c_hi  = Z52_V3D_LOG_C_HI;
+    for (int i = 0; i < 256; i++) v3d.y1d[i] = (uint8_t)((i + 20 < 255) ? (i + 20) : 255);
+    for (uint32_t i = 0; i < Z52_V3D_ENTRIES; i++) {
+        v3d.table[i][0] = (uint8_t)(128 - 5);    /* dy = -5 (biased +128) */
+        v3d.table[i][1] = 160u;                  /* target Cb */
+        v3d.table[i][2] = 96u;                   /* target Cr */
+    }
+    memset(ybuf[0], 0x40, sizeof(ybuf[0])); memset(uvbuf[0], 0x80, sizeof(uvbuf[0]));
+    memset(ybuf[1], 0x50, sizeof(ybuf[1])); memset(uvbuf[1], 0x80, sizeof(uvbuf[1]));
+    memset(g_disp1, 0, sizeof(g_disp1));
+    z52_core_ram()->lv.fc_lut_va  = 0ULL;
+    z52_core_ram()->lv.log_lut_va = (uint64_t)(uintptr_t)&v3d;
+    z52_core_ram()->lv.lut_gen++;
+    /* Frame A (first frame returning from menu): global g_disp_state is STILL 2 (menu),
+     * while pre-commit *(u32*)(req + 0x0C) is already 1 (LiveView). Slot 53 must grade
+     * Frame A immediately so no raw Log gray frame flashes! */
+    g_disp_state = 2u;
+    *(uint32_t *)(req + 0x0C) = 1u;
+    memset(g_queue, 0, sizeof(g_queue));
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_Y_VA_OFF)  = (uint64_t)(uintptr_t)ybuf[0];
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_UV_VA_OFF) = (uint64_t)(uintptr_t)uvbuf[0];
+    z52_lv_pipe_task_submit_before(regs53);
+    assert(z52_core_ram()->lv.log_lut_frames == 1u);
+    assert(z52_core_ram()->lv.active_owner == Z52_LV_OWNER_LOG_LUT);
+    assert(ybuf[0][0] == (uint8_t)(0x40 + 20 - 5)); /* y1d(0x40)=0x54, +dy(-5)=0x4F */
+    assert(uvbuf[0][0] == 160u && uvbuf[0][1] == 96u);
+    regs17[0] = (uint64_t)(uintptr_t)(req + 0x08);
+    z52_lv_pipe_submit_before(regs17);
+    assert(z52_core_ram()->lv.log_lut_frames == 1u); /* guard hit, no double grade */
+    z52_lv_pipe_submit_after(regs17);
+    g_disp_state = 1u; /* committed at 0x402D5D54 after slot 17 */
+    /* Frame B arrives while Frame A is retained (+0xA60) -> Frame A hits guard (stays graded),
+     * incoming Frame B stays untouched, and slot 17 redirects to Frame A. */
+    set_retained_node((uint64_t)(uintptr_t)ybuf[0], (uint64_t)(uintptr_t)uvbuf[0], FW_LV_FMT_NV12_8BIT);
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_Y_VA_OFF)  = (uint64_t)(uintptr_t)ybuf[1];
+    *(uint64_t *)(req + 0x08 + FW_LV_DESC_UV_VA_OFF) = (uint64_t)(uintptr_t)uvbuf[1];
+    z52_lv_pipe_task_submit_before(regs53);
+    assert(ybuf[0][0] == (uint8_t)(0x40 + 20 - 5));
+    assert(ybuf[1][0] == 0x50u); /* incoming Frame B untouched */
+    regs17[0] = (uint64_t)(uintptr_t)(req + 0x08);
+    z52_lv_pipe_submit_before(regs17);
+    assert(regs17[0] == (uint64_t)(uintptr_t)z52_lv_pipe_cache()->direct_desc);
+    assert(*(uint64_t *)(uintptr_t)(regs17[0] + FW_LV_DESC_Y_VA_OFF) == (uint64_t)(uintptr_t)ybuf[0]);
+    regs17[0] = 1u;
+    z52_lv_pipe_submit_after(regs17);
+    assert(z52_lv_pipe_cache()->busy == 0u);
+
     return 0;
 }
 """

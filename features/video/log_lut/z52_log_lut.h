@@ -9,14 +9,14 @@
 #include "z52_disp_va.h"
 
 /*
- * 16-Slot Customizable Video Log Monitor LUT (monitoring-only, 0% CPU via EXPEED 7 DISP VA).
+ * 16-Slot Customizable Video Log Monitor LUT (monitoring-only).
  *
  * Slots:
  *   0     : OFF
- *   1     : 01: Rec.709 (built-in exact stock N-Log / Multi-Log S-Log3 / Log3G10)
- *   2..16 : Managed .ZVL library imported in-camera from SD:/IMPORT/VIDEO (.cube)
- *           into SD:/Z52/LIB/VIDEO/S02.ZVL..S16.ZVL (512 B each, cached at
- *           Z52_LUT_VIDEO_POOL_VA + (slot-2)*512).
+ *   1     : 01: Rec.709 (0% CPU via EXPEED 7 DISP VA: stock N-Log / Multi-Log S-Log3 / Log3G10)
+ *   2..16 : Managed .ZVL v3 library imported in-camera from SD:/IMPORT/VIDEO (.cube)
+ *           into SD:/Z52/LIB/VIDEO/S02.ZVL..S16.ZVL (20,036 B 17^3 3D LUT, lazy-loaded
+ *           into Z52_LUT_VIDEO_3D_VA = 0x0A165C2000).
  */
 
 #define Z52_LOG_LUT_MAGIC       0x5A353256u /* "Z52V" */
@@ -32,12 +32,9 @@
 #define Z52_LOG_LUT_NAME_CAP    24u
 #define Z52_LOG_LUT_SHORT_CAP   8u
 
-#define Z52_LOG_LUT_VA_POOL_STRIDE 512u /* 15 slots x 512 B = 7.5 KB <= 112 KB video pool */
-
-#define Z52_LOG_LUT_HW_VA_NONE      0u
-#define Z52_LOG_LUT_HW_VA_M1_SLOT1  1u
-#define Z52_LOG_LUT_HW_VA_M1_CUSTOM 2u
-#define Z52_LOG_LUT_HW_VA_M0_CUSTOM 3u
+#define Z52_LOG_LUT_HW_VA_NONE        0u
+#define Z52_LOG_LUT_HW_VA_M1_SLOT1    1u
+#define Z52_LOG_LUT_HW_VA_PASSTHROUGH 2u
 
 typedef struct z52_log_lut_state {
     uint32_t magic;                                                    /* +0x00 */
@@ -75,6 +72,8 @@ typedef struct z52_log_lut_state {
     uint8_t  slot_src[Z52_LOG_LUT_SLOT_COUNT];                         /* +0xC0 (16 B) */
     char     slot_names[Z52_LOG_LUT_SLOT_COUNT][Z52_LOG_LUT_NAME_CAP]; /* +0xD0 (384 B) */
     char     slot_shorts[Z52_LOG_LUT_SLOT_COUNT][Z52_LOG_LUT_SHORT_CAP];/* +0x250 (128 B) */
+    uint32_t v3d_loaded_slot;                                          /* +0x2D0: slot loaded in VIDEO_3D_VA */
+    uint32_t v3d_loaded_crc;                                           /* +0x2D4: CRC of loaded 3D table */
 } z52_log_lut_state_t;
 
 _Static_assert(sizeof(z52_log_lut_state_t) <= 1024u, "z52_log_lut_state_t must fit in 1024 B");
@@ -90,12 +89,6 @@ _Static_assert(sizeof(z52_log_lut_state_t) <= Z52_RAM_LOG_LUT_SIZE,
 
 static inline volatile z52_log_lut_state_t *z52_log_lut_state(void) {
     return (volatile z52_log_lut_state_t *)(uintptr_t)Z52_RAM_LOG_LUT_VA;
-}
-
-static inline z52_va_bundle_t *z52_log_lut_slot_bundle(uint32_t slot) {
-    if (slot < Z52_LOG_LUT_USER_MIN || slot > Z52_LOG_LUT_USER_MAX) return NULL;
-    return (z52_va_bundle_t *)(uintptr_t)(
-        Z52_LUT_VIDEO_POOL_VA + (uint64_t)(slot - Z52_LOG_LUT_USER_MIN) * Z52_LOG_LUT_VA_POOL_STRIDE);
 }
 
 void        z52_log_lut_tick(void);

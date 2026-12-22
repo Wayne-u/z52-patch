@@ -129,14 +129,17 @@ uint32_t z52_disp_va_get_baseline_tag(void);
 /* Query whether a Mode-1 custom override currently owns hardware View Assist tables. */
 uint32_t z52_disp_va_get_m1_override(void);
 
-/* Apply a custom fitted bundle to Mode-1 (N-Log View Assist) with priority over baseline. */
-void     z52_disp_va_set_m1_custom(const z52_va_bundle_t *fit);
+/* Return 1 iff the active Video File Type (0x06000F06) supports Log and its
+ * per-codec Tone Mode (0x06000F3E/0F3D/0x04000F4D/0F4C) is N-Log (2), matching
+ * stock C1.20 0x403A9A70. Returns 0 for H.264, H.265 8-bit, SDR, and HLG. */
+uint32_t z52_disp_va_is_video_log_tone(void);
+
+/* Set Mode-1 to SDR passthrough (LCD identity bypass + stock EVF OLED calibration)
+ * for Video 3D LUT mode so DISP does not double-apply Log->Rec.709. */
+void     z52_disp_va_set_m1_passthrough(void);
 
 /* Release Mode-1 custom override and restore the active Mode-1 baseline (stock or registered). */
 void     z52_disp_va_clear_m1_custom(void);
-
-/* Apply a custom fitted bundle to Mode-0 (all m0=0|1, IX=0|1) under the given owner ID. */
-void     z52_disp_va_set_m0_custom(uint32_t owner, const z52_va_bundle_t *fit);
 
 /* Apply the active Mode-1 baseline (stock N-Log / Multi-Log Rec.709) to Mode-0 (all m0=0|1, IX=0|1),
  * allowing Video LUT Slot 1 (Rec.709) to take effect even when stock g14 View Assist is OFF. */

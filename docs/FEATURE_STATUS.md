@@ -14,7 +14,7 @@
 | `gate` | 开机门控、暖唤醒清零、持久化、版本页 `0x2ED`、取景帧缓存 | 通过 | 通过 | 通过 | [架构](ARCHITECTURE.md#状态-ram) |
 | `ui_zh` | 简体中文界面与英文 ASCII 字库修正 | 通过 | 通过 | 通过 | [菜单](reference/UI_MENU.md#中日文界面下的-ascii-标签字库fw_lang_en--1) |
 | `log` | Multi-Log 录制曲线：N-Log / S-Log3 / Log3G10，已用 40 色色卡做 ΔE00 校准 | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#视频录制曲线) |
-| `log_lut` | 16 槽视频监看 LUT（内置 `1: Rec.709` + 槽 `2..16` 机内 `.cube` 流式 OKLab 拟合 `.ZVL` 导入/删除，不动源文件），Log 走 DISP Mode-1，SDR 走 Mode-0 | 通过 | 通过（曲线、同槽覆盖，SD 桩） | 待实机验证 | [ISP](reference/ISP_COLOR.md#视频监看) |
+| `log_lut` | 16 槽视频监看 LUT（内置 `01: Rec.709` 走 0% CPU 硬件 DISP View Assist；槽 `02..16` 机内 `.cube` 直接烘焙 `.ZVL` v3 17³ 四面体 3D LUT，固定 Log `[64..192]` 色度窗、SWAR 4×2 色度子网格 + 全分辨率 NEON 亮度，仅 Log 色调生效、SDR/H.264/HLG 自动跳过，取景与 Log/代理回放同步生效） | 通过 | 未测（用户实机验证） | 通过（H.265 24/30/60/120p、N-RAW、`g11` 开关、SDR/HLG 跳过、代理与回放） | [ISP](reference/ISP_COLOR.md#视频监看) |
 | `photo_lut` | 16 槽照片 2A LUT（纯导入库，无内置预设，机内 `.cube` 流式 OKLab 拟合 4 档强度 `.ZPL` 导入/删除，优先取文件名 并中段省略优化名称，默认原生 Stage-0 Neutral `0x03C2` 注入与 Stage-2 曲线隔离、HUD `[PC] LUT`） | 通过 | 通过（列表与返回） | 待实机验证 | [ISP](reference/ISP_COLOR.md#照片预览) |
 | `photo_fx` | 白柔/黑柔光滤镜（`1/4`、`1/2`、`1`）与胶片颗粒（Fuji 400 / HP5 三档）：支持实时取景监看（槽 53 处理队列保留帧、16 像素 NEON 叠加内核、槽 17 复核并提交、动态颗粒）与单拍 JPEG 预编码（槽 0/1，HSFC+ 自动旁路），Assist 下方独立 OSD 徽标 `(MIST)`/`(GRN)`/`(M+G)`；HSFC+ C15/C30 下同时旁路取景预览与徽标，切回其他模式自动恢复 | 通过（含 C15/C30 禁用与恢复） | 通过（含 C15/C30 帧计数冻结、状态清零及徽标清除/恢复） | 通过（柔光、HP5 高及叠加均稳定无闪烁，保留约一帧延迟；C15/C30 取景旁路待实机确认） | [ISP](reference/ISP_COLOR.md#伪色与-jpeg) |
 | `false_color` | ARRI IRE / SmallHD IRE 实时取景伪色，60 FPS | 通过 | 通过 | 通过 | [ISP](reference/ISP_COLOR.md#伪色与-jpeg) |
@@ -73,7 +73,7 @@
 | `gate` | 1,600 | 17、53 | 管理四字 | 版本页 `0x2ED` |
 | `log` | 3,584 | 43 | W1 8–9 | 视频 `0x105 → 0x114` |
 | `false_color` | 64 | 经 `gate` | W1 0–1 | 视频 `0x105` 首屏 |
-| `log_lut` | 512 | 43、44、63 | W4 5–9 | 视频 `0x105 → 0x114` |
+| `log_lut` | 1,024 | 43、44、63 | W4 5–9 | 视频 `0x105 → 0x114` |
 | `ui_zh` | 0 | — | — | — |
 | `shutter_sound` | 8,192 | — | W3 8–12 | 设定 `0x2D5 → 0x2D7` |
 | `photo_lut` | 512 | 3、4、7、9、12、13、43、49–52 | W4 0–4；W3 6–7 | 照片 `0x01A → 0x0BC`（`Photo LUT` 直选列表、`LUT strength` 四档） |
