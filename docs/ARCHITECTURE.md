@@ -217,7 +217,7 @@ LUT 池 `0x0A165A0000..0x0A165DFFFF`：照片槽 `01–16` 位于 `0x0A165A0000.
 
 ## 功能之间的联动
 
-- **`log` ↔ `log_lut`**：通过第二层 `z52_disp_va` 仲裁。`log` 只注册 Mode-1 基线，`log_lut` 按优先级覆盖 Mode-1（Log）或 Mode-0（SDR），切回或退出时还原基线与 `g14`（`0x040018C6`）。格式与表结构见[ISP 专题](reference/ISP_COLOR.md)。
+- **`log` ↔ `log_lut`**：通过第二层 `z52_disp_va` 与 `z52_lv_pipe` 协同。`log` 注册 Mode-1 基线；`log_lut` 仅在视频 Log 色调生效（SDR/H.264/HLG 自动跳过）：内置 `01: Rec.709` 走 0% CPU 硬件 DISP Mode-1，自定义槽 `02–16`（`.ZVL` v3 17³）由 DISP Mode-1 恒等直通并经 `z52_lv_pipe` 执行四面体 NEON 3D LUT，切回或退出时还原基线与 `g14`（`0x040018C6`）。格式与表结构见[ISP 专题](reference/ISP_COLOR.md)。
 - **`photo_lut` ↔ `raw_precapture`**：`photo_lut` 走 `MIPU_LV` 预览与 JPEG 编码前单次烘焙；`raw_precapture` 复用原生画质/释放模式/`d3`（不新增菜单与 SNOR 位），保持 `M+0x294 == 3`。见[静照专题](reference/STILL_CAPTURE.md)。
 - **`false_color` ↔ `log_lut` ↔ HUD**：开启伪色时暂停 Video Log LUT 监看；`A` 下方徽标按 `(FC)` > `(LUT)` > `(ASSIST)` 优先，`N·LOG` 随 `Log settings` 显示。见[菜单专题](reference/UI_MENU.md#liveview-hud-nlog-与-assist-图标及显隐控制c120-实证)。
 - **`shutter_sound`**：静音模式（`0x06001BB2`）开启时自动关闭电子快门发声门控，切回 `Stock` 无损还原；寄存器细节见 [P-AUD-01](PITFALLS.md#p-aud-01-电子快门无声)。

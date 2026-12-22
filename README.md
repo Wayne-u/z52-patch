@@ -34,9 +34,9 @@
 | 类别 | 功能 | 说明 |
 | --- | --- | --- |
 | **核心加载** | **常驻 Loader v2 + SD 动态补丁** | 刷一次常驻加载器，按 `loader_id` 配对加载 `SD:/Z52/WL.PATCH`；无卡、缺文件、校验失败或存在 `WL.SKIP` 时完全透传原厂行为 |
-| **核心框架** | **门控与持久化 (`gate`)** | 开机门控、暖唤醒清零（含 64 KiB 主状态区与 128 KiB 扩展功能区 RAM）、多字 SNOR 掉电持久化（Word 1–5）、固件版本页（`0x2ED`）状态显示与取景帧缓存 |
+| **核心框架** | **门控与持久化 (`gate`)** | 开机门控、暖唤醒清零（含 64 KiB 主状态区与 128 KiB 扩展功能区 RAM）、多字 SNOR 掉电持久化（Word 1–4）、固件版本页（`0x2ED`）状态显示与取景帧缓存 |
 | **视频曲线** | **Multi-Log (`log`)** | 在 N-Log 基础上新增 **S-Log3** / **Log3G10** 录制曲线，已用 40 色色卡完成 ΔE00 校准 |
-| **视频监看** | **16 槽视频监看 LUT (`log_lut`)** | 内置 `01: Rec.709` + 槽 `02–16` 机内直接从 `SD:/IMPORT/VIDEO/` 导入 `.cube`（OKLab 拟合 `.ZVL` 存入 `Z52/LIB/VIDEO/`）；支持滚动选择、覆盖和删除；Log 走 DISP Mode-1，SDR 走 Mode-0 |
+| **视频监看** | **16 槽视频监看 LUT (`log_lut`)** | 内置 `01: Rec.709` 走 0% CPU 硬件 DISP View Assist；槽 `02–16` 机内直接从 `SD:/IMPORT/VIDEO/` 导入 `.cube` 并烘焙为 17³ 四面体 `.ZVL` v3 存入 `Z52/LIB/VIDEO/`；支持滚动选择、覆盖和删除；仅 Log 色调生效，SDR/H.264/HLG 自动跳过 |
 | **视频拍摄** | **N-RAW OpenGate (`nraw_opengate`)** | 解锁 FX `6K`/`4K` 的 `3:2` OpenGate 与 `16:9` N-RAW（`24p`/`25p`/`30p`），提供 4 档码率（`Normal`/`Basic`/`Low`/`Fine`）、兼容保存及 MP4 代理 SAR 修正（`27:32`） |
 | **照片调色** | **16 槽照片 3D LUT (`photo_lut`)** | 槽 `01–16` 机内直接从 `SD:/IMPORT/PHOTO/` 导入 `.cube`（OKLab 拟合 4 档 MIPU 2A 参数为 `.ZPL` 存入 `Z52/LIB/PHOTO/`）；支持滚动选择、覆盖和删除；`MIPU_LV` 取景与静照 `MIPU 2A` 硬件调色，支持 `25%`/`50%`/`75%`/`100%` 强度、原生 Neutral (`0x03C2`) Stage-0 底色注入隔离与 HUD `[PC] LUT` 图标 |
 | **照片效果** | **柔光与胶片颗粒 (`photo_fx`)** | 白柔/黑柔（`1/4`、`1/2`、`1`）与胶片颗粒（Fuji 400 / HP5，`Low`/`Med`/`High`）；槽 53/17 保留帧实时取景预览、16 像素 NEON 内核与单拍 JPEG 预编码；Assist 下方 OSD 徽标 `(MIST)`/`(GRN)`/`(M+G)`；HSFC+ C15/C30 自动旁路取景预览、徽标与 JPEG，切回其他释放模式后恢复 |
@@ -112,7 +112,7 @@ Z52/
 ├── WL.SKIP                 可选：存在时跳过补丁并透传原厂（常驻 Loader 仍保留）
 └── LIB/                    机内导入后自动生成的库文件（删除槽位仅删此目录对应文件）
     ├── PHOTO/S01..S16.ZPL  照片 3D LUT（3,264 B，含 4 档 MIPU 2A 硬件参数）
-    ├── VIDEO/S02..S16.ZVL  视频监看 LUT（512 B，含 LCD+EVF DISP 硬件参数）
+    ├── VIDEO/S02..S16.ZVL  视频监看 LUT（20,036 B，.ZVL v3 17³ 四面体 3D LUT）
     └── SOUND/S04..S16.ZSM  电子快门音（7,776 B，48 kHz 16-bit 立体声 PCM）
 ```
 
@@ -136,7 +136,7 @@ Z52/
 | 照片拍摄 → `Film grain` | 两行面板：第一行 `Style` 循环 `OFF`/`Fuji 400`/`HP5`，第二行 `Strength` 循环 `Low`/`Med`/`High`；动态颗粒预览随新帧换种子，C15/C30 下不显示预览与徽标 |
 | 照片拍摄 → 图像品质 + 释放模式 `C15`/`C30` + `d3` | 无新增菜单。C15/C30 下图像品质可选 `RAW+NORMAL` / `RAW` / `NORMAL`，d3 设置预拍时长 |
 | 视频拍摄 → `Log settings` | `N-Log`、`S-Log3`、`Log3G10` |
-| 视频拍摄 → `Video Log LUT` | 滚动选择 `OFF`、内置 `01: Rec.709` 或已导入槽 `02–16`（SNOR Word 4），Log 与 SDR 模式都可用；开启伪色时暂停 |
+| 视频拍摄 → `Video Log LUT` | 滚动选择 `OFF`、内置 `01: Rec.709`（硬件 DISP）或已导入槽 `02–16`（SNOR Word 4，17³ 3D LUT），仅 Log 色调生效（SDR/H.264/HLG 自动跳过）；开启伪色时暂停 |
 | 视频拍摄 → `Import Video LUT` | 从 `SD:/IMPORT/VIDEO/` 浏览 `.cube` 并导入至槽 `02–16`，或二段确认删除已导入槽位 |
 | 视频拍摄 → `False color` | `OFF`、`ARRI IRE`、`SmallHD IRE` |
 | 视频文件类型 → `N-RAW` → 画面尺寸/帧频 | FX `6K`/`4K` 的 `3:2` 与 `16:9`（`30p`/`25p`/`24p`） |
@@ -153,9 +153,8 @@ Z52/
 
 1. 将标准 `.cube`（`17³`/`33³`/`65³`）或 `.wav`（8/16/24-bit，单声道/立体声）直接拷贝到 SD 卡对应目录：`IMPORT/PHOTO/`、`IMPORT/VIDEO/`、`IMPORT/SOUND/`。
 2. 在机身菜单进入 `Import Photo LUT`、`Import Video LUT` 或 `Import shutter WAV`。上下滚动，右键或 OK 进入，左键逐级返回并恢复上一层光标。文件列表最多显示 64 个匹配文件，优先显示文件名。
-3. 视频 LUT 选文件后，在 `LUT input curve` 选择 LUT 所需的输入。手选 N-Log、S-Log3、Log3G10、SDR 或 Linear 优先于文件名。Auto 沿用文件名推断。此处不改变录制曲线。
-4. `+ New` 使用首个可写空槽。覆盖时直接选已有槽，核对 `Confirm replace Sxx?` 后再按 OK。左键取消确认。保存至 `Z52/LIB/`，无需先删除。
-5. 照片 LUT 自动注入原生 Neutral（`0x03C2`）Stage-0 完整配方并隔离机身优化校准与云创滤镜。删除槽位采用二段确认，仅删除 `Z52/LIB/` 下的库文件，**不触碰 `IMPORT/` 源文件**。
+3. `+ New` 使用首个可写空槽。覆盖时直接选已有槽，核对 `Confirm replace Sxx?` 后再按 OK。左键取消确认。保存至 `Z52/LIB/`，无需先删除。
+4. 照片 LUT 自动注入原生 Neutral（`0x03C2`）Stage-0 完整配方并隔离机身优化校准与云创滤镜。删除槽位采用二段确认，仅删除 `Z52/LIB/` 下的库文件，**不触碰 `IMPORT/` 源文件**。
 
 旧 NEF 可通过 [nx-jpeg](tools/nx-jpeg/README.md) 批量导出原尺寸 16 位 TIFF；`tools/prepare_wav.py --gen-builtin` 仅用于重新生成内置 3 组快门音源码表。
 
@@ -187,7 +186,7 @@ Z52_CUSTOM_FIRMWARE/
 │   ├── z52_gate.c / z52_loader.c  开机门控、暖唤醒清零、周期调度与 Loader v2
 │   ├── z52_ram.h / z52_mem.h      64 KiB 主状态 + 128 KiB 扩展功能区、DMA WB 别名与缓存维护
 │   ├── z52_menu_kit.c / z52_ui_kit.c / z52_fwver.c   多域原生菜单、滚动选择器/资产管理器与版本页（0x2ED）
-│   ├── z52_persist.c / z52_fs.c / z52_cube_fit.c / z52_wav_io.c   SNOR Word 1–5 持久化、目录枚举/删除与机内 .cube/.wav 转码
+│   ├── z52_persist.c / z52_fs.c / z52_cube_fit.c / z52_wav_io.c   SNOR Word 1–4 持久化、目录枚举/删除与机内 .cube/.wav 转码
 │   └── z52_disp_va.c / z52_isp_mipu.c / z52_lv_pipe.c / z52_still.c   显示、取景与静照驱动
 ├── features/                      第三层：10 个具体功能策略（禁止裸地址与跨功能包含）
 │   ├── __init__.py                ALL_FEATURES、PRESETS 与冲突/依赖解析

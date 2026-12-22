@@ -65,7 +65,7 @@
 | 主功能区 State RAM（`+0x0100..+0xCFFF`） | 52,992 B | ~48,960 B | ~4,032 B | 绝不侵入 `+0xD000` |
 | 扩展功能区 RAM（`0x0A16580000..0x0A1659DFFF`） | 122,880 B | ~5,888 B | ~116,992 B | `early_reset` 清零；顶 8 KiB（`0x0A1659E000`）专供 Layer-2 `z52_ui_kit` |
 | 驱动专属 RAM（`+0xD000..+0xEFFF`） | 8,192 B | `MIPU_LV` + `DISP_VA` 各 4 KiB | 0 | 功能区禁入 |
-| LUT 池（`0x0A165A0000..0x0A165DFFFF`） | 256 KiB | 照片 16 槽 64 KiB + 暂存 4 KiB + 拟合工作区 60 KiB + 视频 15 槽 7.5 KiB + 临时 16 KiB | 104.5 KiB | 锁在核心区 `0x0A165F0098` |
+| LUT 池（`0x0A165A0000..0x0A165DFFFF`） | 256 KiB | 照片 16 槽 64 KiB + 暂存 4 KiB + 拟合工作区 60 KiB + 视频当前槽 24 KiB + `.ZVL` v3 暂存 24 KiB + 临时 16 KiB | 64 KiB | 锁在核心区 `0x0A165F0098`；空洞为 `0x0A165C0000`（8 KiB）与 `0x0A165CE000`（56 KiB） |
 | SNOR Word 1..4（`0x0F0B/20/2C/4B`，均为 u8 属性项） | 52 bit | 36 bit | 16 bit | Word 3 高 5 位存 16 槽快门音，Word 4 存 16 槽照片/视频 LUT；旧 Word 1/2 兼容位已回收，见[持久化](ARCHITECTURE.md#断电持久化) |
 
 | 模块 | `ram_bytes` | 逻辑槽 | SNOR 位 | 菜单入口 |

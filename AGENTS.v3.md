@@ -11,6 +11,7 @@
 - Loader 只承担门控、校验、加载、被动跳板和必要的通用服务。无卡、缺文件、`WL.SKIP`、ABI 或 ID 不符、校验或初始化失败时，视频与设置挂点必须透传原厂。保留 FAT32 短名回退。未激活或无订阅时不得触发扩展策略。
 - 槽 19 保留原厂选择器，槽 62 只提供通用保存挂点。6K 计划兜底、OpenGate、代理、H.265、兼容保存和启动恢复均由已激活的 `WL.PATCH` 实现。检查常驻源码、共享头、生成代码及最终链接符号，防止间接引入策略。
 - **v3 是唯一维护目标。** 接口切换时同步更新构建器、生成器、诊断工具、测试和文档。不维护旧 ABI、历史清单解析、旧配置迁移或双版本测试。未知格式不得误读或自动覆盖。保留原厂设置、卡上源文件及同版精简构建未启用功能的数据。
+- **构建档案隔离（`--profile release|debug`，默认 `release`）。** 两档共享同一套核心框架、设置格式、界面引擎与正式功能逻辑；`debug` 仅允许增量启用 `debug_only` 功能与标注 `debug` 的常驻挂点。`release` 构建拒绝 `debug_only` 功能及 `debug` Loader 清单，两档常驻镜像保持独立 `loader_id` 防止混装，版本页 `0x2ED` 在 `debug` 产物标注 `[DBG]`。首轮常驻首刷只交付 `release`。
 
 ## 迁移与冻结
 
@@ -51,7 +52,7 @@
 - `runtime/` 与 `features/` 纯只读。禁止可写 `.data`、`.bss`、`.data.rel.ro`、堆分配及 libc/libm 依赖。指针表使用双重 const。检查目标文件节、重定位和未定义符号，最终补丁必须 `data=0 B, bss=0 B`。
 - 可变状态遵守[状态 RAM 分区](docs/ARCHITECTURE.md#状态-ram)。用 `ram_bytes`、`RamAllocator` 和生成头分配，结构大小用 `_Static_assert` 验证。主功能区不得越过 `+0xD000`，扩展区不得侵占 UI 共享区。核心、MIPU、DISP、Loader 和 LUT 池及其锁按目标布局独占。
 - LiveView 按阶段声明读写权限与资源。每阶段同一缓冲至多一个写入者。只读观察者不得越过借用期持有指针。DMA 访问经 `z52_mem_to_cacheable()`，读前 invalidate，写后 clean 或 clean_inv。保留扫描缓冲保护、裁剪、地址校验、帧配对和 8 槽去重。
-- 槽 53 任务路径激活后，槽 17 禁止重复处理像素。保留伪色 fmt 3/4 和优先级。保留视频既有监看路径，不新增 CPU LUT 循环或直接写 `lv->log_lut_va`、`lv->photo_lut_va`。DISP Q10 限 −2048…2047，Log 用 Mode-1，SDR 用 Mode-0。照片 LUT 预览使用 MIPU_LV。
+- 槽 53 任务路径激活后，槽 17 禁止重复处理像素。保留伪色 fmt 3/4 和优先级。保留视频既有监看路径（内置 `01: Rec.709` 走 DISP Mode-1，自定义 `.ZVL` v3 槽走既有 17³ NEON 3D LUT，SDR/H.264/HLG 自动旁路），不新增 CPU LUT 路径，禁止业务功能绕过驱动直接写 `lv->log_lut_va`、`lv->photo_lut_va`。DISP Q10 限 −2048…2047。照片 LUT 预览使用 MIPU_LV。
 - [N-RAW 与视频](docs/reference/SENSOR_VIDEO.md)的 FX OpenGate 分类为 9 → 8。禁止把 6K 行 75–77 改指 4K，禁止根据菜单推断 FX 4K60 可用。代理与 H.265 先读[代理限制与验证方法](docs/reference/SENSOR_VIDEO.md#mp4-代理的限制与验证方法)。
 
 ## 设置与界面
