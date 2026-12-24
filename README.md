@@ -1,3 +1,10 @@
+> [!CAUTION]
+> **本仓库已弃用（Deprecated），不再维护。**
+>
+> 项目已迁移至全新架构 **FXCore（冻结 ABI v3）**，请前往新仓库获取最新代码、文档与发布更新：
+>
+> **👉 https://github.com/Wayne-u/z52-fxcore**
+
 <div align="center">
 
 # Nikon Z5 II C1.20 自制固件工具链

@@ -1,3 +1,10 @@
+> [!CAUTION]
+> **This repository is deprecated and no longer maintained.**
+>
+> Development has moved to the new **FXCore (frozen ABI v3)** architecture. Please visit the new repository for the latest code, docs, and updates:
+>
+> **👉 https://github.com/Wayne-u/z52-fxcore**
+
 <div align="center">
 
 # Nikon Z5 II C1.20 Custom Firmware Toolchain
